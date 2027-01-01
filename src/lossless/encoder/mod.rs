@@ -8,16 +8,17 @@ mod cost;
 mod huffman;
 mod lz77;
 mod stream_plan;
+mod transforms;
 
 use bit_writer::BitWriter;
-use color_cache::{ColorCache, MAX_COLOR_CACHE_BITS};
+use color_cache::ColorCache;
 use cost::prefix_encode;
-use huffman::write_single_symbol_tree;
 use lz77::{
     argb_alpha, argb_blue, argb_green, argb_red, distance_to_plane_code, pack_argb,
     NUM_GREEN_AND_LENGTH_CODES,
 };
-use stream_plan::{select_best_stream_plan, stream_refs_with_cache, BestStreamPlan, EmittedToken};
+use stream_plan::{stream_refs_with_cache, BestStreamPlan, EmittedToken};
+use transforms::{select_best_transform_plan, write_transforms};
 
 /// Allows fine-tuning some encoder parameters.
 ///
@@ -43,18 +44,9 @@ impl Default for EncoderParams {
     }
 }
 
-#[inline(always)]
-const fn sub_pixels(a: u32, b: u32) -> u32 {
-    pack_argb(
-        argb_alpha(a).wrapping_sub(argb_alpha(b)),
-        argb_red(a).wrapping_sub(argb_red(b)),
-        argb_green(a).wrapping_sub(argb_green(b)),
-        argb_blue(a).wrapping_sub(argb_blue(b)),
-    )
-}
-
 /// Encodes a VP8L image stream (either the main ARGB image or a transform/entropy sub-image)
 /// using backward references, adaptive color cache, and RFC 9649 prefix codes.
+#[cfg(test)]
 pub(crate) fn encode_image_stream<W: Write>(
     w: &mut BitWriter<W>,
     argb: &[u32],
@@ -65,7 +57,7 @@ pub(crate) fn encode_image_stream<W: Write>(
 ) -> io::Result<()> {
     debug_assert_eq!(width * height, argb.len());
     let use_distance_map = is_argb_img;
-    let plan = select_best_stream_plan(argb, width, use_distance_map, max_cache_bits);
+    let plan = stream_plan::select_best_stream_plan(argb, width, use_distance_map, max_cache_bits);
     write_image_stream_plan(w, argb, &plan, width, is_argb_img, use_distance_map)
 }
 
@@ -190,24 +182,8 @@ pub(crate) fn encode_frame_lossless<W: Write>(
         w.write_bits(0x0, 3)?; // version
     }
 
-    // Subtract green transform
-    w.write_bits(0b101, 3)?;
-
-    // Predictor transform (single global Top predictor mode 2 in Phase 2)
-    if params.use_predictor_transform {
-        w.write_bits(0b111001, 6)?;
-        w.write_bit(false)?; // no color cache
-        write_single_symbol_tree(w, 2)?;
-        for _ in 0..4 {
-            write_single_symbol_tree(w, 0)?;
-        }
-    }
-
-    // Transforms done
-    w.write_bit(false)?;
-
     // Pack input pixels into endian-independent 0xAARRGGBB u32s
-    let mut pixels: Vec<u32> = match color {
+    let pixels: Vec<u32> = match color {
         ColorType::L8 => data.iter().map(|&l| pack_argb(255, l, l, l)).collect(),
         ColorType::La8 => data
             .chunks_exact(2)
@@ -223,40 +199,16 @@ pub(crate) fn encode_frame_lossless<W: Write>(
             .collect(),
     };
 
-    // Apply subtract green transform
-    for p in &mut pixels {
-        let g = argb_green(*p);
-        let r = argb_red(*p).wrapping_sub(g);
-        let b = argb_blue(*p).wrapping_sub(g);
-        *p = pack_argb(argb_alpha(*p), r, g, b);
-    }
-
-    // Apply predictor transform (mode 2 = Top; row 0 = Left; (0,0) = 0xff00_0000)
-    if params.use_predictor_transform {
-        let w_usize = width as usize;
-        let h_usize = height as usize;
-        for y in (1..h_usize).rev() {
-            let (prev_rows, curr_rows) = pixels.split_at_mut(y * w_usize);
-            let prev_row = &prev_rows[(y - 1) * w_usize..];
-            let curr_row = &mut curr_rows[..w_usize];
-            for (c, &p) in curr_row.iter_mut().zip(prev_row.iter()) {
-                *c = sub_pixels(*c, p);
-            }
-        }
-        for x in (1..w_usize).rev() {
-            pixels[x] = sub_pixels(pixels[x], pixels[x - 1]);
-        }
-        pixels[0] = sub_pixels(pixels[0], pack_argb(255, 0, 0, 0));
-    }
-
-    encode_image_stream(
-        w,
-        &pixels,
+    let plan = select_best_transform_plan(
+        pixels,
         width as usize,
         height as usize,
-        true,
-        MAX_COLOR_CACHE_BITS,
-    )?;
+        color,
+        params.use_predictor_transform,
+    );
+
+    write_transforms(w, &plan.transforms)?;
+    write_image_stream_plan(w, &plan.pixels, &plan.main_plan, plan.width, true, true)?;
 
     w.flush()?;
     Ok(())
@@ -267,11 +219,12 @@ mod tests {
     use std::convert::Infallible;
     use std::io::Cursor;
 
+    use super::color_cache::MAX_COLOR_CACHE_BITS;
     use super::lz77::{
         find_lz77_refs_into, find_rle_refs_into, BackwardRefs, RefToken, SlidingHashChain,
         BOX_MAX_CHAIN, STANDARD_MAX_CHAIN,
     };
-    use super::stream_plan::HistogramSet;
+    use super::stream_plan::{select_best_stream_plan, HistogramSet};
     use super::*;
 
     fn wrap_vp8l_in_riff(vp8l: &[u8]) -> Vec<u8> {
@@ -338,11 +291,12 @@ mod tests {
                 Ok(())
             },
         );
-        let (trees, _) = hist.build_trees_with_exact_cost(cache_bits);
+        let (trees, exact_bits) = hist.build_trees_with_exact_cost(cache_bits);
         BestStreamPlan {
             refs,
             cache_bits,
             trees,
+            exact_stream_bits: exact_bits + 1 + u64::from(use_distance_map),
         }
     }
 

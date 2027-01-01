@@ -3,7 +3,7 @@
 //! [Lossless spec](https://developers.google.com/speed/webp/docs/webp_lossless_bitstream_specification)
 
 mod huffman;
-mod reverse_transform;
+pub(crate) mod reverse_transform;
 
 use std::io::BufRead;
 use std::mem;

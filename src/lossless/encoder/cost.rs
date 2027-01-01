@@ -2,12 +2,12 @@
 
 use std::sync::OnceLock;
 
-const SLOG2_TABLE_SIZE: usize = 1024;
+pub(crate) const SLOG2_TABLE_SIZE: usize = 1024;
 
 static SLOG2_TABLE: OnceLock<[f64; SLOG2_TABLE_SIZE]> = OnceLock::new();
 
 #[inline]
-fn slog2_table() -> &'static [f64; SLOG2_TABLE_SIZE] {
+pub(crate) fn slog2_table() -> &'static [f64; SLOG2_TABLE_SIZE] {
     SLOG2_TABLE.get_or_init(|| {
         let mut table = [0.0f64; SLOG2_TABLE_SIZE];
         let mut i = 1usize;
@@ -21,7 +21,7 @@ fn slog2_table() -> &'static [f64; SLOG2_TABLE_SIZE] {
 }
 
 #[inline(always)]
-fn x_log2_x_u64(x: u64, table: &[f64; SLOG2_TABLE_SIZE]) -> f64 {
+pub(crate) fn x_log2_x_u64(x: u64, table: &[f64; SLOG2_TABLE_SIZE]) -> f64 {
     if x < SLOG2_TABLE_SIZE as u64 {
         table[x as usize]
     } else {

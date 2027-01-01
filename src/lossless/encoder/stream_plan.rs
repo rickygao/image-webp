@@ -451,10 +451,12 @@ pub(crate) struct BestStreamPlan {
     pub(crate) refs: BackwardRefs,
     pub(crate) cache_bits: u8,
     pub(crate) trees: HuffmanTreeGroup,
+    /// Exact total bitstream bits written by `write_image_stream_plan` (including cache/meta flags).
+    pub(crate) exact_stream_bits: u64,
 }
 
 /// Builds a zero-payload singleton plan when every transformed pixel in `argb` is identical.
-fn build_uniform_stream_plan(first: u32, count: usize) -> BestStreamPlan {
+fn build_uniform_stream_plan(first: u32, count: usize, is_argb_img: bool) -> BestStreamPlan {
     let mut green_f = [0u32; NUM_GREEN_AND_LENGTH_CODES];
     let mut red_f = [0u32; 256];
     let mut blue_f = [0u32; 256];
@@ -466,18 +468,33 @@ fn build_uniform_stream_plan(first: u32, count: usize) -> BestStreamPlan {
     blue_f[usize::from(argb_blue(first))] = 1;
     alpha_f[usize::from(argb_alpha(first))] = 1;
 
+    let green = HuffmanCode::build(&green_f);
+    let red = HuffmanCode::build(&red_f);
+    let blue = HuffmanCode::build(&blue_f);
+    let alpha = HuffmanCode::build(&alpha_f);
+    let dist = HuffmanCode::build(&dist_f);
+
+    let exact_stream_bits = 1
+        + u64::from(is_argb_img)
+        + green.header_bits()
+        + red.header_bits()
+        + blue.header_bits()
+        + alpha.header_bits()
+        + dist.header_bits();
+
     BestStreamPlan {
         refs: BackwardRefs {
             tokens: vec![RefToken::Literals(count as u32)],
         },
         cache_bits: 0,
         trees: HuffmanTreeGroup {
-            green: HuffmanCode::build(&green_f),
-            red: HuffmanCode::build(&red_f),
-            blue: HuffmanCode::build(&blue_f),
-            alpha: HuffmanCode::build(&alpha_f),
-            dist: HuffmanCode::build(&dist_f),
+            green,
+            red,
+            blue,
+            alpha,
+            dist,
         },
+        exact_stream_bits,
     }
 }
 
@@ -492,7 +509,7 @@ pub(crate) fn select_best_stream_plan(
     // Fast path: uniform transformed image -> 5 singleton trees with 0 payload bits.
     if let Some(&first) = argb.first() {
         if argb.iter().all(|&p| p == first) {
-            return build_uniform_stream_plan(first, argb.len());
+            return build_uniform_stream_plan(first, argb.len(), use_distance_map);
         }
     }
 
@@ -552,6 +569,7 @@ pub(crate) fn select_best_stream_plan(
                     max_cache_bits,
                 );
                 if bits < best_exact_bits {
+                    best_exact_bits = bits;
                     best_cache_bits = cb;
                     best_trees = trees;
                     std::mem::swap(&mut best_refs, &mut scratch_refs);
@@ -560,10 +578,13 @@ pub(crate) fn select_best_stream_plan(
         }
     }
 
+    let exact_stream_bits = best_exact_bits + 1 + u64::from(use_distance_map);
+
     BestStreamPlan {
         refs: best_refs,
         cache_bits: best_cache_bits,
         trees: best_trees,
+        exact_stream_bits,
     }
 }
 

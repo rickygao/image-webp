@@ -1,0 +1,574 @@
+//! VP8L transform pipeline: Subtract Green, Predictor, Cross-Color, and Color Indexing.
+
+use std::io::{self, Write};
+
+use crate::ColorType;
+
+use super::bit_writer::BitWriter;
+use super::color_cache::MAX_COLOR_CACHE_BITS;
+use super::huffman::HuffmanCode;
+use super::lz77::{argb_alpha, argb_blue, argb_green, argb_red, pack_argb};
+use super::stream_plan::{select_best_stream_plan, BestStreamPlan};
+use super::write_image_stream_plan;
+
+pub(crate) mod color;
+pub(crate) mod palette;
+pub(crate) mod predictor;
+
+use color::apply_cross_color_transform_if_profitable;
+use palette::try_apply_color_indexing;
+use predictor::apply_predictor_transform;
+
+const PREDICTOR_SUBIMAGE_CACHE_BITS: u8 = 0;
+const CROSS_COLOR_SUBIMAGE_CACHE_BITS: u8 = 6;
+const PALETTE_SUBIMAGE_CACHE_BITS: u8 = 4;
+
+/// Computes `ceil(size / 2^bits)` matching RFC 9649 sub-image dimension rules.
+#[inline(always)]
+pub(crate) const fn subsample_size(size: usize, bits: u8) -> usize {
+    (size + (1usize << bits) - 1) >> bits
+}
+
+/// Component-wise wrapping subtraction `(a_c - b_c) mod 256` on all 4 channels in parallel.
+#[inline(always)]
+pub(crate) const fn sub_pixels(a: u32, b: u32) -> u32 {
+    let rb = ((a & 0x00ff_00ff) | 0x0100_0100).wrapping_sub(b & 0x00ff_00ff) & 0x00ff_00ff;
+    let ag =
+        (((a >> 8) & 0x00ff_00ff) | 0x0100_0100).wrapping_sub((b >> 8) & 0x00ff_00ff) & 0x00ff_00ff;
+    rb | (ag << 8)
+}
+
+/// Applies the forward Subtract Green transform (`r -= g`, `b -= g`) in place.
+#[inline]
+pub(crate) fn apply_subtract_green(argb: &mut [u32]) {
+    for p in argb {
+        let g = argb_green(*p);
+        let r = argb_red(*p).wrapping_sub(g);
+        let b = argb_blue(*p).wrapping_sub(g);
+        *p = pack_argb(argb_alpha(*p), r, g, b);
+    }
+}
+
+/// A compiled transform sub-image ready for exact bit accounting and recursive emission.
+pub(crate) struct CompiledSubImage {
+    pub(crate) width: usize,
+    pub(crate) data: Vec<u32>,
+    pub(crate) plan: BestStreamPlan,
+}
+
+impl CompiledSubImage {
+    fn compile(data: Vec<u32>, width: usize, max_cache_bits: u8) -> Self {
+        let plan = select_best_stream_plan(&data, width, false, max_cache_bits);
+        Self { width, data, plan }
+    }
+}
+
+/// Algebraic representation of an applied VP8L forward transform in stream emission order.
+pub(crate) enum AppliedTransform {
+    /// Subtract Green transform (type 2; 3 bits, no sub-image).
+    SubtractGreen,
+    /// Tiled Predictor transform (type 0; `size_bits in 2..=9`, mode in Green channel).
+    Predictor {
+        size_bits: u8,
+        subimage: CompiledSubImage,
+    },
+    /// Tiled Cross-Color transform (type 1; `size_bits in 2..=9`, multipliers in R/G/B).
+    CrossColor {
+        size_bits: u8,
+        subimage: CompiledSubImage,
+    },
+    /// Color Indexing transform (type 3; `1..=256` delta-encoded palette entries).
+    ColorIndexing { subimage: CompiledSubImage },
+}
+
+impl AppliedTransform {
+    /// Exact number of bitstream bits required to serialize this transform (flag + header + sub-image).
+    pub(crate) fn exact_bits(&self) -> u64 {
+        match self {
+            // 1 (present) + 2 (type 2)
+            Self::SubtractGreen => 3,
+            // 1 (present) + 2 (type 0) + 3 (size_bits - 2) + sub-image stream
+            Self::Predictor { subimage, .. } => 6 + subimage.plan.exact_stream_bits,
+            // 1 (present) + 2 (type 1) + 3 (size_bits - 2) + sub-image stream
+            Self::CrossColor { subimage, .. } => 6 + subimage.plan.exact_stream_bits,
+            // 1 (present) + 2 (type 3) + 8 (table_size - 1) + palette sub-image stream
+            Self::ColorIndexing { subimage } => 11 + subimage.plan.exact_stream_bits,
+        }
+    }
+
+    /// Writes this transform's header and recursive sub-image stream (`is_argb_img = false`) to `w`.
+    fn write<W: Write>(&self, w: &mut BitWriter<W>) -> io::Result<()> {
+        w.write_bit(true)?; // transform present
+        match self {
+            Self::Predictor {
+                size_bits,
+                subimage,
+            } => {
+                w.write_bits(0b00, 2)?;
+                w.write_bits(u64::from(*size_bits - 2), 3)?;
+                write_image_stream_plan(
+                    w,
+                    &subimage.data,
+                    &subimage.plan,
+                    subimage.width,
+                    false,
+                    false,
+                )
+            }
+            Self::CrossColor {
+                size_bits,
+                subimage,
+            } => {
+                w.write_bits(0b01, 2)?;
+                w.write_bits(u64::from(*size_bits - 2), 3)?;
+                write_image_stream_plan(
+                    w,
+                    &subimage.data,
+                    &subimage.plan,
+                    subimage.width,
+                    false,
+                    false,
+                )
+            }
+            Self::SubtractGreen => w.write_bits(0b10, 2),
+            Self::ColorIndexing { subimage } => {
+                w.write_bits(0b11, 2)?;
+                w.write_bits((subimage.data.len() - 1) as u64, 8)?;
+                write_image_stream_plan(
+                    w,
+                    &subimage.data,
+                    &subimage.plan,
+                    subimage.width,
+                    false,
+                    false,
+                )
+            }
+        }
+    }
+}
+
+/// Writes the complete VP8L transform list followed by the terminating `0` bit.
+pub(crate) fn write_transforms<W: Write>(
+    w: &mut BitWriter<W>,
+    transforms: &[AppliedTransform],
+) -> io::Result<()> {
+    for transform in transforms {
+        transform.write(w)?;
+    }
+    w.write_bit(false) // transforms done
+}
+
+/// Complete compiled VP8L frame plan (transforms + transformed main ARGB pixels + stream plan).
+pub(crate) struct TransformedFramePlan {
+    pub(crate) transforms: Vec<AppliedTransform>,
+    pub(crate) width: usize,
+    pub(crate) pixels: Vec<u32>,
+    pub(crate) main_plan: BestStreamPlan,
+    pub(crate) total_bits: u64,
+}
+
+impl TransformedFramePlan {
+    fn from_parts(
+        transforms: Vec<AppliedTransform>,
+        width: usize,
+        pixels: Vec<u32>,
+        main_plan: BestStreamPlan,
+    ) -> Self {
+        let transform_bits: u64 = transforms.iter().map(AppliedTransform::exact_bits).sum();
+        // +1 for the terminating `0` bit after the transform list.
+        let total_bits = transform_bits + 1 + main_plan.exact_stream_bits;
+        Self {
+            transforms,
+            width,
+            pixels,
+            main_plan,
+            total_bits,
+        }
+    }
+}
+
+/// Computes the exact sum of literal Huffman `total_bits` across the active channels of `argb`.
+///
+/// Using real prefix-code bit costs rather than raw sample entropy avoids small-sample overfitting
+/// on incompressible noise (where 14-mode selection shaves sample entropy while actual Huffman
+/// code lengths remain 8 bits/channel).
+fn exact_channel_huffman_bits(argb: &[u32], is_color: bool, is_alpha: bool) -> u64 {
+    let mut g = [0u32; 256];
+    let mut r = [0u32; 256];
+    let mut b = [0u32; 256];
+    let mut a = [0u32; 256];
+
+    for &p in argb {
+        g[usize::from(argb_green(p))] += 1;
+        if is_color {
+            r[usize::from(argb_red(p))] += 1;
+            b[usize::from(argb_blue(p))] += 1;
+        }
+        if is_alpha {
+            a[usize::from(argb_alpha(p))] += 1;
+        }
+    }
+
+    let mut total = HuffmanCode::build(&g).total_bits(&g);
+    if is_color {
+        total += HuffmanCode::build(&r).total_bits(&r) + HuffmanCode::build(&b).total_bits(&b);
+    }
+    if is_alpha {
+        total += HuffmanCode::build(&a).total_bits(&a);
+    }
+    total
+}
+
+/// Evaluates the VP8L transform pipelines (Uniform fast path, Color Indexing, and Spatial
+/// SubtractGreen + Predictor + Cross-Color) and returns the exact bit-minimum `TransformedFramePlan`.
+pub(crate) fn select_best_transform_plan(
+    raw_argb: Vec<u32>,
+    width: usize,
+    height: usize,
+    color: ColorType,
+    use_predictor: bool,
+) -> TransformedFramePlan {
+    debug_assert_eq!(width * height, raw_argb.len());
+
+    // Fast path: uniform image needs zero transforms -> 5 singleton trees, 0 payload bits.
+    if let Some(&first) = raw_argb.first() {
+        if raw_argb.iter().all(|&p| p == first) {
+            let main_plan = select_best_stream_plan(&raw_argb, width, true, MAX_COLOR_CACHE_BITS);
+            return TransformedFramePlan::from_parts(Vec::new(), width, raw_argb, main_plan);
+        }
+    }
+
+    let (is_color, is_alpha) = match color {
+        ColorType::L8 => (false, false),
+        ColorType::La8 => (false, true),
+        ColorType::Rgb8 => (true, false),
+        ColorType::Rgba8 => (true, true),
+    };
+
+    // 1. Check Color Indexing candidacy (<= 256 unique colors).
+    // Skip for L8: SubtractGreen already yields an identical 1-channel green stream with 0 palette cost.
+    let palette_out = if color != ColorType::L8 {
+        try_apply_color_indexing(&raw_argb, width, height)
+    } else {
+        None
+    };
+
+    let mut best_plan: Option<TransformedFramePlan> = None;
+
+    if let Some(pal) = palette_out {
+        let pal_width = pal.packed_width;
+        let pal_len = pal.delta_palette.len();
+        let pal_pack_bits = pal.pack_bits;
+        let pal_sub =
+            CompiledSubImage::compile(pal.delta_palette, pal_len, PALETTE_SUBIMAGE_CACHE_BITS);
+
+        // Plain Color Indexing (always mandatory for bit-packed `pack_bits > 0`; never run Predictor
+        // on bit-packed multi-pixel bytes).
+        let main_plan = select_best_stream_plan(&pal.pixels, pal_width, true, MAX_COLOR_CACHE_BITS);
+        let plain_bits = pal_sub.plan.exact_stream_bits + 11 + 1 + main_plan.exact_stream_bits;
+
+        // For 8-bit unpacked palettes (`pack_bits == 0`, 17..=256 colors), also evaluate whether
+        // Predictor on the ordered indices improves compression when allowed.
+        let pred_candidate = if pal_pack_bits == 0 && use_predictor && pal.pixels.len() >= 256 {
+            let orig_bits = exact_channel_huffman_bits(&pal.pixels, false, false);
+            let pred = apply_predictor_transform(&pal.pixels, pal_width, height, false, false);
+            let pred_sub = CompiledSubImage::compile(
+                pred.modes,
+                pred.block_width,
+                PREDICTOR_SUBIMAGE_CACHE_BITS,
+            );
+            let pred_bits = exact_channel_huffman_bits(&pred.residuals, false, false);
+            if pred_bits + pred_sub.plan.exact_stream_bits + 6 < orig_bits {
+                let pred_main =
+                    select_best_stream_plan(&pred.residuals, pal_width, true, MAX_COLOR_CACHE_BITS);
+                let pred_total_bits = pal_sub.plan.exact_stream_bits
+                    + 11
+                    + pred_sub.plan.exact_stream_bits
+                    + 6
+                    + 1
+                    + pred_main.exact_stream_bits;
+                if pred_total_bits < plain_bits {
+                    Some((pred.size_bits, pred_sub, pred.residuals, pred_main))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let pal_plan = match pred_candidate {
+            Some((size_bits, pred_sub, residuals, pred_main)) => {
+                let transforms = vec![
+                    AppliedTransform::ColorIndexing { subimage: pal_sub },
+                    AppliedTransform::Predictor {
+                        size_bits,
+                        subimage: pred_sub,
+                    },
+                ];
+                TransformedFramePlan::from_parts(transforms, pal_width, residuals, pred_main)
+            }
+            None => {
+                let transforms = vec![AppliedTransform::ColorIndexing { subimage: pal_sub }];
+                TransformedFramePlan::from_parts(transforms, pal_width, pal.pixels, main_plan)
+            }
+        };
+
+        // For non-tiny bit-packed palette images (`<= 16` colors) already achieving < 1.5 bpp,
+        // accept Color Indexing directly without paying for a full Spatial Predictor + Cross-Color pass.
+        if pal_pack_bits > 0
+            && raw_argb.len() >= 1024
+            && pal_plan.total_bits * 2 < (raw_argb.len() as u64) * 3
+        {
+            return pal_plan;
+        }
+        best_plan = Some(pal_plan);
+    }
+
+    // 2. Build the Spatial pipeline directly consuming `raw_argb` (zero extra full-image clone!).
+    let mut spatial_pixels = raw_argb;
+    let mut spatial_transforms = Vec::with_capacity(3);
+
+    // Subtract Green: zero-cost for L8/La8 (zeros R & B) and strong decorrelator for RGB/RGBA.
+    apply_subtract_green(&mut spatial_pixels);
+    spatial_transforms.push(AppliedTransform::SubtractGreen);
+
+    // Predictor (when allowed and exact channel Huffman bits + sub-image cost improve over raw).
+    if use_predictor && ((width > 1 && height > 1) || spatial_pixels.len() >= 4) {
+        let orig_bits = exact_channel_huffman_bits(&spatial_pixels, is_color, is_alpha);
+        let pred = apply_predictor_transform(&spatial_pixels, width, height, is_color, is_alpha);
+        let pred_sub =
+            CompiledSubImage::compile(pred.modes, pred.block_width, PREDICTOR_SUBIMAGE_CACHE_BITS);
+        let pred_bits = exact_channel_huffman_bits(&pred.residuals, is_color, is_alpha);
+
+        if pred_bits + pred_sub.plan.exact_stream_bits + 6 < orig_bits {
+            spatial_pixels = pred.residuals;
+            spatial_transforms.push(AppliedTransform::Predictor {
+                size_bits: pred.size_bits,
+                subimage: pred_sub,
+            });
+        }
+    }
+
+    // Cross-Color transform (color images only, gated on net entropy savings > sub-image cost).
+    if is_color {
+        if let Some(cc) =
+            apply_cross_color_transform_if_profitable(&mut spatial_pixels, width, height)
+        {
+            let cc_sub =
+                CompiledSubImage::compile(cc.data, cc.block_width, CROSS_COLOR_SUBIMAGE_CACHE_BITS);
+            spatial_transforms.push(AppliedTransform::CrossColor {
+                size_bits: cc.size_bits,
+                subimage: cc_sub,
+            });
+        }
+    }
+
+    let spatial_main = select_best_stream_plan(&spatial_pixels, width, true, MAX_COLOR_CACHE_BITS);
+    let spatial_plan =
+        TransformedFramePlan::from_parts(spatial_transforms, width, spatial_pixels, spatial_main);
+
+    match best_plan {
+        Some(pal_plan) if pal_plan.total_bits < spatial_plan.total_bits => pal_plan,
+        _ => spatial_plan,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+    use crate::{EncoderParams, WebPDecoder, WebPEncoder};
+
+    fn assert_dual_decode(
+        encoded: &[u8],
+        expected_width: u32,
+        expected_height: u32,
+        expected: &[u8],
+        has_alpha: bool,
+    ) {
+        let mut dec = WebPDecoder::new(Cursor::new(encoded)).unwrap();
+        assert_eq!(dec.dimensions(), (expected_width, expected_height));
+        assert_eq!(dec.has_alpha(), has_alpha);
+        let mut ours = vec![0u8; expected.len()];
+        dec.read_image(&mut ours).unwrap();
+        assert_eq!(ours, expected, "image-webp decode mismatch");
+
+        let lw = webp::Decoder::new(encoded)
+            .decode()
+            .expect("libwebp decode failed");
+        assert_eq!((lw.width(), lw.height()), (expected_width, expected_height));
+        assert_eq!(&*lw, expected, "libwebp decode mismatch");
+    }
+
+    #[test]
+    fn pipeline_exercises_subtract_green_predictor_and_cross_color_with_exact_bit_accounting() {
+        let width = 64usize;
+        let height = 64usize;
+        // Correlated smooth color image (> 256 unique colors) so Spatial triggers all 3 transforms:
+        // SubtractGreen + Predictor + CrossColor.
+        let mut state = 0x517c_c1b7_2722_0a95u64;
+        let mut rgb = Vec::with_capacity(width * height * 3);
+        let mut argb = Vec::with_capacity(width * height);
+        for y in 0..height {
+            for x in 0..width {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let dg = ((state & 0x1f) as i32) - 16;
+                let dr = (((state >> 5) & 0x7) as i32) - 3;
+                let db = (((state >> 8) & 0x7) as i32) - 3;
+                let g = ((x * 2 + y * 2) as i32 + dg).clamp(20, 235) as u8;
+                // Strong non-unit slope plus small independent jitter (> 256 unique colors)
+                // so Spatial triggers SubtractGreen + Predictor + CrossColor.
+                let r = ((i32::from(g) * 3 / 2 + dr).clamp(0, 255)) as u8;
+                let b = ((i32::from(g) / 3 + i32::from(r) / 4 + db).clamp(0, 255)) as u8;
+                rgb.extend_from_slice(&[r, g, b]);
+                argb.push(pack_argb(255, r, g, b));
+            }
+        }
+
+        let plan = select_best_transform_plan(argb, width, height, ColorType::Rgb8, true);
+        assert!(
+            plan.transforms
+                .iter()
+                .any(|t| matches!(t, AppliedTransform::SubtractGreen)),
+            "expected SubtractGreen"
+        );
+        assert!(
+            plan.transforms
+                .iter()
+                .any(|t| matches!(t, AppliedTransform::Predictor { .. })),
+            "expected Predictor"
+        );
+        assert!(
+            plan.transforms
+                .iter()
+                .any(|t| matches!(t, AppliedTransform::CrossColor { .. })),
+            "expected CrossColor"
+        );
+
+        // Verify exact bit-accounting matches actual serialized byte count.
+        let mut body = Vec::new();
+        {
+            let mut w = BitWriter::new(&mut body);
+            write_transforms(&mut w, &plan.transforms).unwrap();
+            write_image_stream_plan(
+                &mut w,
+                &plan.pixels,
+                &plan.main_plan,
+                plan.width,
+                true,
+                true,
+            )
+            .unwrap();
+            w.flush().unwrap();
+        }
+        assert_eq!(
+            body.len(),
+            (plan.total_bits as usize).div_ceil(8),
+            "plan.total_bits={} does not match serialized {} bytes",
+            plan.total_bits,
+            body.len()
+        );
+
+        // Full WebPEncoder dual-decoder verification (both predictor=true and predictor=false).
+        let mut out = Vec::new();
+        WebPEncoder::new(&mut out)
+            .encode(&rgb, width as u32, height as u32, ColorType::Rgb8)
+            .unwrap();
+        assert_dual_decode(&out, width as u32, height as u32, &rgb, false);
+
+        let mut no_pred_params = EncoderParams::default();
+        no_pred_params.use_predictor_transform = false;
+        let mut out_no_pred = Vec::new();
+        let mut enc = WebPEncoder::new(&mut out_no_pred);
+        enc.set_params(no_pred_params);
+        enc.encode(&rgb, width as u32, height as u32, ColorType::Rgb8)
+            .unwrap();
+        assert_dual_decode(&out_no_pred, width as u32, height as u32, &rgb, false);
+    }
+
+    #[test]
+    fn pipeline_selects_palette_with_exact_alpha_preservation_and_honors_no_predictor() {
+        let width = 64usize;
+        let height = 64usize;
+        // 8-color RGBA sprite including non-zero RGB under A == 0 (tests exact=true preservation).
+        let pal: [[u8; 4]; 8] = [
+            [123, 45, 67, 0], // non-zero RGB under fully transparent alpha!
+            [200, 10, 20, 0], // second distinct transparent pixel!
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
+            [255, 255, 0, 192],
+            [0, 255, 255, 128],
+            [255, 255, 255, 255],
+        ];
+        let mut rgba = Vec::with_capacity(width * height * 4);
+        let mut argb = Vec::with_capacity(width * height);
+        for y in 0..height {
+            for x in 0..width {
+                let c = pal[((x / 4) + (y / 4) * 3) % pal.len()];
+                rgba.extend_from_slice(&c);
+                argb.push(pack_argb(c[3], c[0], c[1], c[2]));
+            }
+        }
+
+        let plan = select_best_transform_plan(argb.clone(), width, height, ColorType::Rgba8, true);
+        assert!(
+            plan.transforms
+                .iter()
+                .any(|t| matches!(t, AppliedTransform::ColorIndexing { .. })),
+            "expected ColorIndexing on 8-color sprite"
+        );
+        assert!(
+            !plan
+                .transforms
+                .iter()
+                .any(|t| matches!(t, AppliedTransform::Predictor { .. })),
+            "bit-packed palette must never emit Predictor"
+        );
+
+        let mut out = Vec::new();
+        WebPEncoder::new(&mut out)
+            .encode(&rgba, width as u32, height as u32, ColorType::Rgba8)
+            .unwrap();
+        assert_dual_decode(&out, width as u32, height as u32, &rgba, true);
+
+        // Also test 64-color unpacked palette with use_predictor = false (must NEVER emit Predictor).
+        let mut argb64 = Vec::with_capacity(width * height);
+        let mut rgba64 = Vec::with_capacity(width * height * 4);
+        for y in 0..height {
+            for x in 0..width {
+                let idx = ((x / 2 + y * 3) % 64) as u8;
+                let r = idx.wrapping_mul(4);
+                let g = idx.wrapping_mul(3).wrapping_add(10);
+                let b = 255 - idx.wrapping_mul(4);
+                let a = if idx == 0 { 0 } else { 255 };
+                rgba64.extend_from_slice(&[r, g, b, a]);
+                argb64.push(pack_argb(a, r, g, b));
+            }
+        }
+        let plan_no_pred =
+            select_best_transform_plan(argb64, width, height, ColorType::Rgba8, false);
+        assert!(
+            !plan_no_pred
+                .transforms
+                .iter()
+                .any(|t| matches!(t, AppliedTransform::Predictor { .. })),
+            "use_predictor=false must never emit Predictor"
+        );
+
+        let mut params = EncoderParams::default();
+        params.use_predictor_transform = false;
+        let mut out64 = Vec::new();
+        let mut enc = WebPEncoder::new(&mut out64);
+        enc.set_params(params);
+        enc.encode(&rgba64, width as u32, height as u32, ColorType::Rgba8)
+            .unwrap();
+        assert_dual_decode(&out64, width as u32, height as u32, &rgba64, true);
+    }
+}
