@@ -571,7 +571,11 @@ impl SlidingHashChain {
             min_dist_cost_from_sym,
         } = query;
 
-        if pos == 0 || max_len < 2 || best_len >= GOOD_ENOUGH_MATCH_LEN || best_len == max_len {
+        if pos == 0
+            || max_len < 2
+            || best_len >= GOOD_ENOUGH_MATCH_LEN
+            || (min_dc_len == max_len && min_dc <= min_dist_cost_from_sym[0])
+        {
             return;
         }
         debug_assert!(self.inserted_up_to <= pos);
@@ -716,7 +720,9 @@ impl SlidingHashChain {
                     best_overall_len = len;
                 }
                 emit(len, dist, dc);
-                if len >= GOOD_ENOUGH_MATCH_LEN || len == max_len {
+                if len >= GOOD_ENOUGH_MATCH_LEN
+                    || (len == max_len && dc <= min_dist_cost_from_sym[0])
+                {
                     break;
                 }
                 if best_overall_len >= 24 {

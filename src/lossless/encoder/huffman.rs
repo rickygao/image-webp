@@ -795,8 +795,7 @@ fn emit_nonzero_run(val: u8, mut run: usize, prev_code_len: u8, out: &mut Vec<Cl
         run -= 1;
     }
     while run >= 3 {
-        // Avoid a 2-literal tail (`run == 8` -> `5 + 3` uses 2 RLE16 tokens instead of 3).
-        let chunk = if run == 8 { 5 } else { run.min(6) };
+        let chunk = run.min(6);
         out.push(ClToken::repeat_prev(chunk));
         run -= chunk;
     }

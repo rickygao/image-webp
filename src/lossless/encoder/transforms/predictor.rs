@@ -986,17 +986,20 @@ mod tests {
 
     #[test]
     fn smoothed_predictor_residual_hists_match_actual_across_tile_right_tr_seam() {
-        // 16x8 (`size_bits = 3` -> 2x1 tiles, seam at x = 8) with a transparent pixel at `(8, 1)`
-        // whose smoothed RGB affects `(7, 2)` via TR across the tile seam.
+        // 16x8 (`size_bits = 3` -> 2x1 tiles, seam at x = 8) with diagonal-constant luminance
+        // `(7 * (x + y)^2 + 40) & 0xff` so tile 0 selects a TR-dependent mode (`3 | 5 | 9 | 10`),
+        // and a transparent pixel at `(8, 1)` whose smoothed RGB affects `(7, 2)` via TR across
+        // the tile seam.
         let width = 16usize;
         let height = 8usize;
         let mut argb = Vec::with_capacity(width * height);
         for y in 0..height {
             for x in 0..width {
-                let p = if (x == 8 && y == 1) || ((x + y) % 5 == 0 && y > 0) {
+                let p = if x == 8 && y == 1 {
                     0
                 } else {
-                    let l = ((x * 13 + y * 19 + 40) & 0xff) as u8;
+                    let s = x + y;
+                    let l = ((7 * s * s + 40) & 0xff) as u8;
                     pack_argb(255, l, l, l)
                 };
                 argb.push(p);
@@ -1010,6 +1013,11 @@ mod tests {
             select_predictor_modes(ImageView::new(&argb, width, height), channels, false, true);
         assert_eq!(plan.size_bits, 3);
         assert_eq!(plan.block_width, 2);
+        let mode0 = argb_green(plan.modes[0]);
+        assert!(
+            matches!(mode0, 3 | 5 | 9 | 10),
+            "expected tile 0 to select a TR-dependent predictor mode, got mode {mode0}"
+        );
 
         let mut work = argb;
         smooth_transparent_for_predictor(&mut work, width, height, plan.size_bits, &plan.modes);

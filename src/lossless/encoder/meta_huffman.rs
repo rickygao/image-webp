@@ -613,56 +613,31 @@ pub(crate) fn build_meta_huffman_plan(
         .map(|origin| origin.map(|c| cluster_to_group[resolve_cluster_root(&merged_into, c)]))
         .collect();
 
-    let (tile_to_group, groups, groups_exact_bits) = if alive_indices.len() == initial_clusters
-        && initial_clusters <= EXACT_ALL_PAIRS_LIMIT
-    {
-        // Exhaustive all-pairs search found zero profitable merges: each non-empty tile's own
-        // Huffman tree is already optimal for its histogram, so compile directly.
-        drop(clusters);
-        let mut raw_tile_group = tile_origin_group;
-        fill_empty_tile_neighbors(&mut raw_tile_group, grid);
-        let (tile_to_group, num_groups) = compact_group_ids(&raw_tile_group, alive_indices.len())?;
-        let mut groups = Vec::with_capacity(num_groups);
-        let mut groups_exact_bits = 0u64;
-        for (tile_idx, &non_empty) in tile_non_empty.iter().enumerate() {
-            if !non_empty {
-                continue;
-            }
-            debug_assert_eq!(usize::from(tile_to_group[tile_idx]), groups.len());
-            let (trees, group_bits) = tile_hists[tile_idx].build_trees_with_group_cost();
-            groups_exact_bits += group_bits;
-            groups.push(trees);
-        }
-        debug_assert_eq!(groups.len(), num_groups);
-        (tile_to_group, groups, groups_exact_bits)
-    } else {
-        let initial_groups: Vec<ProvisionalGroup> = alive_indices
-            .iter()
-            .map(|&idx| ProvisionalGroup::from_histogram(&clusters[idx].hist))
-            .collect();
+    let initial_groups: Vec<ProvisionalGroup> = alive_indices
+        .iter()
+        .map(|&idx| ProvisionalGroup::from_histogram(&clusters[idx].hist))
+        .collect();
 
-        // Free all cluster histograms before reassignment and final compilation.
-        drop(clusters);
+    // Free all cluster histograms before reassignment and final compilation.
+    drop(clusters);
 
-        let mut raw_tile_group = assign_tiles_to_groups(
-            &tile_hists,
-            &tile_origin_group,
-            &tile_green_used,
-            &initial_groups,
-        );
-        drop(initial_groups);
-        fill_empty_tile_neighbors(&mut raw_tile_group, grid);
-        let (tile_to_group, num_groups) = compact_group_ids(&raw_tile_group, alive_indices.len())?;
-        let (groups, groups_exact_bits) = compile_final_groups(
-            &tile_hists,
-            &tile_non_empty,
-            &tile_green_used,
-            &tile_to_group,
-            num_groups,
-            cache_bits,
-        );
-        (tile_to_group, groups, groups_exact_bits)
-    };
+    let mut raw_tile_group = assign_tiles_to_groups(
+        &tile_hists,
+        &tile_origin_group,
+        &tile_green_used,
+        &initial_groups,
+    );
+    drop(initial_groups);
+    fill_empty_tile_neighbors(&mut raw_tile_group, grid);
+    let (tile_to_group, num_groups) = compact_group_ids(&raw_tile_group, alive_indices.len())?;
+    let (groups, groups_exact_bits) = compile_final_groups(
+        &tile_hists,
+        &tile_non_empty,
+        &tile_green_used,
+        &tile_to_group,
+        num_groups,
+        cache_bits,
+    );
 
     // Pack entropy image per RFC 9649 Section 3.5.3: A = 255, R = id >> 8, G = id & 0xff, B = 0.
     let entropy_image_data: Vec<u32> = tile_to_group
