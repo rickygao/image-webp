@@ -291,6 +291,7 @@ impl HuffmanCode {
 
 /// Computes optimal length-limited Huffman code lengths (`<= max_bits`) for `frequencies`.
 ///
+/// Uses a zero-allocation stack path for small alphabets (`<= 19` symbols, e.g. code-length trees).
 /// Returns the number of active symbols (`frequency > 0`). For `<= 1` active symbols, `lengths`
 /// is left all zeros.
 pub(crate) fn build_huffman_lengths(
@@ -301,6 +302,51 @@ pub(crate) fn build_huffman_lengths(
     assert_eq!(frequencies.len(), lengths.len());
     assert!((1..=MAX_HUFFMAN_BITS).contains(&max_bits));
     lengths.fill(0);
+
+    if frequencies.len() <= CODE_LENGTH_CODES {
+        let mut leaves = [(0u64, 0u16); CODE_LENGTH_CODES];
+        let mut n = 0usize;
+        for (sym, &freq) in frequencies.iter().enumerate() {
+            if freq > 0 {
+                leaves[n] = (u64::from(freq), sym as u16);
+                n += 1;
+            }
+        }
+        if n <= 1 {
+            return n;
+        }
+        if n == 2 {
+            lengths[usize::from(leaves[0].1)] = 1;
+            lengths[usize::from(leaves[1].1)] = 1;
+            return 2;
+        }
+        assert!(
+            n <= (1usize << max_bits),
+            "alphabet has {n} active symbols, exceeding 2^{max_bits}"
+        );
+        let active = &mut leaves[..n];
+        active.sort_unstable();
+
+        let mut internals = [(0u64, 0usize, 0usize); CODE_LENGTH_CODES - 1];
+        let mut depths = [0u16; 2 * CODE_LENGTH_CODES - 1];
+        let max_depth = build_unconstrained_depths_into(
+            active,
+            &mut internals[..n - 1],
+            &mut depths[..2 * n - 1],
+        );
+        if max_depth <= u16::from(max_bits) {
+            for (idx, &(_, sym)) in active.iter().enumerate() {
+                lengths[usize::from(sym)] = depths[idx] as u8;
+            }
+        } else if max_bits <= MAX_CODE_LENGTH_BITS {
+            package_merge_small(active, max_bits, lengths);
+        } else {
+            package_merge(active, max_bits, lengths);
+        }
+
+        debug_assert_kraft_valid(frequencies, lengths, max_bits);
+        return n;
+    }
 
     let mut leaves: Vec<(u64, u16)> = frequencies
         .iter()
@@ -328,7 +374,9 @@ pub(crate) fn build_huffman_lengths(
 
     // Fast path: linear-time two-queue unconstrained Huffman. If its maximum depth is within
     // `max_bits`, it is already globally optimal.
-    let (depths, max_depth) = build_unconstrained_depths(&leaves);
+    let mut internals = vec![(0u64, 0usize, 0usize); n - 1];
+    let mut depths = vec![0u16; 2 * n - 1];
+    let max_depth = build_unconstrained_depths_into(&leaves, &mut internals, &mut depths);
     if max_depth <= u16::from(max_bits) {
         for (idx, &(_, sym)) in leaves.iter().enumerate() {
             lengths[usize::from(sym)] = depths[idx] as u8;
@@ -341,16 +389,20 @@ pub(crate) fn build_huffman_lengths(
     n
 }
 
-fn build_unconstrained_depths(leaves: &[(u64, u16)]) -> (Vec<u16>, u16) {
+fn build_unconstrained_depths_into(
+    leaves: &[(u64, u16)],
+    internals: &mut [(u64, usize, usize)],
+    depths: &mut [u16],
+) -> u16 {
     let n = leaves.len();
-    let mut internals: Vec<(u64, usize, usize)> = Vec::with_capacity(n - 1);
+    debug_assert_eq!(internals.len(), n - 1);
+    debug_assert_eq!(depths.len(), 2 * n - 1);
+
     let mut leaf_idx = 0usize;
     let mut int_idx = 0usize;
 
-    let mut pop_min = |internals: &[(u64, usize, usize)]| -> (u64, usize) {
-        if leaf_idx < n
-            && (int_idx >= internals.len() || leaves[leaf_idx].0 <= internals[int_idx].0)
-        {
+    let mut pop_min = |internals: &[(u64, usize, usize)], int_len: usize| -> (u64, usize) {
+        if leaf_idx < n && (int_idx >= int_len || leaves[leaf_idx].0 <= internals[int_idx].0) {
             let res = (leaves[leaf_idx].0, leaf_idx);
             leaf_idx += 1;
             res
@@ -361,13 +413,13 @@ fn build_unconstrained_depths(leaves: &[(u64, u16)]) -> (Vec<u16>, u16) {
         }
     };
 
-    for _ in 0..n - 1 {
-        let (w1, c1) = pop_min(&internals);
-        let (w2, c2) = pop_min(&internals);
-        internals.push((w1 + w2, c1, c2));
+    for slot in 0..n - 1 {
+        let (w1, c1) = pop_min(internals, slot);
+        let (w2, c2) = pop_min(internals, slot);
+        internals[slot] = (w1 + w2, c1, c2);
     }
 
-    let mut depths = vec![0u16; 2 * n - 1];
+    depths.fill(0);
     let mut max_depth = 0u16;
     for k in (0..n - 1).rev() {
         let d = depths[n + k] + 1;
@@ -379,8 +431,80 @@ fn build_unconstrained_depths(leaves: &[(u64, u16)]) -> (Vec<u16>, u16) {
         }
     }
 
-    depths.truncate(n);
-    (depths, max_depth)
+    max_depth
+}
+
+/// Zero-allocation stack Package-Merge for small alphabets (`<= 19` symbols, `max_bits <= 7`).
+fn package_merge_small(leaves: &[(u64, u16)], max_bits: u8, lengths: &mut [u8]) {
+    const MAX_LIST: usize = 2 * CODE_LENGTH_CODES;
+    let n = leaves.len();
+    let max_bits = usize::from(max_bits);
+    debug_assert!(
+        (2..=CODE_LENGTH_CODES).contains(&n) && max_bits <= usize::from(MAX_CODE_LENGTH_BITS)
+    );
+
+    let mut is_leaf_levels = [[false; MAX_LIST]; MAX_CODE_LENGTH_BITS as usize];
+    let mut prev_weights = [0u64; MAX_LIST];
+    let mut curr_weights = [0u64; MAX_LIST];
+    let mut pkg_weights = [0u64; CODE_LENGTH_CODES];
+
+    for (i, &(w, _)) in leaves.iter().enumerate() {
+        prev_weights[i] = w;
+        is_leaf_levels[max_bits - 1][i] = true;
+    }
+    let mut prev_len = n;
+
+    for level in (0..max_bits - 1).rev() {
+        let num_pkgs = prev_len / 2;
+        for p in 0..num_pkgs {
+            pkg_weights[p] = prev_weights[2 * p] + prev_weights[2 * p + 1];
+        }
+
+        let mut li = 0usize;
+        let mut pi = 0usize;
+        let mut out_len = 0usize;
+        while li < n && pi < num_pkgs {
+            if leaves[li].0 <= pkg_weights[pi] {
+                curr_weights[out_len] = leaves[li].0;
+                is_leaf_levels[level][out_len] = true;
+                li += 1;
+            } else {
+                curr_weights[out_len] = pkg_weights[pi];
+                is_leaf_levels[level][out_len] = false;
+                pi += 1;
+            }
+            out_len += 1;
+        }
+        while li < n {
+            curr_weights[out_len] = leaves[li].0;
+            is_leaf_levels[level][out_len] = true;
+            li += 1;
+            out_len += 1;
+        }
+        while pi < num_pkgs {
+            curr_weights[out_len] = pkg_weights[pi];
+            is_leaf_levels[level][out_len] = false;
+            pi += 1;
+            out_len += 1;
+        }
+
+        prev_weights[..out_len].copy_from_slice(&curr_weights[..out_len]);
+        prev_len = out_len;
+    }
+
+    lengths.fill(0);
+    let mut take = 2 * n - 2;
+    for level_flags in &is_leaf_levels[..max_bits] {
+        let num_leaves = level_flags[..take].iter().filter(|&&b| b).count();
+        for &(_, sym) in &leaves[..num_leaves] {
+            lengths[usize::from(sym)] += 1;
+        }
+        let num_packages = take - num_leaves;
+        take = num_packages * 2;
+        if take == 0 {
+            break;
+        }
+    }
 }
 
 /// Optimal length-limited prefix code assignment via the Package-Merge algorithm
@@ -544,18 +668,18 @@ fn build_normal_tree_plan(header_lengths: &[u8]) -> NormalTreePlan {
     let has_trailing_zeros = last_nz + 1 < alphabet_size;
 
     let mut scratch = Vec::with_capacity(alphabet_size);
-    let mut best_bits = u64::MAX;
-    let mut best_cfg = RLE_CANDIDATE_MODES[0];
-    let mut best_use_length = false;
+    let mut best: Option<(ClMetrics, RleConfig, bool)> = None;
 
     for &cfg in &RLE_CANDIDATE_MODES {
         // Candidate 1: Full (use_length = 0)
         tokenize_code_lengths(header_lengths, cfg, &mut scratch);
-        let full_bits = score_plan(&scratch, false);
-        if full_bits < best_bits {
-            best_bits = full_bits;
-            best_cfg = cfg;
-            best_use_length = false;
+        let full_metrics = compute_cl_metrics(&scratch, false);
+        let is_better = match &best {
+            None => true,
+            Some((b, _, _)) => full_metrics.header_bits < b.header_bits,
+        };
+        if is_better {
+            best = Some((full_metrics, cfg, false));
         }
 
         // Candidate 2: Trimmed trailing zeros (use_length = 1, max_symbol = tokens.len())
@@ -566,17 +690,22 @@ fn build_normal_tree_plan(header_lengths: &[u8]) -> NormalTreePlan {
                 scratch.push(ClToken::literal(0));
             }
             if scratch.len() >= 2 && scratch.len() <= alphabet_size {
-                let trim_bits = score_plan(&scratch, true);
-                if trim_bits < best_bits {
-                    best_bits = trim_bits;
-                    best_cfg = cfg;
-                    best_use_length = true;
+                let trim_metrics = compute_cl_metrics(&scratch, true);
+                let is_better = match &best {
+                    None => true,
+                    Some((b, _, _)) => trim_metrics.header_bits < b.header_bits,
+                };
+                if is_better {
+                    best = Some((trim_metrics, cfg, true));
                 }
             }
         }
     }
 
-    // Materialize the single winning plan once (reusing `scratch`, computing canonical codes once).
+    let (best_metrics, best_cfg, best_use_length) =
+        best.expect("at least one normal tree plan must be constructed");
+
+    // Materialize only the winning token stream, reusing `scratch` and the retained `best_metrics`.
     if best_use_length {
         tokenize_code_lengths(&header_lengths[..=last_nz], best_cfg, &mut scratch);
         if scratch.len() == 1 && alphabet_size >= 2 {
@@ -586,9 +715,7 @@ fn build_normal_tree_plan(header_lengths: &[u8]) -> NormalTreePlan {
         tokenize_code_lengths(header_lengths, best_cfg, &mut scratch);
     }
 
-    let plan = finalize_plan(scratch, best_use_length, alphabet_size);
-    debug_assert_eq!(plan.header_bits, best_bits);
-    plan
+    finalize_plan(scratch, best_metrics, best_use_length, alphabet_size)
 }
 
 fn tokenize_code_lengths(lengths: &[u8], cfg: RleConfig, out: &mut Vec<ClToken>) {
@@ -723,17 +850,16 @@ fn compute_cl_metrics(tokens: &[ClToken], use_length: bool) -> ClMetrics {
     }
 }
 
-/// Computes the exact header bit cost of `tokens` without allocating or assigning canonical codes.
-#[inline]
-fn score_plan(tokens: &[ClToken], use_length: bool) -> u64 {
-    compute_cl_metrics(tokens, use_length).header_bits
-}
-
-/// Materializes the winning candidate's `NormalTreePlan`, taking ownership of `tokens` cleanly.
-fn finalize_plan(tokens: Vec<ClToken>, use_length: bool, alphabet_size: usize) -> NormalTreePlan {
+/// Materializes the winning candidate's `NormalTreePlan` using its retained `ClMetrics`
+/// (avoiding recomputing `compute_cl_metrics`).
+fn finalize_plan(
+    tokens: Vec<ClToken>,
+    m: ClMetrics,
+    use_length: bool,
+    alphabet_size: usize,
+) -> NormalTreePlan {
     debug_assert!(!use_length || (tokens.len() >= 2 && tokens.len() <= alphabet_size));
 
-    let m = compute_cl_metrics(&tokens, use_length);
     let mut cl_codes = [0u16; CODE_LENGTH_CODES];
     if m.active_cl > 1 {
         assign_canonical_codes(&m.cl_lengths, MAX_CODE_LENGTH_BITS, &mut cl_codes);
@@ -1123,7 +1249,7 @@ mod tests {
             },
             &mut coupled_tokens,
         );
-        let coupled_bits = score_plan(&coupled_tokens, true);
+        let coupled_bits = compute_cl_metrics(&coupled_tokens, true).header_bits;
         assert!(
             plan.header_bits < coupled_bits,
             "expected decoupled RLE18 ({}) to beat coupled RLE17+RLE18 ({})",

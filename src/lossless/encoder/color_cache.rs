@@ -55,11 +55,32 @@ impl ColorCache {
         }
     }
 
+    /// Returns `Some(slot_index)` if `argb` is already stored in its initialized slot;
+    /// otherwise inserts `argb` into that slot and returns `None` (single hash & slot access).
+    #[inline(always)]
+    pub(crate) fn lookup_or_insert(&mut self, argb: u32) -> Option<u16> {
+        let idx = Self::hash(argb, self.bits);
+        let slot = &mut self.slots[idx];
+        if *slot == Some(argb) {
+            Some(idx as u16)
+        } else {
+            *slot = Some(argb);
+            None
+        }
+    }
+
     /// Returns `Some(slot_index)` if `argb` is currently stored in an initialized cache slot.
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn lookup(&self, argb: u32) -> Option<u16> {
         let idx = Self::hash(argb, self.bits);
         (self.slots[idx] == Some(argb)).then_some(idx as u16)
+    }
+
+    /// Reads the raw slot state for test verification without duplicating cache logic.
+    #[cfg(test)]
+    pub(crate) fn slot(&self, idx: u16) -> Option<u32> {
+        self.slots[usize::from(idx)]
     }
 }
 

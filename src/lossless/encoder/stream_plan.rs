@@ -1,0 +1,744 @@
+//! VP8L 5-channel histograms, adaptive Color Cache selection, and stream-plan evaluation.
+
+use std::convert::Infallible;
+
+use super::color_cache::{ColorCache, MAX_COLOR_CACHE_BITS};
+use super::cost::{extra_bits_cost, population_cost, prefix_encode};
+use super::huffman::HuffmanCode;
+use super::lz77::{
+    argb_alpha, argb_blue, argb_green, argb_red, distance_to_plane_code, find_lz77_refs_into,
+    find_rle_refs_into, BackwardRefs, RefToken, SlidingHashChain, BOX_MAX_CHAIN,
+    NUM_DISTANCE_CODES, NUM_GREEN_AND_LENGTH_CODES, STANDARD_MAX_CHAIN,
+};
+
+/// A concrete stream token yielded during histogram accumulation or bitstream emission.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum EmittedToken {
+    /// Unmatched packed `0xAARRGGBB` literal pixel.
+    Literal(u32),
+    /// Color cache hit index in `0..(1 << cache_bits)`.
+    CacheIdx(u16),
+    /// Backward copy of `len` pixels from `dist` pixels back.
+    Copy { len: u16, dist: u32 },
+}
+
+/// The 5 channel frequency histograms for one VP8L Huffman code group.
+#[derive(Clone, Debug)]
+pub(crate) struct HistogramSet {
+    pub(crate) green: Vec<u32>,
+    pub(crate) red: [u32; 256],
+    pub(crate) blue: [u32; 256],
+    pub(crate) alpha: [u32; 256],
+    pub(crate) dist: [u32; NUM_DISTANCE_CODES],
+}
+
+/// The 5 compiled Huffman trees for one VP8L Huffman code group.
+#[derive(Clone, Debug)]
+pub(crate) struct HuffmanTreeGroup {
+    pub(crate) green: HuffmanCode,
+    pub(crate) red: HuffmanCode,
+    pub(crate) blue: HuffmanCode,
+    pub(crate) alpha: HuffmanCode,
+    pub(crate) dist: HuffmanCode,
+}
+
+impl HistogramSet {
+    /// Allocates an empty histogram set sized for `cache_bits` (`0..=11`).
+    pub(crate) fn new(cache_bits: u8) -> Self {
+        let cache_size = if cache_bits > 0 {
+            1usize << cache_bits
+        } else {
+            0
+        };
+        Self {
+            green: vec![0u32; NUM_GREEN_AND_LENGTH_CODES + cache_size],
+            red: [0u32; 256],
+            blue: [0u32; 256],
+            alpha: [0u32; 256],
+            dist: [0u32; NUM_DISTANCE_CODES],
+        }
+    }
+
+    /// Copies `src` into `self`, resizing `green` to `280 + (1 << cache_bits)` with cache slots zeroed.
+    fn copy_base_with_cache_bits(&mut self, src: &HistogramSet, cache_bits: u8) {
+        let cache_size = if cache_bits > 0 {
+            1usize << cache_bits
+        } else {
+            0
+        };
+        let green_len = NUM_GREEN_AND_LENGTH_CODES + cache_size;
+        self.green.resize(green_len, 0);
+        self.green[..NUM_GREEN_AND_LENGTH_CODES]
+            .copy_from_slice(&src.green[..NUM_GREEN_AND_LENGTH_CODES]);
+        self.green[NUM_GREEN_AND_LENGTH_CODES..].fill(0);
+        self.red = src.red;
+        self.blue = src.blue;
+        self.alpha = src.alpha;
+        self.dist = src.dist;
+    }
+
+    /// Accumulates one literal pixel into the 4 color histograms.
+    #[inline(always)]
+    pub(crate) fn add_literal(&mut self, argb: u32) {
+        self.green[usize::from(argb_green(argb))] += 1;
+        self.red[usize::from(argb_red(argb))] += 1;
+        self.blue[usize::from(argb_blue(argb))] += 1;
+        self.alpha[usize::from(argb_alpha(argb))] += 1;
+    }
+
+    /// Accumulates one emitted token into the 5 histograms.
+    #[inline(always)]
+    pub(crate) fn add_emitted(
+        &mut self,
+        token: EmittedToken,
+        xsize: usize,
+        use_distance_map: bool,
+    ) {
+        match token {
+            EmittedToken::Literal(argb) => self.add_literal(argb),
+            EmittedToken::CacheIdx(idx) => {
+                self.green[NUM_GREEN_AND_LENGTH_CODES + usize::from(idx)] += 1;
+            }
+            EmittedToken::Copy { len, dist } => {
+                let (len_code, _, _) = prefix_encode(u32::from(len));
+                self.green[256 + usize::from(len_code)] += 1;
+                let plane_code = distance_to_plane_code(xsize, dist as usize, use_distance_map);
+                let (dist_code, _, _) = prefix_encode(plane_code);
+                self.dist[usize::from(dist_code)] += 1;
+            }
+        }
+    }
+
+    /// Fast estimated total bits (5 tree headers + Shannon payload + length/distance extra bits).
+    pub(crate) fn estimated_bit_cost(&self, cache_bits: u8) -> f64 {
+        let cache_header_bits = if cache_bits > 0 { 4.0 } else { 0.0 };
+        cache_header_bits
+            + population_cost(&self.green)
+            + population_cost(&self.red)
+            + population_cost(&self.blue)
+            + population_cost(&self.alpha)
+            + population_cost(&self.dist)
+            + extra_bits_cost(&self.green, 256, 24) as f64
+            + extra_bits_cost(&self.dist, 0, NUM_DISTANCE_CODES) as f64
+    }
+
+    /// Builds the 5 exact RFC 9649 Huffman trees and returns `(trees, exact_total_bits)`.
+    pub(crate) fn build_trees_with_exact_cost(&self, cache_bits: u8) -> (HuffmanTreeGroup, u64) {
+        let green = HuffmanCode::build(&self.green);
+        let red = HuffmanCode::build(&self.red);
+        let blue = HuffmanCode::build(&self.blue);
+        let alpha = HuffmanCode::build(&self.alpha);
+        let dist = HuffmanCode::build(&self.dist);
+
+        let cache_header_bits = if cache_bits > 0 { 4u64 } else { 0u64 };
+        let exact_bits = cache_header_bits
+            + green.total_bits(&self.green)
+            + red.total_bits(&self.red)
+            + blue.total_bits(&self.blue)
+            + alpha.total_bits(&self.alpha)
+            + dist.total_bits(&self.dist)
+            + extra_bits_cost(&self.green, 256, 24)
+            + extra_bits_cost(&self.dist, 0, NUM_DISTANCE_CODES);
+
+        (
+            HuffmanTreeGroup {
+                green,
+                red,
+                blue,
+                alpha,
+                dist,
+            },
+            exact_bits,
+        )
+    }
+}
+
+/// Single source of truth for streaming `refs` with an optional `cache_bits`-bit color cache.
+///
+/// Drives both cache-cost histogram simulation and on-the-fly bitstream emission so simulation
+/// and actual encoding can never diverge, without allocating a materialized cached token buffer.
+pub(crate) fn stream_refs_with_cache<E, F>(
+    argb: &[u32],
+    refs: &BackwardRefs,
+    cache_bits: u8,
+    xsize: usize,
+    use_distance_map: bool,
+    cache: Option<&mut ColorCache>,
+    mut emit: F,
+) -> Result<(), E>
+where
+    F: FnMut(EmittedToken) -> Result<(), E>,
+{
+    let mut pos = 0usize;
+
+    if cache_bits == 0 {
+        for &tok in &refs.tokens {
+            match tok {
+                RefToken::Literals(count) => {
+                    let end = pos + count as usize;
+                    for &pixel in &argb[pos..end] {
+                        emit(EmittedToken::Literal(pixel))?;
+                    }
+                    pos = end;
+                }
+                RefToken::Copy { len, dist } => {
+                    emit(EmittedToken::Copy { len, dist })?;
+                    pos += usize::from(len);
+                }
+            }
+        }
+        debug_assert_eq!(pos, argb.len());
+        return Ok(());
+    }
+
+    let cache = cache.expect("ColorCache must be provided when cache_bits > 0");
+    cache.reset(cache_bits);
+
+    for &tok in &refs.tokens {
+        match tok {
+            RefToken::Literals(count) => {
+                let end = pos + count as usize;
+                for &pixel in &argb[pos..end] {
+                    if let Some(idx) = cache.lookup_or_insert(pixel) {
+                        emit(EmittedToken::CacheIdx(idx))?;
+                    } else {
+                        emit(EmittedToken::Literal(pixel))?;
+                    }
+                }
+                pos = end;
+            }
+            RefToken::Copy { len: 1, dist } => {
+                let pixel = argb[pos];
+                let pc = distance_to_plane_code(xsize, dist as usize, use_distance_map);
+                if pc > 4 {
+                    if let Some(idx) = cache.lookup_or_insert(pixel) {
+                        emit(EmittedToken::CacheIdx(idx))?;
+                        pos += 1;
+                        continue;
+                    }
+                } else {
+                    cache.insert(pixel);
+                }
+                emit(EmittedToken::Copy { len: 1, dist })?;
+                pos += 1;
+            }
+            RefToken::Copy { len, dist } => {
+                let len_usize = usize::from(len);
+                emit(EmittedToken::Copy { len, dist })?;
+                if dist == 1 {
+                    cache.insert(argb[pos]);
+                } else {
+                    cache.insert_slice(&argb[pos..pos + len_usize]);
+                }
+                pos += len_usize;
+            }
+        }
+    }
+    debug_assert_eq!(pos, argb.len());
+    Ok(())
+}
+
+struct ShortlistSlot {
+    bits: u8,
+    est: f64,
+    hist: HistogramSet,
+}
+
+struct CacheProbeState<'a> {
+    argb: &'a [u32],
+    refs: &'a BackwardRefs,
+    xsize: usize,
+    use_distance_map: bool,
+    effective_max_bits: u8,
+    base_est: f64,
+    long_copy_hist: &'a HistogramSet,
+    cache: ColorCache,
+    hist: HistogramSet,
+    shortlist: [ShortlistSlot; 2],
+    probed: [bool; (MAX_COLOR_CACHE_BITS as usize) + 1],
+}
+
+impl<'a> CacheProbeState<'a> {
+    fn probe(&mut self, bits: u8) -> f64 {
+        if bits == 0 || bits > self.effective_max_bits || self.probed[usize::from(bits)] {
+            return f64::INFINITY;
+        }
+        self.probed[usize::from(bits)] = true;
+        self.hist
+            .copy_base_with_cache_bits(self.long_copy_hist, bits);
+
+        let xsize = self.xsize;
+        let use_distance_map = self.use_distance_map;
+        let hist = &mut self.hist;
+        let Ok(()) = stream_refs_with_cache::<Infallible, _>(
+            self.argb,
+            self.refs,
+            bits,
+            xsize,
+            use_distance_map,
+            Some(&mut self.cache),
+            |tok| {
+                match tok {
+                    EmittedToken::Copy { len, .. } if len >= 2 => {}
+                    EmittedToken::Copy { len: 1, dist }
+                        if distance_to_plane_code(xsize, dist as usize, use_distance_map) <= 4 => {}
+                    other => hist.add_emitted(other, xsize, use_distance_map),
+                }
+                Ok(())
+            },
+        );
+
+        let est = self.hist.estimated_bit_cost(bits);
+        if est < self.base_est + 64.0 {
+            // Retain the shortlisted HistogramSet by swapping so Stage 3 needs zero re-traversal.
+            if est < self.shortlist[0].est {
+                self.shortlist.swap(0, 1);
+                self.shortlist[0].bits = bits;
+                self.shortlist[0].est = est;
+                std::mem::swap(&mut self.shortlist[0].hist, &mut self.hist);
+            } else if est < self.shortlist[1].est {
+                self.shortlist[1].bits = bits;
+                self.shortlist[1].est = est;
+                std::mem::swap(&mut self.shortlist[1].hist, &mut self.hist);
+            }
+        }
+        est
+    }
+}
+
+/// Evaluates `cache_bits` in `0..=max_cache_bits` for `refs`, using pre-accumulated copy
+/// histograms, coarse-to-fine population-cost probing, and exact Huffman verification directly
+/// on the retained shortlisted `HistogramSet`s (zero re-traversal).
+pub(crate) fn choose_best_color_cache(
+    argb: &[u32],
+    refs: &BackwardRefs,
+    xsize: usize,
+    use_distance_map: bool,
+    max_cache_bits: u8,
+) -> (u8, HuffmanTreeGroup, u64) {
+    let max_bits = max_cache_bits.min(MAX_COLOR_CACHE_BITS);
+
+    // Pre-accumulate baseline (`cache_bits = 0`) and invariant `Copy { len >= 2 }` histograms
+    // in a single pass so cache probes never recompute distance mapping for multi-pixel copies.
+    let mut base_hist = HistogramSet::new(0);
+    let mut long_copy_hist = HistogramSet::new(0);
+    let mut single_pixel_tokens = 0usize;
+    let mut pos = 0usize;
+
+    for &tok in &refs.tokens {
+        match tok {
+            RefToken::Literals(count) => {
+                let count_usize = count as usize;
+                for &pixel in &argb[pos..pos + count_usize] {
+                    base_hist.add_literal(pixel);
+                }
+                single_pixel_tokens += count_usize;
+                pos += count_usize;
+            }
+            RefToken::Copy { len: 1, dist } => {
+                let emitted = EmittedToken::Copy { len: 1, dist };
+                base_hist.add_emitted(emitted, xsize, use_distance_map);
+                if distance_to_plane_code(xsize, dist as usize, use_distance_map) <= 4 {
+                    long_copy_hist.add_emitted(emitted, xsize, use_distance_map);
+                } else {
+                    single_pixel_tokens += 1;
+                }
+                pos += 1;
+            }
+            RefToken::Copy { len, dist } => {
+                let emitted = EmittedToken::Copy { len, dist };
+                base_hist.add_emitted(emitted, xsize, use_distance_map);
+                long_copy_hist.add_emitted(emitted, xsize, use_distance_map);
+                pos += usize::from(len);
+            }
+        }
+    }
+    debug_assert_eq!(pos, argb.len());
+
+    let (mut best_trees, mut best_exact_bits) = base_hist.build_trees_with_exact_cost(0);
+    let mut best_bits = 0u8;
+
+    if max_bits == 0 || single_pixel_tokens < 4 {
+        return (0, best_trees, best_exact_bits);
+    }
+
+    let effective_max_bits = (1..=max_bits)
+        .take_while(|&b| b <= 4 || (1usize << b) <= single_pixel_tokens * 4)
+        .last()
+        .unwrap_or(0);
+    if effective_max_bits == 0 {
+        return (0, best_trees, best_exact_bits);
+    }
+
+    let base_est = base_hist.estimated_bit_cost(0);
+    let mut state = CacheProbeState {
+        argb,
+        refs,
+        xsize,
+        use_distance_map,
+        effective_max_bits,
+        base_est,
+        long_copy_hist: &long_copy_hist,
+        cache: ColorCache::new(1),
+        hist: HistogramSet::new(effective_max_bits),
+        shortlist: [
+            ShortlistSlot {
+                bits: 0,
+                est: f64::INFINITY,
+                hist: HistogramSet::new(0),
+            },
+            ShortlistSlot {
+                bits: 0,
+                est: f64::INFINITY,
+                hist: HistogramSet::new(0),
+            },
+        ],
+        probed: [false; (MAX_COLOR_CACHE_BITS as usize) + 1],
+    };
+
+    // Stage 1: coarse 3-anchor probe across the valid cache-bit range.
+    let anchors = [3u8, 7, 10];
+    let mut best_anchor = 0u8;
+    let mut best_anchor_est = f64::INFINITY;
+    for &b in &anchors {
+        if b <= effective_max_bits {
+            let est = state.probe(b);
+            if est < best_anchor_est {
+                best_anchor_est = est;
+                best_anchor = b;
+            }
+        }
+    }
+    if best_anchor == 0 {
+        // effective_max_bits in 1..=2
+        best_anchor = effective_max_bits;
+        best_anchor_est = state.probe(best_anchor);
+    }
+
+    // Stage 2: refine around the best anchor whenever color cache is competitive.
+    if best_anchor_est < base_est + 512.0 {
+        let lo = best_anchor.saturating_sub(2).max(1);
+        let hi = (best_anchor + 2).min(effective_max_bits);
+        for b in lo..=hi {
+            state.probe(b);
+        }
+        if best_anchor <= 3 {
+            state.probe(1);
+        }
+        if best_anchor >= 9 && effective_max_bits == MAX_COLOR_CACHE_BITS {
+            state.probe(MAX_COLOR_CACHE_BITS);
+        }
+    }
+
+    // Stage 3: verify retained top-2 shortlisted HistogramSets directly (zero re-traversal).
+    for slot in &state.shortlist {
+        if slot.bits == 0 {
+            continue;
+        }
+        let (trees, exact_bits) = slot.hist.build_trees_with_exact_cost(slot.bits);
+        if exact_bits < best_exact_bits {
+            best_exact_bits = exact_bits;
+            best_trees = trees;
+            best_bits = slot.bits;
+        }
+    }
+
+    (best_bits, best_trees, best_exact_bits)
+}
+
+/// Output of backward-reference and color-cache search, ready for on-the-fly bitstream writing.
+pub(crate) struct BestStreamPlan {
+    pub(crate) refs: BackwardRefs,
+    pub(crate) cache_bits: u8,
+    pub(crate) trees: HuffmanTreeGroup,
+}
+
+/// Builds a zero-payload singleton plan when every transformed pixel in `argb` is identical.
+fn build_uniform_stream_plan(first: u32, count: usize) -> BestStreamPlan {
+    let mut green_f = [0u32; NUM_GREEN_AND_LENGTH_CODES];
+    let mut red_f = [0u32; 256];
+    let mut blue_f = [0u32; 256];
+    let mut alpha_f = [0u32; 256];
+    let dist_f = [0u32; NUM_DISTANCE_CODES];
+
+    green_f[usize::from(argb_green(first))] = 1;
+    red_f[usize::from(argb_red(first))] = 1;
+    blue_f[usize::from(argb_blue(first))] = 1;
+    alpha_f[usize::from(argb_alpha(first))] = 1;
+
+    BestStreamPlan {
+        refs: BackwardRefs {
+            tokens: vec![RefToken::Literals(count as u32)],
+        },
+        cache_bits: 0,
+        trees: HuffmanTreeGroup {
+            green: HuffmanCode::build(&green_f),
+            red: HuffmanCode::build(&red_f),
+            blue: HuffmanCode::build(&blue_f),
+            alpha: HuffmanCode::build(&alpha_f),
+            dist: HuffmanCode::build(&dist_f),
+        },
+    }
+}
+
+/// Evaluates RLE, Standard lazy LZ77, and Box local-2D modes paired with adaptive Color Cache
+/// selection, keeping only a single winning buffer + one reusable scratch buffer.
+pub(crate) fn select_best_stream_plan(
+    argb: &[u32],
+    xsize: usize,
+    use_distance_map: bool,
+    max_cache_bits: u8,
+) -> BestStreamPlan {
+    // Fast path: uniform transformed image -> 5 singleton trees with 0 payload bits.
+    if let Some(&first) = argb.first() {
+        if argb.iter().all(|&p| p == first) {
+            return build_uniform_stream_plan(first, argb.len());
+        }
+    }
+
+    // Candidate 1: Pure horizontal RLE mode (0-bit distance tree).
+    let mut best_refs = BackwardRefs::default();
+    find_rle_refs_into(argb, &mut best_refs);
+    let (mut best_cache_bits, mut best_trees, mut best_exact_bits) =
+        choose_best_color_cache(argb, &best_refs, xsize, use_distance_map, max_cache_bits);
+
+    if argb.len() >= 2 {
+        let mut chain = SlidingHashChain::new(argb.len());
+        let mut scratch_refs = BackwardRefs::default();
+
+        // Candidate 2: Standard lazy LZ77.
+        find_lz77_refs_into(
+            argb,
+            xsize,
+            &mut chain,
+            use_distance_map,
+            STANDARD_MAX_CHAIN,
+            false,
+            &mut scratch_refs,
+        );
+        if scratch_refs != best_refs {
+            let (cb, trees, bits) = choose_best_color_cache(
+                argb,
+                &scratch_refs,
+                xsize,
+                use_distance_map,
+                max_cache_bits,
+            );
+            if bits < best_exact_bits {
+                best_exact_bits = bits;
+                best_cache_bits = cb;
+                best_trees = trees;
+                std::mem::swap(&mut best_refs, &mut scratch_refs);
+            }
+        }
+
+        // Candidate 3: Box local-2D neighborhood mode.
+        if use_distance_map && argb.len() >= 4 {
+            find_lz77_refs_into(
+                argb,
+                xsize,
+                &mut chain,
+                true,
+                BOX_MAX_CHAIN,
+                true,
+                &mut scratch_refs,
+            );
+            if scratch_refs != best_refs {
+                let (cb, trees, bits) = choose_best_color_cache(
+                    argb,
+                    &scratch_refs,
+                    xsize,
+                    use_distance_map,
+                    max_cache_bits,
+                );
+                if bits < best_exact_bits {
+                    best_cache_bits = cb;
+                    best_trees = trees;
+                    std::mem::swap(&mut best_refs, &mut scratch_refs);
+                }
+            }
+        }
+    }
+
+    BestStreamPlan {
+        refs: best_refs,
+        cache_bits: best_cache_bits,
+        trees: best_trees,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lossless::encoder::lz77::pack_argb;
+
+    /// Reference decoder for `stream_refs_with_cache` checking every initialized cache slot
+    /// directly via `ColorCache::slot` (validating slot 0 identically to every other slot).
+    fn decode_stream_with_cache(
+        argb: &[u32],
+        refs: &BackwardRefs,
+        cache_bits: u8,
+        xsize: usize,
+        use_distance_map: bool,
+    ) -> (Vec<u32>, Vec<EmittedToken>) {
+        let mut emitted = Vec::new();
+        let mut enc_cache = (cache_bits > 0).then(|| ColorCache::new(cache_bits));
+        let Ok(()) = stream_refs_with_cache::<Infallible, _>(
+            argb,
+            refs,
+            cache_bits,
+            xsize,
+            use_distance_map,
+            enc_cache.as_mut(),
+            |tok| {
+                emitted.push(tok);
+                Ok(())
+            },
+        );
+
+        let mut out = Vec::with_capacity(argb.len());
+        let mut dec_cache = (cache_bits > 0).then(|| ColorCache::new(cache_bits));
+        for &tok in &emitted {
+            match tok {
+                EmittedToken::Literal(p) => {
+                    out.push(p);
+                    if let Some(c) = dec_cache.as_mut() {
+                        c.insert(p);
+                    }
+                }
+                EmittedToken::CacheIdx(idx) => {
+                    let c = dec_cache.as_ref().expect("cache hit with cache disabled");
+                    let pixel = c
+                        .slot(idx)
+                        .unwrap_or_else(|| panic!("lookup against uninitialized cache slot {idx}"));
+                    out.push(pixel);
+                }
+                EmittedToken::Copy { len, dist } => {
+                    let dist = dist as usize;
+                    assert!(dist >= 1 && dist <= out.len());
+                    let start = out.len();
+                    for _ in 0..len {
+                        let p = out[out.len() - dist];
+                        out.push(p);
+                    }
+                    if let Some(c) = dec_cache.as_mut() {
+                        c.insert_slice(&out[start..]);
+                    }
+                }
+            }
+        }
+        (out, emitted)
+    }
+
+    #[test]
+    fn all_three_modes_and_color_cache_reconstruct_pixels_exactly() {
+        let width = 32usize;
+        let height = 32usize;
+        let mut argb = Vec::with_capacity(width * height);
+        for y in 0..height {
+            for x in 0..width {
+                let p = if y == 0 && x < 4 {
+                    0x0000_0000 // Leading zeros test uninitialized slot-0 safety
+                } else if (x / 4 + y / 4) % 3 == 0 {
+                    pack_argb(255, 10, 20, 30)
+                } else if (x + y) % 5 == 0 {
+                    pack_argb(128, (x * 7) as u8, (y * 11) as u8, 200)
+                } else {
+                    pack_argb(255, ((x & 3) * 60) as u8, ((y & 3) * 50) as u8, 100)
+                };
+                argb.push(p);
+            }
+        }
+
+        let mut rle = BackwardRefs::default();
+        find_rle_refs_into(&argb, &mut rle);
+        assert_eq!(
+            decode_stream_with_cache(&argb, &rle, 0, width, true).0,
+            argb
+        );
+
+        let mut chain = SlidingHashChain::new(argb.len());
+        let mut lz77 = BackwardRefs::default();
+        find_lz77_refs_into(
+            &argb,
+            width,
+            &mut chain,
+            true,
+            STANDARD_MAX_CHAIN,
+            false,
+            &mut lz77,
+        );
+        assert_eq!(
+            decode_stream_with_cache(&argb, &lz77, 0, width, true).0,
+            argb
+        );
+
+        let mut box_refs = BackwardRefs::default();
+        find_lz77_refs_into(
+            &argb,
+            width,
+            &mut chain,
+            true,
+            BOX_MAX_CHAIN,
+            true,
+            &mut box_refs,
+        );
+        assert_eq!(
+            decode_stream_with_cache(&argb, &box_refs, 0, width, true).0,
+            argb
+        );
+
+        for bits in 1..=MAX_COLOR_CACHE_BITS {
+            assert_eq!(
+                decode_stream_with_cache(&argb, &lz77, bits, width, true).0,
+                argb
+            );
+        }
+
+        let plan = select_best_stream_plan(&argb, width, true, MAX_COLOR_CACHE_BITS);
+        assert_eq!(
+            decode_stream_with_cache(&argb, &plan.refs, plan.cache_bits, width, true).0,
+            argb
+        );
+    }
+
+    #[test]
+    fn nonzero_pixel_hashing_to_slot_zero_emits_legitimate_cache_idx_zero() {
+        // Pixel `1` hashes to slot 0 at cache_bits = 1: (1 * 0x1e35_a7bd) >> 31 == 0.
+        let nonzero_slot0 = 0x0000_0001u32;
+        assert_eq!(ColorCache::hash(nonzero_slot0, 1), 0);
+        let slot1_pixel = (1u32..100)
+            .find(|&p| ColorCache::hash(p, 1) == 1)
+            .expect("must find pixel hashing to slot 1");
+
+        // Alternating literals so no backward copy hides the second occurrence of `nonzero_slot0`.
+        let argb = [nonzero_slot0, slot1_pixel, nonzero_slot0, slot1_pixel];
+        let refs = BackwardRefs {
+            tokens: vec![RefToken::Literals(argb.len() as u32)],
+        };
+
+        let (decoded, emitted) = decode_stream_with_cache(&argb, &refs, 1, 4, true);
+        assert_eq!(decoded, argb);
+        assert_eq!(
+            emitted,
+            vec![
+                EmittedToken::Literal(nonzero_slot0),
+                EmittedToken::Literal(slot1_pixel),
+                EmittedToken::CacheIdx(0),
+                EmittedToken::CacheIdx(1),
+            ]
+        );
+    }
+
+    #[test]
+    fn uniform_transformed_image_uses_zero_payload_fast_path() {
+        let argb = vec![pack_argb(255, 12, 34, 56); 4096];
+        let plan = select_best_stream_plan(&argb, 64, true, MAX_COLOR_CACHE_BITS);
+        assert_eq!(plan.cache_bits, 0);
+        assert_eq!(plan.refs.tokens, vec![RefToken::Literals(4096)]);
+        assert_eq!(plan.trees.green.encode(34), (0, 0));
+        assert_eq!(plan.trees.red.encode(12), (0, 0));
+        assert_eq!(plan.trees.blue.encode(56), (0, 0));
+        assert_eq!(plan.trees.alpha.encode(255), (0, 0));
+    }
+}

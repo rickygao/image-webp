@@ -9,16 +9,18 @@ enum ImageClass {
     Graphics,
     Alpha,
     Grayscale,
-    Synthetic,
+    SyntheticEdge,
+    SyntheticHiRes,
 }
 
 impl ImageClass {
-    const ALL: [ImageClass; 5] = [
+    const ALL: [ImageClass; 6] = [
         ImageClass::Photo,
         ImageClass::Graphics,
         ImageClass::Alpha,
         ImageClass::Grayscale,
-        ImageClass::Synthetic,
+        ImageClass::SyntheticEdge,
+        ImageClass::SyntheticHiRes,
     ];
 
     const fn label(self) -> &'static str {
@@ -27,7 +29,8 @@ impl ImageClass {
             ImageClass::Graphics => "Graphics/UI",
             ImageClass::Alpha => "Alpha",
             ImageClass::Grayscale => "Grayscale",
-            ImageClass::Synthetic => "Synthetic/Edge",
+            ImageClass::SyntheticEdge => "Synthetic/Edge",
+            ImageClass::SyntheticHiRes => "Synthetic/HiRes",
         }
     }
 }
@@ -98,7 +101,7 @@ fn synthetic_images() -> Vec<TestImage> {
     // 1x1 edge cases
     images.push(TestImage {
         name: "synth/1x1_rgb".to_string(),
-        class: ImageClass::Synthetic,
+        class: ImageClass::SyntheticEdge,
         in_phase1_corpus: true,
         width: 1,
         height: 1,
@@ -107,7 +110,7 @@ fn synthetic_images() -> Vec<TestImage> {
     });
     images.push(TestImage {
         name: "synth/1x1_rgba".to_string(),
-        class: ImageClass::Synthetic,
+        class: ImageClass::SyntheticEdge,
         in_phase1_corpus: true,
         width: 1,
         height: 1,
@@ -121,7 +124,7 @@ fn synthetic_images() -> Vec<TestImage> {
         .collect();
     images.push(TestImage {
         name: "synth/1x17_rgb".to_string(),
-        class: ImageClass::Synthetic,
+        class: ImageClass::SyntheticEdge,
         in_phase1_corpus: true,
         width: 1,
         height: 17,
@@ -130,7 +133,7 @@ fn synthetic_images() -> Vec<TestImage> {
     });
     images.push(TestImage {
         name: "synth/17x1_rgb".to_string(),
-        class: ImageClass::Synthetic,
+        class: ImageClass::SyntheticEdge,
         in_phase1_corpus: true,
         width: 17,
         height: 1,
@@ -149,7 +152,7 @@ fn synthetic_images() -> Vec<TestImage> {
         .collect();
     images.push(TestImage {
         name: "synth/1x17_rgba".to_string(),
-        class: ImageClass::Synthetic,
+        class: ImageClass::SyntheticEdge,
         in_phase1_corpus: true,
         width: 1,
         height: 17,
@@ -158,7 +161,7 @@ fn synthetic_images() -> Vec<TestImage> {
     });
     images.push(TestImage {
         name: "synth/17x1_rgba".to_string(),
-        class: ImageClass::Synthetic,
+        class: ImageClass::SyntheticEdge,
         in_phase1_corpus: true,
         width: 17,
         height: 1,
@@ -169,7 +172,7 @@ fn synthetic_images() -> Vec<TestImage> {
     // Solid flat 128x128
     images.push(TestImage {
         name: "synth/solid_128_rgb".to_string(),
-        class: ImageClass::Synthetic,
+        class: ImageClass::SyntheticEdge,
         in_phase1_corpus: true,
         width: 128,
         height: 128,
@@ -188,7 +191,7 @@ fn synthetic_images() -> Vec<TestImage> {
     }
     images.push(TestImage {
         name: "synth/gradient_128_rgb".to_string(),
-        class: ImageClass::Synthetic,
+        class: ImageClass::SyntheticEdge,
         in_phase1_corpus: true,
         width: 128,
         height: 128,
@@ -280,7 +283,7 @@ fn synthetic_images() -> Vec<TestImage> {
     }
     images.push(TestImage {
         name: "synth/noise_128_rgb".to_string(),
-        class: ImageClass::Synthetic,
+        class: ImageClass::SyntheticEdge,
         in_phase1_corpus: true,
         width: 128,
         height: 128,
@@ -295,7 +298,7 @@ fn synthetic_images() -> Vec<TestImage> {
     }
     images.push(TestImage {
         name: "synth/noise_128_rgba".to_string(),
-        class: ImageClass::Synthetic,
+        class: ImageClass::SyntheticEdge,
         in_phase1_corpus: true,
         width: 128,
         height: 128,
@@ -432,7 +435,7 @@ fn extended_benchmark_images() -> Vec<TestImage> {
     }
     images.push(TestImage {
         name: "synth/hires_photo_1920x1080_rgb".to_string(),
-        class: ImageClass::Photo,
+        class: ImageClass::SyntheticHiRes,
         in_phase1_corpus: false,
         width: 1920,
         height: 1080,
@@ -548,8 +551,8 @@ fn roundtrip_synthetic_and_reference_dual_decoder() {
 
     // Fast representative subset of reference images for regular `cargo test`
     let ref_paths = [
-        ("regression/tiny.png", ImageClass::Synthetic),
-        ("regression/dark.png", ImageClass::Synthetic),
+        ("regression/tiny.png", ImageClass::SyntheticEdge),
+        ("regression/dark.png", ImageClass::SyntheticEdge),
         ("regression/color_index.png", ImageClass::Graphics),
         (
             "regression/lossless_indexed_1bit_palette.png",
@@ -564,7 +567,7 @@ fn roundtrip_synthetic_and_reference_dual_decoder() {
             ImageClass::Graphics,
         ),
         ("animated/dispose_background-6.png", ImageClass::Graphics),
-        ("animated/random_lossless-1.png", ImageClass::Synthetic),
+        ("animated/random_lossless-1.png", ImageClass::SyntheticEdge),
         ("gallery2/2_webp_ll.png", ImageClass::Graphics),
         ("gallery2/4_webp_a.png", ImageClass::Alpha),
     ];
@@ -804,7 +807,7 @@ fn benchmark_lossless_vs_libwebp() {
         ("gallery2/4_webp_a.png", ImageClass::Alpha),
         ("gallery2/5_webp_a.png", ImageClass::Alpha),
         ("regression/color_index.png", ImageClass::Graphics),
-        ("regression/dark.png", ImageClass::Synthetic),
+        ("regression/dark.png", ImageClass::SyntheticEdge),
         (
             "regression/lossless_indexed_1bit_palette.png",
             ImageClass::Graphics,
@@ -817,9 +820,9 @@ fn benchmark_lossless_vs_libwebp() {
             "regression/lossless_indexed_4bit_palette.png",
             ImageClass::Graphics,
         ),
-        ("regression/tiny.png", ImageClass::Synthetic),
+        ("regression/tiny.png", ImageClass::SyntheticEdge),
         ("animated/dispose_background-6.png", ImageClass::Graphics),
-        ("animated/random_lossless-1.png", ImageClass::Synthetic),
+        ("animated/random_lossless-1.png", ImageClass::SyntheticEdge),
     ];
 
     let mut corpus: Vec<TestImage> = ref_entries
@@ -1006,6 +1009,50 @@ fn benchmark_lossless_vs_libwebp() {
     );
     print_summary_row("Phase1-36 subset", &phase1_subset);
     print_summary_row("ALL-40 TOTAL", &grand_total);
+
+    println!();
+    println!("Stratified Throughput & Latency Parity by Image Class (ms | MP/s):");
+    println!(
+        "| {:<16} | {:>14} | {:>14} | {:>14} | {:>14} | {:>14} |",
+        "Class", "Ours", "z0(ex)", "z2(ex)", "z4(ex)", "z6(ex)"
+    );
+    println!(
+        "|{:-<18}|{:-<16}|{:-<16}|{:-<16}|{:-<16}|{:-<16}|",
+        "", "", "", "", "", ""
+    );
+
+    let print_speed_row = |label: &str, s: &ClassStats| {
+        let fmt_cell = |ms: f64| -> String {
+            if ms <= 0.0 {
+                "-".to_string()
+            } else {
+                format!(
+                    "{:>6.1}ms {:>4.1}",
+                    ms,
+                    ClassStats::mp_per_sec(s.pixels, ms)
+                )
+            }
+        };
+        println!(
+            "| {:<16} | {:>14} | {:>14} | {:>14} | {:>14} | {:>14} |",
+            label,
+            fmt_cell(s.ours_ms),
+            fmt_cell(s.lw_ms[0]),
+            fmt_cell(s.lw_ms[1]),
+            fmt_cell(s.lw_ms[2]),
+            fmt_cell(s.lw_ms[3]),
+        );
+    };
+
+    for (idx, class) in ImageClass::ALL.iter().enumerate() {
+        print_speed_row(class.label(), &per_class[idx]);
+    }
+    println!(
+        "|{:-<18}|{:-<16}|{:-<16}|{:-<16}|{:-<16}|{:-<16}|",
+        "", "", "", "", "", ""
+    );
+    print_speed_row("Phase1-36 subset", &phase1_subset);
+    print_speed_row("ALL-40 TOTAL", &grand_total);
 
     println!();
     println!(
