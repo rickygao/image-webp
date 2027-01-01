@@ -21,7 +21,7 @@ impl<W: Write> BitWriter<W> {
     }
 
     /// Writes a single bit (`false` -> 0, `true` -> 1).
-    #[inline(always)]
+    #[inline]
     pub(crate) fn write_bit(&mut self, bit: bool) -> io::Result<()> {
         self.write_bits(u64::from(bit), 1)
     }
@@ -29,7 +29,7 @@ impl<W: Write> BitWriter<W> {
     /// Writes the lowest `nbits` bits of `bits` (`nbits <= 64`).
     ///
     /// Callers must ensure all bits at positions `>= nbits` are zero.
-    #[inline(always)]
+    #[inline]
     pub(crate) fn write_bits(&mut self, bits: u64, nbits: u8) -> io::Result<()> {
         debug_assert!(nbits <= 64);
         debug_assert!(nbits == 64 || (bits >> nbits) == 0);

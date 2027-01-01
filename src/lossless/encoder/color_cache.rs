@@ -35,13 +35,13 @@ impl ColorCache {
     }
 
     /// Computes the RFC 9649 color cache slot index for packed `0xAARRGGBB` pixel `argb`.
-    #[inline(always)]
+    #[inline]
     pub(crate) const fn hash(argb: u32, bits: u8) -> usize {
         (argb.wrapping_mul(COLOR_CACHE_HASH_MUL) >> (32 - bits)) as usize
     }
 
     /// Inserts `argb` into its hash slot.
-    #[inline(always)]
+    #[inline]
     pub(crate) fn insert(&mut self, argb: u32) {
         let idx = Self::hash(argb, self.bits);
         self.slots[idx] = Some(argb);
@@ -57,7 +57,7 @@ impl ColorCache {
 
     /// Returns `Some(slot_index)` if `argb` is already stored in its initialized slot;
     /// otherwise inserts `argb` into that slot and returns `None` (single hash & slot access).
-    #[inline(always)]
+    #[inline]
     pub(crate) fn lookup_or_insert(&mut self, argb: u32) -> Option<u16> {
         let idx = Self::hash(argb, self.bits);
         let slot = &mut self.slots[idx];
@@ -71,7 +71,7 @@ impl ColorCache {
 
     /// Returns `Some(slot_index)` if `argb` is currently stored in an initialized cache slot.
     #[cfg(test)]
-    #[inline(always)]
+    #[inline]
     pub(crate) fn lookup(&self, argb: u32) -> Option<u16> {
         let idx = Self::hash(argb, self.bits);
         (self.slots[idx] == Some(argb)).then_some(idx as u16)

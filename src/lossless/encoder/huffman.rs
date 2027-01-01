@@ -78,7 +78,7 @@ struct ClToken {
 }
 
 impl ClToken {
-    #[inline(always)]
+    #[inline]
     const fn literal(len: u8) -> Self {
         Self {
             symbol: len,
@@ -87,7 +87,7 @@ impl ClToken {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     const fn repeat_prev(count: usize) -> Self {
         debug_assert!(count >= 3 && count <= 6);
         Self {
@@ -97,7 +97,7 @@ impl ClToken {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     const fn repeat_zero_short(count: usize) -> Self {
         debug_assert!(count >= 3 && count <= 10);
         Self {
@@ -107,7 +107,7 @@ impl ClToken {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     const fn repeat_zero_long(count: usize) -> Self {
         debug_assert!(count >= 11 && count <= 138);
         Self {
@@ -209,7 +209,7 @@ impl HuffmanCode {
     }
 
     /// Returns `(reversed_codeword, bit_length)` for `symbol`.
-    #[inline(always)]
+    #[inline]
     pub(crate) fn encode(&self, symbol: usize) -> (u16, u8) {
         match &self.table {
             CodeTable::Empty | CodeTable::Single(_) => (0, 0),

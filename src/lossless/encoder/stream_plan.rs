@@ -12,7 +12,7 @@ use super::lz77::{
     NUM_GREEN_AND_LENGTH_CODES,
 };
 use super::meta_huffman::{build_meta_huffman_plan, MetaHuffmanPlan};
-use super::optimal_dp::{optimal_dp_parse_into, CostModel};
+use super::optimal_dp::{optimal_dp_parse_into, CachedDpMatches, CostModel};
 
 /// A concrete stream token yielded during histogram accumulation or bitstream emission.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -93,7 +93,7 @@ impl HistogramSet {
     }
 
     /// Accumulates one literal pixel into the 4 color histograms.
-    #[inline(always)]
+    #[inline]
     pub(crate) fn add_literal(&mut self, argb: u32) {
         self.green[usize::from(argb_green(argb))] += 1;
         self.red[usize::from(argb_red(argb))] += 1;
@@ -102,7 +102,7 @@ impl HistogramSet {
     }
 
     /// Accumulates one emitted token into the 5 histograms.
-    #[inline(always)]
+    #[inline]
     pub(crate) fn add_emitted(
         &mut self,
         token: EmittedToken,
@@ -479,6 +479,8 @@ pub(crate) struct BestStreamPlan {
     pub(crate) tokens: TokenSource,
     pub(crate) cache_bits: u8,
     pub(crate) coding: EntropyCoding,
+    /// Whether greedy Box local-2D (`plane_code <= 32`) won the greedy stage (guides Box-aware DP).
+    pub(crate) box_preferred: bool,
     /// Exact total bitstream bits written by `write_image_stream_plan` (including cache/meta flags).
     pub(crate) exact_stream_bits: u64,
 }
@@ -521,6 +523,7 @@ impl BestStreamPlan {
                 alpha,
                 dist,
             })),
+            box_preferred: false,
             exact_stream_bits,
         }
     }
@@ -564,7 +567,7 @@ fn try_meta_huffman(
     }
 
     if single_cb > 6 {
-        let probe_caches: &[u8] = if config.crunch == super::config::CrunchMode::MultiConfig {
+        let probe_caches: &[u8] = if config.extra_crunch_candidates {
             &[0, 5]
         } else {
             &[0]
@@ -591,6 +594,57 @@ fn try_meta_huffman(
     }
 
     (win_cb, win_coding, win_bits)
+}
+
+/// Evaluates `tokens` at a fixed `cache_bits` (1 histogram pass + optional Meta-Huffman), avoiding
+/// redundant multi-width cache probing after a 1-pass DP optimized specifically for `cache_bits`.
+fn evaluate_tokens_at_fixed_cache(
+    argb: &[u32],
+    tokens: &TokenSource,
+    width: usize,
+    height: usize,
+    is_argb_img: bool,
+    cache_bits: u8,
+    config: EncodeConfig,
+) -> (u8, EntropyCoding, u64) {
+    let use_distance_map = is_argb_img;
+    let mut hist = HistogramSet::new(cache_bits);
+    let mut cache = (cache_bits > 0).then(|| ColorCache::new(cache_bits));
+    let Ok(()) = stream_tokens_with_cache::<Infallible, _>(
+        argb,
+        tokens,
+        cache_bits,
+        width,
+        use_distance_map,
+        cache.as_mut(),
+        |tok| {
+            hist.add_emitted(tok, width, use_distance_map);
+            Ok(())
+        },
+    );
+    let (single_trees, base_bits) = hist.build_trees_with_exact_cost(cache_bits);
+    let single_exact_bits = base_bits + 1 + u64::from(is_argb_img);
+
+    if is_argb_img && config.use_meta_huffman {
+        if let Some((meta_plan, meta_exact_bits)) = build_meta_huffman_plan(
+            argb,
+            tokens,
+            width,
+            height,
+            cache_bits,
+            single_exact_bits,
+            config.meta_huffman_bits,
+            config.meta_huffman_max_tiles,
+        ) {
+            return (cache_bits, EntropyCoding::Meta(meta_plan), meta_exact_bits);
+        }
+    }
+
+    (
+        cache_bits,
+        EntropyCoding::Single(Box::new(single_trees)),
+        single_exact_bits,
+    )
 }
 
 /// Evaluates `tokens` with adaptive Color Cache + optional Meta-Huffman clustering, returning
@@ -669,6 +723,7 @@ pub(crate) fn select_greedy_stream_plan(
         config.max_cache_bits,
     );
 
+    let mut box_preferred = false;
     let mut chain = (argb.len() >= 2 && (config.lz77_chain_depth > 0 || config.dp_iterations > 0))
         .then(|| SlidingHashChain::new(argb.len()));
     let mut scratch_refs = BackwardRefs::default();
@@ -707,8 +762,8 @@ pub(crate) fn select_greedy_stream_plan(
                 }
             }
 
-            // Candidate 3: Box local-2D neighborhood mode.
-            if use_distance_map && argb.len() >= 4 {
+            // Candidate 3: Box local-2D neighborhood mode (`plane_code <= 32`).
+            if use_distance_map && config.use_box_lz77 && argb.len() >= 4 {
                 let box_chain = config.lz77_chain_depth.min(BOX_MAX_CHAIN);
                 find_lz77_refs_into(
                     argb,
@@ -733,6 +788,7 @@ pub(crate) fn select_greedy_stream_plan(
                         best_cache_bits = cb;
                         best_trees = trees;
                         best_tokens = cand_tokens;
+                        box_preferred = true;
                     }
                 }
             }
@@ -744,6 +800,7 @@ pub(crate) fn select_greedy_stream_plan(
         tokens: best_tokens,
         cache_bits: best_cache_bits,
         coding: EntropyCoding::Single(Box::new(best_trees)),
+        box_preferred,
         exact_stream_bits,
     };
     (plan, chain)
@@ -764,6 +821,7 @@ pub(crate) fn refine_stream_plan(
         return initial;
     }
     let use_distance_map = is_argb_img;
+    let box_preferred = initial.box_preferred;
     let mut best_tokens = initial.tokens;
     let mut best_cache_bits = initial.cache_bits;
     let mut exact_stream_bits = initial.exact_stream_bits;
@@ -789,31 +847,41 @@ pub(crate) fn refine_stream_plan(
     if config.dp_iterations > 0 && config.dp_chain_depth > 0 && argb.len() >= 2 {
         let chain_ref = chain.get_or_insert_with(|| SlidingHashChain::new(argb.len()));
         let mut scratch_refs = BackwardRefs::default();
+        let recheck_cache = config.dp_iterations > 1;
+        let mut dp_cache: Option<CachedDpMatches> = None;
+        let use_box_dp = use_distance_map && box_preferred;
 
-        for _ in 0..config.dp_iterations {
+        for iter in 0..config.dp_iterations {
             let cost_model = CostModel::from_coding(&coding, best_cache_bits);
             optimal_dp_parse_into(
                 argb,
                 width,
                 use_distance_map,
+                use_box_dp,
                 best_cache_bits,
                 &cost_model,
                 config.dp_chain_depth,
                 chain_ref,
+                recheck_cache.then_some(&mut dp_cache),
                 &mut scratch_refs,
             );
             if best_tokens.eq_refs(argb, &scratch_refs) {
                 break;
             }
             let cand_tokens = TokenSource::Explicit(std::mem::take(&mut scratch_refs));
-            let (new_cb, new_coding, new_bits) = evaluate_tokens_with_entropy(
-                argb,
-                &cand_tokens,
-                width,
-                height,
-                is_argb_img,
-                config,
-            );
+            let (new_cb, new_coding, new_bits) = if recheck_cache && iter == 0 {
+                evaluate_tokens_with_entropy(argb, &cand_tokens, width, height, is_argb_img, config)
+            } else {
+                evaluate_tokens_at_fixed_cache(
+                    argb,
+                    &cand_tokens,
+                    width,
+                    height,
+                    is_argb_img,
+                    best_cache_bits,
+                    config,
+                )
+            };
             if new_bits < exact_stream_bits {
                 exact_stream_bits = new_bits;
                 best_cache_bits = new_cb;
@@ -832,6 +900,7 @@ pub(crate) fn refine_stream_plan(
         tokens: best_tokens,
         cache_bits: best_cache_bits,
         coding,
+        box_preferred,
         exact_stream_bits,
     }
 }

@@ -1,4 +1,5 @@
 use std::io::{self, Write};
+use std::num::NonZeroU8;
 
 use crate::{ColorType, EncodingError};
 
@@ -26,7 +27,24 @@ use stream_plan::{
 };
 use transforms::{select_best_transform_plan, write_transforms};
 
-/// Allows fine-tuning some encoder parameters.
+/// Lossless VP8L compression preset trading encoding speed for smaller file size.
+#[non_exhaustive]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub enum LosslessPreset {
+    /// Fastest encoding (~`libwebp -z 0`), using fixed prediction, palette indexing, and RLE.
+    Fastest,
+    /// Fast encoding (~`libwebp -z 2`) with tiled prediction, palette indexing, and greedy LZ77.
+    Fast,
+    /// Balanced speed and compression (~`libwebp -z 4`), using all 4 transforms and Meta-Huffman.
+    #[default]
+    Balanced,
+    /// High compression (~`libwebp -z 6`), adding optimal backward-reference parsing and multi-pipeline search.
+    High,
+    /// Maximum compression (~`libwebp -z 9`), using deeper search and iterative optimal parsing.
+    Best,
+}
+
+/// Allows fine-tuning encoder parameters.
 ///
 /// Pass to [`crate::WebPEncoder::set_params()`].
 #[non_exhaustive]
@@ -38,15 +56,48 @@ pub struct EncoderParams {
     pub use_lossy: bool,
     /// A quality value for the lossy encoding that must be between 0 and 100. Defaults to 95.
     pub lossy_quality: u8,
+    /// Lossless VP8L compression preset. Defaults to [`LosslessPreset::Balanced`].
+    pub lossless_preset: LosslessPreset,
+    /// Preserve RGB values of fully transparent (`alpha == 0`) pixels in lossless mode.
+    ///
+    /// Defaults to `true`. Setting this to `false` allows zeroing RGB channels of fully
+    /// transparent pixels for better compression.
+    pub exact: bool,
+    /// Allow the Subtract Green transform in lossless mode. Enabled by default.
+    pub use_subtract_green_transform: bool,
+    /// Allow the Cross-Color transform in lossless mode. Enabled by default.
+    pub use_color_transform: bool,
+    /// Allow the Color Indexing (palette) transform in lossless mode. Enabled by default.
+    pub use_color_indexing_transform: bool,
+    /// Allow Meta-Huffman spatial entropy clustering in lossless mode. Enabled by default.
+    pub use_meta_huffman: bool,
+    /// Maximum color cache bit width in lossless mode (`1..=11`; values `> 11` are clamped to `11`).
+    ///
+    /// Set to `None` to disable the color cache. Defaults to `NonZeroU8::new(11)`.
+    pub max_color_cache_bits: Option<NonZeroU8>,
 }
 
-impl Default for EncoderParams {
-    fn default() -> Self {
+impl EncoderParams {
+    /// Creates lossless encoder parameters configured with `preset` and default feature flags.
+    pub const fn lossless(preset: LosslessPreset) -> Self {
         Self {
             use_predictor_transform: true,
             use_lossy: false,
             lossy_quality: 95,
+            lossless_preset: preset,
+            exact: true,
+            use_subtract_green_transform: true,
+            use_color_transform: true,
+            use_color_indexing_transform: true,
+            use_meta_huffman: true,
+            max_color_cache_bits: NonZeroU8::new(11),
         }
+    }
+}
+
+impl Default for EncoderParams {
+    fn default() -> Self {
+        Self::lossless(LosslessPreset::Balanced)
     }
 }
 
@@ -280,7 +331,7 @@ pub(crate) fn encode_frame_lossless_with_config<W: Write>(
     }
 
     // Pack input pixels into endian-independent 0xAARRGGBB u32s
-    let mut pixels: Vec<u32> = match color {
+    let pixels: Vec<u32> = match color {
         ColorType::L8 => data.iter().map(|&l| pack_argb(255, l, l, l)).collect(),
         ColorType::La8 => data
             .chunks_exact(2)
@@ -295,14 +346,6 @@ pub(crate) fn encode_frame_lossless_with_config<W: Write>(
             .map(|p| pack_argb(p[3], p[0], p[1], p[2]))
             .collect(),
     };
-
-    if !config.exact && is_alpha {
-        for p in &mut pixels {
-            if argb_alpha(*p) == 0 {
-                *p = 0;
-            }
-        }
-    }
 
     let plan = select_best_transform_plan(pixels, width as usize, height as usize, color, config);
 
@@ -396,6 +439,7 @@ mod tests {
             tokens,
             cache_bits,
             coding: EntropyCoding::Single(Box::new(trees)),
+            box_preferred: false,
             exact_stream_bits: exact_bits + 1 + u64::from(use_distance_map),
         }
     }
@@ -876,184 +920,9 @@ mod tests {
                 if orig_px[3] > 0 {
                     assert_eq!(dec_px, orig_px, "visible pixel (A > 0) must be bit-exact");
                 } else {
-                    assert_eq!(dec_px, [0, 0, 0, 0], "transparent pixel must be zeroed");
+                    assert_eq!(dec_px[3], 0, "transparent pixel must retain alpha == 0");
                 }
             }
-        }
-    }
-
-    #[test]
-    #[ignore = "run in release mode: cargo test --release --lib benchmark_phase4_profiles_vs_libwebp -- --ignored --nocapture"]
-    fn benchmark_phase4_profiles_vs_libwebp() {
-        use std::time::Instant;
-
-        let refs = [
-            "gallery1/1.png",
-            "gallery1/2.png",
-            "gallery1/3.png",
-            "gallery1/4.png",
-            "gallery1/5.png",
-            "gallery2/1_webp_ll.png",
-            "gallery2/2_webp_ll.png",
-            "gallery2/3_webp_ll.png",
-            "gallery2/4_webp_ll.png",
-            "gallery2/5_webp_ll.png",
-            "gallery2/1_webp_a.png",
-            "gallery2/2_webp_a.png",
-            "gallery2/3_webp_a.png",
-            "gallery2/4_webp_a.png",
-            "gallery2/5_webp_a.png",
-            "regression/color_index.png",
-            "regression/dark.png",
-            "regression/lossless_indexed_1bit_palette.png",
-            "regression/lossless_indexed_2bit_palette.png",
-            "regression/lossless_indexed_4bit_palette.png",
-            "regression/tiny.png",
-            "animated/dispose_background-6.png",
-            "animated/random_lossless-1.png",
-        ];
-
-        let mut high_nx = EncodeConfig::high();
-        high_nx.exact = false;
-        let mut best_nx = EncodeConfig::best();
-        best_nx.exact = false;
-        let profiles = [
-            ("Fastest", EncodeConfig::fastest()),
-            ("Fast", EncodeConfig::fast()),
-            ("Balanced", EncodeConfig::balanced()),
-            ("High", EncodeConfig::high()),
-            ("Best", EncodeConfig::best()),
-            ("High(nx)", high_nx),
-            ("Best(nx)", best_nx),
-        ];
-
-        let mut totals_b = [0usize; 7];
-        let mut totals_ms = [0.0f64; 7];
-        let lw_configs: [(&str, i32, f32, bool); 5] = [
-            ("z0(ex)", 0, 0.0, true),
-            ("z2(ex)", 2, 25.0, true),
-            ("z4(ex)", 4, 50.0, true),
-            ("z6(ex)", 4, 75.0, true),
-            ("z6(nx)", 4, 75.0, false),
-        ];
-        let mut lw_b = [0usize; 5];
-        let mut lw_ms = [0.0f64; 5];
-        let mut total_mp = 0.0f64;
-
-        for &rel in &refs {
-            let contents = std::fs::read(format!("tests/reference/{rel}")).unwrap();
-            let mut dec = png::Decoder::new(Cursor::new(contents))
-                .read_info()
-                .unwrap();
-            let mut data = vec![0u8; dec.output_buffer_size()];
-            let info = dec.next_frame(&mut data).unwrap();
-            data.truncate(info.buffer_size());
-            let color = match info.color_type {
-                png::ColorType::Rgb => ColorType::Rgb8,
-                png::ColorType::Rgba => ColorType::Rgba8,
-                png::ColorType::Grayscale => ColorType::L8,
-                png::ColorType::GrayscaleAlpha => ColorType::La8,
-                other => panic!("unsupported png color {other:?}"),
-            };
-            total_mp += f64::from(info.width) * f64::from(info.height) / 1e6;
-
-            for (idx, &(_, cfg)) in profiles.iter().enumerate() {
-                // 1 warmup + 1 timed run (symmetric with libwebp below).
-                let mut warm = Vec::new();
-                encode_frame_lossless_with_config(
-                    &mut warm,
-                    &data,
-                    info.width,
-                    info.height,
-                    color,
-                    cfg,
-                    false,
-                )
-                .unwrap();
-                let mut vp8l = Vec::new();
-                let t0 = Instant::now();
-                encode_frame_lossless_with_config(
-                    &mut vp8l,
-                    &data,
-                    info.width,
-                    info.height,
-                    color,
-                    cfg,
-                    false,
-                )
-                .unwrap();
-                totals_ms[idx] += t0.elapsed().as_secs_f64() * 1000.0;
-                let webp = wrap_vp8l_in_riff(&vp8l);
-                totals_b[idx] += webp.len();
-
-                let mut d = crate::WebPDecoder::new(Cursor::new(&webp)).unwrap();
-                let bpp = if matches!(color, ColorType::La8 | ColorType::Rgba8) {
-                    4
-                } else {
-                    3
-                };
-                let mut ours = vec![0u8; (info.width as usize) * (info.height as usize) * bpp];
-                d.read_image(&mut ours).unwrap();
-                let lw = webp::Decoder::new(&webp).decode().unwrap();
-                assert_eq!(ours.as_slice(), &*lw, "mismatch on {rel}");
-            }
-
-            let has_alpha = matches!(color, ColorType::La8 | ColorType::Rgba8);
-            let expanded: Vec<u8> = match color {
-                ColorType::L8 => data.iter().flat_map(|&l| [l, l, l]).collect(),
-                ColorType::La8 => data
-                    .chunks_exact(2)
-                    .flat_map(|p| [p[0], p[0], p[0], p[1]])
-                    .collect(),
-                ColorType::Rgb8 | ColorType::Rgba8 => data,
-            };
-            for (j, &(_, method, quality, exact)) in lw_configs.iter().enumerate() {
-                let mut cfg = webp::WebPConfig::new().unwrap();
-                cfg.lossless = 1;
-                cfg.exact = i32::from(exact);
-                cfg.method = method;
-                cfg.quality = quality;
-                let enc_once = || {
-                    let enc = if has_alpha {
-                        webp::Encoder::from_rgba(&expanded, info.width, info.height)
-                    } else {
-                        webp::Encoder::from_rgb(&expanded, info.width, info.height)
-                    };
-                    enc.encode_advanced(&cfg).unwrap()
-                };
-                let _ = enc_once();
-                let t0 = Instant::now();
-                let mem = enc_once();
-                lw_ms[j] += t0.elapsed().as_secs_f64() * 1000.0;
-                lw_b[j] += mem.len();
-            }
-        }
-
-        println!("23-PNG Reference Corpus ({total_mp:.2} MP):");
-        for (i, &(name, _)) in profiles.iter().enumerate() {
-            let base = if name.ends_with("(nx)") {
-                lw_b[4]
-            } else {
-                lw_b[3]
-            };
-            println!(
-                "- {name:<10}: {:>9} B | vs z0={:.4}x z2={:.4}x z4={:.4}x z6={:.4}x | {:>7.1} ms ({:>5.2} MP/s)",
-                totals_b[i],
-                totals_b[i] as f64 / lw_b[0] as f64,
-                totals_b[i] as f64 / lw_b[1] as f64,
-                totals_b[i] as f64 / lw_b[2] as f64,
-                totals_b[i] as f64 / base as f64,
-                totals_ms[i],
-                total_mp / (totals_ms[i] / 1000.0)
-            );
-        }
-        for (j, &(name, _, _, _)) in lw_configs.iter().enumerate() {
-            println!(
-                "- lw {name:<7}: {:>9} B | {:>7.1} ms ({:>5.2} MP/s)",
-                lw_b[j],
-                lw_ms[j],
-                total_mp / (lw_ms[j] / 1000.0)
-            );
         }
     }
 }

@@ -30,7 +30,7 @@ pub(crate) struct CrossColorPlan {
 }
 
 /// Exact RFC 9649 Section 3.3.2 color-transform delta matching `reverse_transform::color_transform_delta`.
-#[inline(always)]
+#[inline]
 pub(crate) fn color_transform_delta(multiplier: i8, channel: i8) -> u8 {
     (((i32::from(multiplier) * i32::from(channel)) as u32) >> 5) as u8
 }
@@ -39,7 +39,7 @@ pub(crate) fn color_transform_delta(multiplier: i8, channel: i8) -> u8 {
 ///
 /// Crucially, `red_to_blue` multiplies the *original* red byte before `green_to_red` subtraction,
 /// matching the decoder's `temp_red` semantics in RFC 9649 Section 3.3.2.
-#[inline(always)]
+#[inline]
 pub(crate) fn transform_pixel_color(
     pixel: u32,
     green_to_red: i8,

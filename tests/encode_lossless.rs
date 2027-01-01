@@ -1,7 +1,8 @@
 use std::io::Cursor;
+use std::num::NonZeroU8;
 use std::time::Instant;
 
-use image_webp::{ColorType, EncoderParams, WebPDecoder, WebPEncoder};
+use image_webp::{ColorType, EncoderParams, LosslessPreset, WebPDecoder, WebPEncoder};
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum ImageClass {
@@ -595,6 +596,187 @@ fn roundtrip_synthetic_and_reference_dual_decoder() {
     }
 }
 
+/// Verifies all 5 public `LosslessPreset` tiers and every orthogonal `EncoderParams` switch
+/// against both `image-webp` and `libwebp` decoders.
+#[test]
+fn roundtrip_all_presets_and_orthogonal_switches_dual_decoder() {
+    let color_index = load_reference_png("regression/color_index.png", ImageClass::Graphics);
+    let indexed_1bit = load_reference_png(
+        "regression/lossless_indexed_1bit_palette.png",
+        ImageClass::Graphics,
+    );
+
+    // Compact 64x48 photo-like RGB (> 256 colors, correlated channels, smooth + textured regions)
+    // so all 5 presets (including 2-pass DP + Meta-Huffman + Crunch) finish in < 2s in debug CI.
+    let mut rng = 0x517c_c1b7_2722_0a95u64;
+    let mut rgb_data = Vec::with_capacity(64 * 48 * 3);
+    for y in 0..48usize {
+        for x in 0..64usize {
+            let n = (next_xorshift64(&mut rng) & 0x0f) as i32 - 8;
+            let g = ((x * 3 + y * 4) as i32 + n).clamp(16, 239) as u8;
+            let r = ((i32::from(g) * 5 / 4 + n / 2).clamp(0, 255)) as u8;
+            let b = ((i32::from(g) / 2 + i32::from(r) / 3).clamp(0, 255)) as u8;
+            rgb_data.extend_from_slice(&[r, g, b]);
+        }
+    }
+    let photo_64 = TestImage {
+        name: "synth/photo_64x48_rgb".to_string(),
+        class: ImageClass::Photo,
+        in_phase1_corpus: false,
+        width: 64,
+        height: 48,
+        color: ColorType::Rgb8,
+        data: rgb_data,
+    };
+
+    let mut rgba_data = Vec::with_capacity(48 * 48 * 4);
+    for y in 0..48usize {
+        for x in 0..48usize {
+            let v = next_xorshift64(&mut rng);
+            let a = if (x + y) % 2 == 0 { 0u8 } else { 220u8 };
+            let r = if a == 0 {
+                (v & 0xff) as u8
+            } else {
+                (x * 5) as u8
+            };
+            let g = if a == 0 {
+                ((v >> 8) & 0xff) as u8
+            } else {
+                (y * 5) as u8
+            };
+            let b = if a == 0 {
+                ((v >> 16) & 0xff) as u8
+            } else {
+                ((x + y) * 2) as u8
+            };
+            rgba_data.extend_from_slice(&[r, g, b, a]);
+        }
+    }
+    let rgba_alpha = TestImage {
+        name: "synth/rgba_noisy_transparent".to_string(),
+        class: ImageClass::Alpha,
+        in_phase1_corpus: false,
+        width: 48,
+        height: 48,
+        color: ColorType::Rgba8,
+        data: rgba_data,
+    };
+
+    let la_alpha = TestImage {
+        name: "synth/la8_noisy_transparent".to_string(),
+        class: ImageClass::Grayscale,
+        in_phase1_corpus: false,
+        width: 48,
+        height: 48,
+        color: ColorType::La8,
+        data: (0..48 * 48)
+            .flat_map(|i| {
+                let a = if i % 2 == 0 { 0u8 } else { 220u8 };
+                let l = if a == 0 {
+                    ((i * 73 + 19) & 0xff) as u8
+                } else {
+                    ((i % 48) * 5) as u8
+                };
+                [l, a]
+            })
+            .collect(),
+    };
+
+    // 1. All 5 public presets across Photo, Indexed, 1-bit Palette, Rgba8, and La8.
+    let presets = [
+        LosslessPreset::Fastest,
+        LosslessPreset::Fast,
+        LosslessPreset::Balanced,
+        LosslessPreset::High,
+        LosslessPreset::Best,
+    ];
+    for preset in presets {
+        let params = EncoderParams::lossless(preset);
+        for img in [
+            &photo_64,
+            &color_index,
+            &indexed_1bit,
+            &rgba_alpha,
+            &la_alpha,
+        ] {
+            let encoded = encode_image_webp(img, &params);
+            verify_dual_decoder_roundtrip(img, &encoded);
+            assert_eq!(
+                encoded,
+                encode_image_webp(img, &params),
+                "non-deterministic output for {preset:?} on {}",
+                img.name
+            );
+        }
+    }
+
+    // 2. Orthogonal feature switches (including max_color_cache_bits clamping > 11).
+    let with_params = |f: fn(&mut EncoderParams)| {
+        let mut p = EncoderParams::default();
+        f(&mut p);
+        p
+    };
+    let switch_variants = [
+        with_params(|p| p.use_predictor_transform = false),
+        with_params(|p| p.use_subtract_green_transform = false),
+        with_params(|p| p.use_color_transform = false),
+        with_params(|p| p.use_color_indexing_transform = false),
+        with_params(|p| p.use_meta_huffman = false),
+        with_params(|p| p.max_color_cache_bits = None),
+        with_params(|p| p.max_color_cache_bits = NonZeroU8::new(4)),
+        with_params(|p| p.max_color_cache_bits = NonZeroU8::new(99)),
+    ];
+    for params in &switch_variants {
+        for img in [&photo_64, &rgba_alpha, &color_index] {
+            let encoded = encode_image_webp(img, params);
+            verify_dual_decoder_roundtrip(img, &encoded);
+        }
+    }
+
+    // 3. `exact = false` on Rgba8 and La8: smaller size, visible pixels (A > 0) bit-exact,
+    // transparent pixels (A == 0) retain A == 0, and both decoders match bit-for-bit.
+    for img in [&rgba_alpha, &la_alpha] {
+        let params_ex = EncoderParams::lossless(LosslessPreset::High);
+        let mut params_nx = params_ex.clone();
+        params_nx.exact = false;
+
+        let encoded_ex = encode_image_webp(img, &params_ex);
+        let encoded_nx = encode_image_webp(img, &params_nx);
+        assert!(
+            encoded_nx.len() < encoded_ex.len(),
+            "exact=false ({} B) must beat exact=true ({} B) on {}",
+            encoded_nx.len(),
+            encoded_ex.len(),
+            img.name
+        );
+
+        let expected_rgba: Vec<u8> = match img.color {
+            ColorType::Rgba8 => img.data.clone(),
+            ColorType::La8 => img
+                .data
+                .chunks_exact(2)
+                .flat_map(|p| [p[0], p[0], p[0], p[1]])
+                .collect(),
+            _ => unreachable!(),
+        };
+
+        let mut dec = WebPDecoder::new(Cursor::new(&encoded_nx)).unwrap();
+        let mut ours = vec![0u8; expected_rgba.len()];
+        dec.read_image(&mut ours).unwrap();
+        let lw = webp::Decoder::new(&encoded_nx)
+            .decode()
+            .expect("libwebp decode failed on exact=false");
+        assert_eq!(ours.as_slice(), &*lw, "decoder mismatch on {}", img.name);
+        for (dec_px, orig_px) in ours.chunks_exact(4).zip(expected_rgba.chunks_exact(4)) {
+            if orig_px[3] > 0 {
+                assert_eq!(dec_px, orig_px, "visible pixel mismatch on {}", img.name);
+            } else {
+                assert_eq!(dec_px[3], 0, "transparent pixel alpha != 0 on {}", img.name);
+            }
+        }
+    }
+}
+
 /// Verifies that lossless VP8L alpha encoding inside lossy WebP (`ALPH` chunk,
 /// `implicit_dimensions = true`) roundtrips bit-exactly for the alpha channel in both
 /// `image-webp` and `libwebp` across `Rgba8` and `La8`.
@@ -1109,6 +1291,236 @@ fn benchmark_lossless_vs_libwebp() {
             phase1_subset.lw_ms[idx],
             ClassStats::mp_per_sec(phase1_subset.pixels, phase1_subset.lw_ms[idx]),
             ratio
+        );
+    }
+}
+
+#[test]
+#[ignore = "run in release mode: cargo test --release --test encode_lossless benchmark_5tier_presets_vs_libwebp -- --ignored --nocapture"]
+fn benchmark_5tier_presets_vs_libwebp() {
+    let ref_entries = [
+        ("gallery1/1.png", ImageClass::Photo),
+        ("gallery1/2.png", ImageClass::Photo),
+        ("gallery1/3.png", ImageClass::Photo),
+        ("gallery1/4.png", ImageClass::Photo),
+        ("gallery1/5.png", ImageClass::Photo),
+        ("gallery2/1_webp_ll.png", ImageClass::Graphics),
+        ("gallery2/2_webp_ll.png", ImageClass::Graphics),
+        ("gallery2/3_webp_ll.png", ImageClass::Graphics),
+        ("gallery2/4_webp_ll.png", ImageClass::Graphics),
+        ("gallery2/5_webp_ll.png", ImageClass::Graphics),
+        ("gallery2/1_webp_a.png", ImageClass::Alpha),
+        ("gallery2/2_webp_a.png", ImageClass::Alpha),
+        ("gallery2/3_webp_a.png", ImageClass::Alpha),
+        ("gallery2/4_webp_a.png", ImageClass::Alpha),
+        ("gallery2/5_webp_a.png", ImageClass::Alpha),
+        ("regression/color_index.png", ImageClass::Graphics),
+        ("regression/dark.png", ImageClass::SyntheticEdge),
+        (
+            "regression/lossless_indexed_1bit_palette.png",
+            ImageClass::Graphics,
+        ),
+        (
+            "regression/lossless_indexed_2bit_palette.png",
+            ImageClass::Graphics,
+        ),
+        (
+            "regression/lossless_indexed_4bit_palette.png",
+            ImageClass::Graphics,
+        ),
+        ("regression/tiny.png", ImageClass::SyntheticEdge),
+        ("animated/dispose_background-6.png", ImageClass::Graphics),
+        ("animated/random_lossless-1.png", ImageClass::SyntheticEdge),
+    ];
+
+    let mut corpus: Vec<TestImage> = ref_entries
+        .iter()
+        .map(|&(p, class)| load_reference_png(p, class))
+        .collect();
+    corpus.extend(synthetic_images());
+    corpus.extend(extended_benchmark_images());
+
+    let mut high_nx = EncoderParams::lossless(LosslessPreset::High);
+    high_nx.exact = false;
+    let mut best_nx = EncoderParams::lossless(LosslessPreset::Best);
+    best_nx.exact = false;
+
+    let our_tiers: [(&str, EncoderParams); 7] = [
+        ("Fastest", EncoderParams::lossless(LosslessPreset::Fastest)),
+        ("Fast", EncoderParams::lossless(LosslessPreset::Fast)),
+        (
+            "Balanced",
+            EncoderParams::lossless(LosslessPreset::Balanced),
+        ),
+        ("High", EncoderParams::lossless(LosslessPreset::High)),
+        ("Best", EncoderParams::lossless(LosslessPreset::Best)),
+        ("High(nx)", high_nx),
+        ("Best(nx)", best_nx),
+    ];
+
+    let include_z9 = std::env::var("WEBP_BENCH_Z9").is_ok();
+    let lw_tiers: [(&str, u8, webp::WebPConfig); 7] = [
+        ("z0(ex)", 0, libwebp_lossless_config(0, true)),
+        ("z2(ex)", 2, libwebp_lossless_config(2, true)),
+        ("z4(ex)", 4, libwebp_lossless_config(4, true)),
+        ("z6(ex)", 6, libwebp_lossless_config(6, true)),
+        ("z9(ex)", 9, libwebp_lossless_config(9, true)),
+        ("z6(nx)", 6, libwebp_lossless_config(6, false)),
+        ("z9(nx)", 9, libwebp_lossless_config(9, false)),
+    ];
+
+    let mut our_bytes = vec![[0u64; 7]; corpus.len()];
+    let mut our_ms = vec![[0.0f64; 7]; corpus.len()];
+    let mut lw_bytes = vec![[0u64; 7]; corpus.len()];
+    let mut lw_ms = vec![[0.0f64; 7]; corpus.len()];
+
+    for (i, img) in corpus.iter().enumerate() {
+        let iters = if img.data.len() > 500_000 { 1 } else { 3 };
+        let lw_input = LibWebPInput::from_image(img);
+
+        for (p, (_, params)) in our_tiers.iter().enumerate() {
+            let (out, ms) = measure_median_ms(|| encode_image_webp(img, params), iters, Vec::len);
+            if params.exact {
+                verify_dual_decoder_roundtrip(img, &out);
+            } else {
+                let mut dec = WebPDecoder::new(Cursor::new(&out)).unwrap();
+                let bpp = if matches!(img.color, ColorType::La8 | ColorType::Rgba8) {
+                    4
+                } else {
+                    3
+                };
+                let mut ours_px = vec![0u8; (img.width as usize) * (img.height as usize) * bpp];
+                dec.read_image(&mut ours_px).unwrap();
+                let lw = webp::Decoder::new(&out)
+                    .decode()
+                    .expect("libwebp decode failed on exact=false");
+                assert_eq!(ours_px.as_slice(), &*lw, "mismatch on {}", img.name);
+            }
+            our_bytes[i][p] = out.len() as u64;
+            our_ms[i][p] = ms;
+        }
+
+        for (j, &(_, z_level, ref cfg)) in lw_tiers.iter().enumerate() {
+            if !include_z9 && z_level >= 9 {
+                continue;
+            }
+            let (out, ms) = measure_median_ms(
+                || lw_input.encode(img.width, img.height, cfg),
+                iters,
+                |m| m.len(),
+            );
+            lw_bytes[i][j] = out.len() as u64;
+            lw_ms[i][j] = ms;
+        }
+    }
+
+    let total_pixels: u64 = corpus.iter().map(TestImage::pixels).sum();
+    let total_mp = total_pixels as f64 / 1_000_000.0;
+    let sum_our = |idxs: &[usize], p: usize| -> (u64, f64) {
+        (
+            idxs.iter().map(|&i| our_bytes[i][p]).sum(),
+            idxs.iter().map(|&i| our_ms[i][p]).sum(),
+        )
+    };
+    let sum_lw = |idxs: &[usize], j: usize| -> (u64, f64) {
+        (
+            idxs.iter().map(|&i| lw_bytes[i][j]).sum(),
+            idxs.iter().map(|&i| lw_ms[i][j]).sum(),
+        )
+    };
+
+    println!("\nStratified 5-Tier Preset Summary (vs libwebp z6(ex) bytes, plus latency ms):");
+    println!(
+        "| {:<16} | {:>5} | {:>15} | {:>15} | {:>15} | {:>15} | {:>15} | {:>15} |",
+        "Class", "MP", "Fastest", "Fast", "Balanced", "High", "Best", "lw z6(ex)"
+    );
+    println!(
+        "|{:-<18}|{:-<7}|{:-<17}|{:-<17}|{:-<17}|{:-<17}|{:-<17}|{:-<17}|",
+        "", "", "", "", "", "", "", ""
+    );
+
+    let print_strat_row = |label: &str, idxs: &[usize]| {
+        let mp: f64 = idxs.iter().map(|&i| corpus[i].pixels() as f64 / 1e6).sum();
+        let (lw6_b, lw6_t) = sum_lw(idxs, 3);
+        let cell = |p: usize| {
+            let (b, ms) = sum_our(idxs, p);
+            format!("{:.4}x {:>5.0}ms", b as f64 / lw6_b as f64, ms)
+        };
+        println!(
+            "| {:<16} | {:>5.2} | {:>15} | {:>15} | {:>15} | {:>15} | {:>15} | {:>15} |",
+            label,
+            mp,
+            cell(0),
+            cell(1),
+            cell(2),
+            cell(3),
+            cell(4),
+            format!("1.0000x {:>5.0}ms", lw6_t),
+        );
+    };
+
+    for class in ImageClass::ALL {
+        let idxs: Vec<usize> = corpus
+            .iter()
+            .enumerate()
+            .filter(|(_, im)| im.class == class)
+            .map(|(i, _)| i)
+            .collect();
+        print_strat_row(class.label(), &idxs);
+    }
+    let p1: Vec<usize> = corpus
+        .iter()
+        .enumerate()
+        .filter(|(_, im)| im.in_phase1_corpus)
+        .map(|(i, _)| i)
+        .collect();
+    let all: Vec<usize> = (0..corpus.len()).collect();
+    println!(
+        "|{:-<18}|{:-<7}|{:-<17}|{:-<17}|{:-<17}|{:-<17}|{:-<17}|{:-<17}|",
+        "", "", "", "", "", "", "", ""
+    );
+    print_strat_row("Phase1-36", &p1);
+    print_strat_row("ALL-40", &all);
+
+    let (lw0_b, lw0_t) = sum_lw(&all, 0);
+    let (lw2_b, lw2_t) = sum_lw(&all, 1);
+    let (lw4_b, lw4_t) = sum_lw(&all, 2);
+    let (lw6_b, lw6_t) = sum_lw(&all, 3);
+    let (lw6nx_b, lw6nx_t) = sum_lw(&all, 5);
+
+    println!("\nALL-40 5-Tier Pareto Ladder ({total_mp:.2} MP):");
+    for (p, &(name, _)) in our_tiers.iter().enumerate() {
+        let (b, ms) = sum_our(&all, p);
+        let ref_z6 = if name.ends_with("(nx)") {
+            lw6nx_b
+        } else {
+            lw6_b
+        };
+        println!(
+            "- {:<10}: {:>9} B | {:>7.1} ms ({:>5.1} MP/s) | vs z0={:.4}x z2={:.4}x z4={:.4}x z6={:.4}x",
+            name,
+            b,
+            ms,
+            ClassStats::mp_per_sec(total_pixels, ms),
+            b as f64 / lw0_b as f64,
+            b as f64 / lw2_b as f64,
+            b as f64 / lw4_b as f64,
+            b as f64 / ref_z6 as f64,
+        );
+    }
+    for (name, b, ms) in [
+        ("lw z0(ex)", lw0_b, lw0_t),
+        ("lw z2(ex)", lw2_b, lw2_t),
+        ("lw z4(ex)", lw4_b, lw4_t),
+        ("lw z6(ex)", lw6_b, lw6_t),
+        ("lw z6(nx)", lw6nx_b, lw6nx_t),
+    ] {
+        println!(
+            "- {:<10}: {:>9} B | {:>7.1} ms ({:>5.1} MP/s)",
+            name,
+            b,
+            ms,
+            ClassStats::mp_per_sec(total_pixels, ms),
         );
     }
 }

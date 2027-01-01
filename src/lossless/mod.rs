@@ -1,7 +1,7 @@
 mod decoder;
 mod encoder;
 
-pub use encoder::EncoderParams;
+pub use encoder::{EncoderParams, LosslessPreset};
 
 pub(crate) use decoder::LosslessDecoder;
 pub(crate) use encoder::encode_frame_lossless;

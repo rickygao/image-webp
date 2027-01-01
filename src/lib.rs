@@ -11,7 +11,7 @@ extern crate test;
 
 pub use decoder::{DecodingError, LoopCount, UpsamplingMethod, WebPDecodeOptions, WebPDecoder};
 pub use encoder::{ColorType, EncodingError, WebPEncoder};
-pub use lossless::EncoderParams;
+pub use lossless::{EncoderParams, LosslessPreset};
 
 mod alpha_blending;
 mod decoder;

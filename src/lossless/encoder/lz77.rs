@@ -37,6 +37,10 @@ const LAZY_MAX_LEN: usize = 32;
 /// Number of closest 2D neighborhood entries checked for 1-pixel copies in Box/DP modes.
 pub(crate) const BOX_SINGLE_PIXEL_NEIGHBORS: usize = 16;
 
+/// Maximum 2D plane code allowed in Box mode (`1..=32`, collapsing the distance alphabet to
+/// 10 prefix symbols with at most 3 extra bits).
+pub(crate) const BOX_MAX_PLANE_CODE: u32 = 32;
+
 /// Precomputes valid positive 1-pixel 2D neighbor distances for `xsize` into `buf`,
 /// returning the number of populated entries.
 pub(crate) fn precompute_box_dists(
@@ -60,31 +64,31 @@ pub(crate) fn precompute_box_dists(
 const LAZY_SCORE_MARGIN: i32 = 8;
 
 /// Packs `(a, r, g, b)` bytes into endian-independent `0xAARRGGBB`.
-#[inline(always)]
+#[inline]
 pub(crate) const fn pack_argb(a: u8, r: u8, g: u8, b: u8) -> u32 {
     ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
 }
 
 /// Extracts the alpha byte from packed `0xAARRGGBB`.
-#[inline(always)]
+#[inline]
 pub(crate) const fn argb_alpha(argb: u32) -> u8 {
     (argb >> 24) as u8
 }
 
 /// Extracts the red byte from packed `0xAARRGGBB`.
-#[inline(always)]
+#[inline]
 pub(crate) const fn argb_red(argb: u32) -> u8 {
     (argb >> 16) as u8
 }
 
 /// Extracts the green byte from packed `0xAARRGGBB`.
-#[inline(always)]
+#[inline]
 pub(crate) const fn argb_green(argb: u32) -> u8 {
     (argb >> 8) as u8
 }
 
 /// Extracts the blue byte from packed `0xAARRGGBB`.
-#[inline(always)]
+#[inline]
 pub(crate) const fn argb_blue(argb: u32) -> u8 {
     argb as u8
 }
@@ -369,7 +373,9 @@ impl SlidingHashChain {
 
         let max_len = (n - pos).min(MAX_MATCH_LENGTH);
         let max_2d_dist = if use_distance_map {
-            (7 * xsize + 8).min(self.max_window)
+            let max_rows = if box_only { 4 } else { 7 };
+            let max_dx = if box_only { 4 } else { 8 };
+            (max_rows * xsize + max_dx).min(self.max_window)
         } else {
             0
         };
@@ -397,7 +403,7 @@ impl SlidingHashChain {
             }
             let len = match_len(argb, cand, pos, max_len);
             let pc = distance_to_plane_code(xsize, dist, use_distance_map);
-            if box_only && pc > 120 {
+            if box_only && pc > BOX_MAX_PLANE_CODE {
                 return;
             }
             if !is_match_worthwhile(len, pc, box_only) {
@@ -459,7 +465,7 @@ impl SlidingHashChain {
                 }
 
                 let pc = distance_to_plane_code(xsize, dist, use_distance_map);
-                if box_only && pc > 120 {
+                if box_only && pc > BOX_MAX_PLANE_CODE {
                     continue;
                 }
 
@@ -531,6 +537,7 @@ impl SlidingHashChain {
         max_len: usize,
         xsize: usize,
         use_distance_map: bool,
+        box_only: bool,
         max_chain: usize,
         initial_best_len: usize,
         initial_far_len: usize,
@@ -548,16 +555,21 @@ impl SlidingHashChain {
         }
         debug_assert!(self.inserted_up_to <= pos);
 
-        let window_limit = self.max_window.min(pos);
-        if window_limit == 0 {
-            return;
-        }
-
         let max_2d_dist = if use_distance_map {
-            (7 * xsize + 8).min(window_limit)
+            let max_rows = if box_only { 4 } else { 7 };
+            let max_dx = if box_only { 4 } else { 8 };
+            (max_rows * xsize + max_dx).min(self.max_window)
         } else {
             0
         };
+        let window_limit = if box_only {
+            max_2d_dist.min(pos)
+        } else {
+            self.max_window.min(pos)
+        };
+        if window_limit == 0 {
+            return;
+        }
 
         let mut best_far_len = initial_far_len.max(1);
         let mut best_far_dc = initial_far_dc;
@@ -593,7 +605,23 @@ impl SlidingHashChain {
                 continue;
             }
 
-            if dist > max_2d_dist {
+            if box_only {
+                let pc = distance_to_plane_code(xsize, dist, true);
+                if pc > BOX_MAX_PLANE_CODE {
+                    continue;
+                }
+                let len = 2 + match_len(argb, cand + 2, pos + 2, max_len - 2);
+                if len > best_overall_len {
+                    best_overall_len = len;
+                }
+                emit(len, dist);
+                if len >= GOOD_ENOUGH_MATCH_LEN || len == max_len {
+                    break;
+                }
+                if best_overall_len >= 24 {
+                    chain_budget = chain_budget.min((max_chain / 2).max(8));
+                }
+            } else if dist > max_2d_dist {
                 let pc = (dist as u32) + 120;
                 let (sym, _, _) = super::cost::prefix_encode(pc);
                 let sym_idx = usize::from(sym);
@@ -666,7 +694,7 @@ pub(crate) fn common_match_len(argb: &[u32], a: usize, b: usize, max_len: usize)
     match_len(argb, a, b, max_len)
 }
 
-#[inline(always)]
+#[inline]
 const fn hash_pair(p0: u32, p1: u32) -> usize {
     let h = p0
         .wrapping_mul(0x9e37_79b1)
@@ -674,7 +702,7 @@ const fn hash_pair(p0: u32, p1: u32) -> usize {
     ((h ^ (h >> 16)) >> (32 - HASH_BITS)) as usize
 }
 
-#[inline(always)]
+#[inline]
 fn match_len(argb: &[u32], a: usize, b: usize, max_len: usize) -> usize {
     let s1 = &argb[a..a + max_len];
     let s2 = &argb[b..b + max_len];
@@ -693,7 +721,7 @@ fn match_len(argb: &[u32], a: usize, b: usize, max_len: usize) -> usize {
     len
 }
 
-#[inline(always)]
+#[inline]
 const fn plane_code_dist_bits(plane_code: u32) -> i32 {
     if plane_code <= 4 {
         0
@@ -702,12 +730,12 @@ const fn plane_code_dist_bits(plane_code: u32) -> i32 {
     }
 }
 
-#[inline(always)]
+#[inline]
 const fn match_score(len: usize, plane_code: u32) -> i32 {
     (len as i32) * 8 - plane_code_dist_bits(plane_code)
 }
 
-#[inline(always)]
+#[inline]
 const fn min_worthwhile_len(plane_code: u32) -> usize {
     if plane_code <= 256 {
         2
@@ -718,7 +746,7 @@ const fn min_worthwhile_len(plane_code: u32) -> usize {
     }
 }
 
-#[inline(always)]
+#[inline]
 const fn is_match_worthwhile(len: usize, plane_code: u32, box_only: bool) -> bool {
     match len {
         0 => false,

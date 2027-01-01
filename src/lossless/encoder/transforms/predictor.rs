@@ -6,6 +6,7 @@ use crate::lossless::encoder::lz77::{argb_alpha, argb_blue, argb_green, argb_red
 use super::{sub_pixels, subsample_size, ChannelHistograms};
 
 /// Number of valid RFC 9649 predictor modes (`0..=13`; modes 14 and 15 are never emitted).
+#[cfg(test)]
 pub(crate) const NUM_PREDICTOR_MODES: u8 = 14;
 
 /// Mode-coherence bonus (in bits) favoring a tile mode that matches its left or top neighbor,
@@ -37,12 +38,12 @@ pub(crate) fn choose_predictor_size_bits(width: usize, height: usize) -> u8 {
 }
 
 /// Component-wise floor average `((a_c + b_c) / 2)` on all 4 channels in parallel.
-#[inline(always)]
+#[inline]
 pub(crate) const fn avg2_pixels(a: u32, b: u32) -> u32 {
     (a & b) + (((a ^ b) & 0xfefe_fefe) >> 1)
 }
 
-#[inline(always)]
+#[inline]
 fn select_pixel(l: u32, t: u32, tl: u32) -> u32 {
     // RFC 9649 Section 3.3.1:
     // predict = l + t - tl => |predict - l| = |t - tl|, |predict - t| = |l - tl|.
@@ -61,12 +62,12 @@ fn select_pixel(l: u32, t: u32, tl: u32) -> u32 {
     }
 }
 
-#[inline(always)]
+#[inline]
 fn clamp_add_subtract_full_byte(a: u8, b: u8, c: u8) -> u8 {
     (i16::from(a) + i16::from(b) - i16::from(c)).clamp(0, 255) as u8
 }
 
-#[inline(always)]
+#[inline]
 fn clamp_add_subtract_full_pixel(l: u32, t: u32, tl: u32) -> u32 {
     pack_argb(
         clamp_add_subtract_full_byte(argb_alpha(l), argb_alpha(t), argb_alpha(tl)),
@@ -76,14 +77,14 @@ fn clamp_add_subtract_full_pixel(l: u32, t: u32, tl: u32) -> u32 {
     )
 }
 
-#[inline(always)]
+#[inline]
 fn clamp_add_subtract_half_byte(a: u8, b: u8) -> u8 {
     // Truncated signed division `(a - b) / 2` matches RFC 9649 Section 3.3.1 & reverse_transform.
     let ai = i16::from(a);
     (ai + (ai - i16::from(b)) / 2).clamp(0, 255) as u8
 }
 
-#[inline(always)]
+#[inline]
 fn clamp_add_subtract_half_pixel(avg_lt: u32, tl: u32) -> u32 {
     pack_argb(
         clamp_add_subtract_half_byte(argb_alpha(avg_lt), argb_alpha(tl)),
@@ -132,7 +133,7 @@ impl SparseHist {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(super) fn add(&mut self, sym: u8) {
         let slot = &mut self.counts[usize::from(sym)];
         if *slot == 0 {
@@ -181,33 +182,55 @@ impl SparseHist {
     }
 }
 
+/// Core 6 predictor modes (`Black`, `Left`, `Top`, `Avg2(L,T)`, `Select`, `ClampFull`)
+/// evaluated by [`PredictorStrategy::TiledFast`].
+const FAST_PREDICTOR_MODES: [u8; 6] = [0, 1, 2, 7, 11, 12];
+
 /// Analyzes `argb` and selects per-tile Predictor modes (`0..=13`) minimizing combined
 /// accumulated + tile channel entropy, without allocating a full-resolution residual buffer.
+///
+/// When `fast_mode` is `true`, searches only the 6 core modes on coarser tiles.
+/// When `exact` is `false` and `is_alpha` is `true`, RGB residuals of `alpha == 0` pixels are
+/// treated as `0` (matching [`smooth_transparent_for_predictor`]).
 pub(crate) fn select_predictor_modes(
     argb: &[u32],
     width: usize,
     height: usize,
     is_color: bool,
     is_alpha: bool,
+    fast_mode: bool,
+    exact: bool,
 ) -> PredictorPlan {
     debug_assert_eq!(width * height, argb.len());
 
-    let size_bits = choose_predictor_size_bits(width, height);
+    let base_bits = choose_predictor_size_bits(width, height);
+    let size_bits = if fast_mode {
+        (base_bits + 1).min(6)
+    } else {
+        base_bits
+    };
     let tile_size = 1usize << size_bits;
     let block_width = subsample_size(width, size_bits);
     let block_height = subsample_size(height, size_bits);
 
     let mut modes = vec![0u32; block_width * block_height];
     let mut residual_hists = ChannelHistograms::default();
+    let zero_transparent_rgb = is_alpha && !exact;
 
-    // Seed global residual histograms with fixed border pixels (which ignore tile modes).
-    residual_hists.add_pixel(sub_pixels(argb[0], 0xff00_0000), is_color, is_alpha);
+    let mut add_border_residual = |orig: u32, pred: u32| {
+        let mut res = sub_pixels(orig, pred);
+        if zero_transparent_rgb && argb_alpha(orig) == 0 {
+            res &= 0xff00_0000;
+        }
+        residual_hists.add_pixel(res, is_color, is_alpha);
+    };
+    add_border_residual(argb[0], 0xff00_0000);
     for x in 1..width {
-        residual_hists.add_pixel(sub_pixels(argb[x], argb[x - 1]), is_color, is_alpha);
+        add_border_residual(argb[x], argb[x - 1]);
     }
     for y in 1..height {
         let idx = y * width;
-        residual_hists.add_pixel(sub_pixels(argb[idx], argb[idx - width]), is_color, is_alpha);
+        add_border_residual(argb[idx], argb[idx - width]);
     }
 
     let table = slog2_table();
@@ -228,6 +251,13 @@ pub(crate) fn select_predictor_modes(
     let mut cur_slot = 0usize;
     let mut best_slot = 1usize;
 
+    let all_modes: [u8; 14] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+    let candidate_modes: &[u8] = if fast_mode {
+        &FAST_PREDICTOR_MODES
+    } else {
+        &all_modes
+    };
+
     for ty in 0..block_height {
         let y_start = (ty * tile_size).max(1);
         let y_end = ((ty + 1) * tile_size).min(height);
@@ -239,17 +269,17 @@ pub(crate) fn select_predictor_modes(
             let left_mode = (tx > 0).then(|| argb_green(modes[ty * block_width + tx - 1]));
             let top_mode = (ty > 0).then(|| argb_green(modes[(ty - 1) * block_width + tx]));
 
-            // Tile lies solely on the image border -> mode has no effect; match neighbor.
             if y_start >= y_end || x_start >= x_end {
                 let fallback = left_mode.or(top_mode).unwrap_or(0);
-                modes[ty * block_width + tx] = pack_argb(0, 0, fallback, 0);
+                // RFC 9649 Section 3.5.1: opaque carrier alpha A = 255.
+                modes[ty * block_width + tx] = pack_argb(255, 0, fallback, 0);
                 continue;
             }
 
             let mut best_mode = 0u8;
             let mut best_gain = f64::NEG_INFINITY;
 
-            for mode in 0..NUM_PREDICTOR_MODES {
+            for &mode in candidate_modes {
                 let tile_hists = &mut hist_pair[cur_slot];
                 dispatch_score_tile_mode(
                     mode,
@@ -259,6 +289,7 @@ pub(crate) fn select_predictor_modes(
                     y_start..y_end,
                     is_color,
                     is_alpha,
+                    zero_transparent_rgb,
                     tile_hists,
                 );
 
@@ -285,9 +316,8 @@ pub(crate) fn select_predictor_modes(
                 }
             }
 
-            modes[ty * block_width + tx] = pack_argb(0, 0, best_mode, 0);
+            modes[ty * block_width + tx] = pack_argb(255, 0, best_mode, 0);
 
-            // Commit retained winning tile histograms into global accumulators (zero extra pass).
             let best_hists = &mut hist_pair[best_slot];
             best_hists[0].commit_into(&mut residual_hists.channels[0]);
             if is_color {
@@ -306,6 +336,80 @@ pub(crate) fn select_predictor_modes(
         modes,
         residual_hists,
     }
+}
+
+/// Forward-raster `exact = false` pre-pass replacing RGB of `alpha == 0` pixels with their exact
+/// predicted RGB so [`apply_predictor_in_place`] produces `(0, 0, 0)` RGB residuals across
+/// transparent cutouts while keeping every `alpha > 0` pixel bit-exact and `alpha == 0` unchanged.
+pub(crate) fn smooth_transparent_for_predictor(
+    argb: &mut [u32],
+    width: usize,
+    height: usize,
+    size_bits: u8,
+    modes: &[u32],
+) {
+    debug_assert_eq!(width * height, argb.len());
+    let block_width = subsample_size(width, size_bits);
+
+    if argb_alpha(argb[0]) == 0 {
+        argb[0] = 0;
+    }
+    for x in 1..width {
+        if argb_alpha(argb[x]) == 0 {
+            argb[x] = argb[x - 1] & 0x00ff_ffff;
+        }
+    }
+    for y in 1..height {
+        let row_off = y * width;
+        if argb_alpha(argb[row_off]) == 0 {
+            argb[row_off] = argb[row_off - width] & 0x00ff_ffff;
+        }
+        let mode_row_off = (y >> size_bits) * block_width;
+        for x in 1..width {
+            let idx = row_off + x;
+            if argb_alpha(argb[idx]) == 0 {
+                let mode = argb_green(modes[mode_row_off + (x >> size_bits)]);
+                let pred = predict_pixel(
+                    mode,
+                    argb[idx - 1],
+                    argb[idx - width],
+                    argb[idx - width - 1],
+                    argb[idx - width + 1],
+                );
+                argb[idx] = pred & 0x00ff_ffff;
+            }
+        }
+    }
+}
+
+/// Single-pass O(N) fixed Mode 7 (`Avg2(L, T)`) Predictor applied in place (`size_bits = 9`),
+/// returning `(size_bits, block_width, uniform_mode_data)`.
+pub(crate) fn apply_fixed_avg2_predictor_in_place(
+    argb: &mut [u32],
+    width: usize,
+    height: usize,
+) -> (u8, usize, Vec<u32>) {
+    debug_assert_eq!(width * height, argb.len());
+    const SIZE_BITS: u8 = 9;
+
+    for y in (1..height).rev() {
+        let row_off = y * width;
+        for x in (1..width).rev() {
+            let idx = row_off + x;
+            let pred = avg2_pixels(argb[idx - 1], argb[idx - width]);
+            argb[idx] = sub_pixels(argb[idx], pred);
+        }
+        argb[row_off] = sub_pixels(argb[row_off], argb[row_off - width]);
+    }
+    for x in (1..width).rev() {
+        argb[x] = sub_pixels(argb[x], argb[x - 1]);
+    }
+    argb[0] = sub_pixels(argb[0], 0xff00_0000);
+
+    let block_width = subsample_size(width, SIZE_BITS);
+    let block_height = subsample_size(height, SIZE_BITS);
+    let modes = vec![pack_argb(255, 0, 7, 0); block_width * block_height];
+    (SIZE_BITS, block_width, modes)
 }
 
 /// Applies the forward tiled Predictor transform in place in reverse raster order (`0` extra
@@ -404,29 +508,21 @@ fn dispatch_score_tile_mode(
     ys: std::ops::Range<usize>,
     is_color: bool,
     is_alpha: bool,
+    zero_transparent_rgb: bool,
     hists: &mut [SparseHist; 4],
 ) {
-    match mode {
-        0 => score_tile_mode::<0>(argb, width, xs, ys, is_color, is_alpha, hists),
-        1 => score_tile_mode::<1>(argb, width, xs, ys, is_color, is_alpha, hists),
-        2 => score_tile_mode::<2>(argb, width, xs, ys, is_color, is_alpha, hists),
-        3 => score_tile_mode::<3>(argb, width, xs, ys, is_color, is_alpha, hists),
-        4 => score_tile_mode::<4>(argb, width, xs, ys, is_color, is_alpha, hists),
-        5 => score_tile_mode::<5>(argb, width, xs, ys, is_color, is_alpha, hists),
-        6 => score_tile_mode::<6>(argb, width, xs, ys, is_color, is_alpha, hists),
-        7 => score_tile_mode::<7>(argb, width, xs, ys, is_color, is_alpha, hists),
-        8 => score_tile_mode::<8>(argb, width, xs, ys, is_color, is_alpha, hists),
-        9 => score_tile_mode::<9>(argb, width, xs, ys, is_color, is_alpha, hists),
-        10 => score_tile_mode::<10>(argb, width, xs, ys, is_color, is_alpha, hists),
-        11 => score_tile_mode::<11>(argb, width, xs, ys, is_color, is_alpha, hists),
-        12 => score_tile_mode::<12>(argb, width, xs, ys, is_color, is_alpha, hists),
-        13 => score_tile_mode::<13>(argb, width, xs, ys, is_color, is_alpha, hists),
-        _ => unreachable!(),
+    macro_rules! dispatch {
+        ($($m:literal),+) => {
+            match mode {
+                $($m => score_tile_mode::<$m>(argb, width, xs, ys, is_color, is_alpha, zero_transparent_rgb, hists),)+
+                _ => unreachable!(),
+            }
+        };
     }
+    dispatch!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13);
 }
 
-/// Const-generic per-mode inner loop so LLVM eliminates the 14-way branch and skips unused
-/// neighbor loads for every mode.
+#[allow(clippy::too_many_arguments)]
 fn score_tile_mode<const MODE: u8>(
     argb: &[u32],
     width: usize,
@@ -434,19 +530,24 @@ fn score_tile_mode<const MODE: u8>(
     ys: std::ops::Range<usize>,
     is_color: bool,
     is_alpha: bool,
+    zero_transparent_rgb: bool,
     hists: &mut [SparseHist; 4],
 ) {
     for y in ys {
         let row_off = y * width;
         for x in xs.clone() {
             let idx = row_off + x;
+            let orig = argb[idx];
             let l = argb[idx - 1];
             let t = argb[idx - width];
             let tl = argb[idx - width - 1];
-            // Note: at x == width - 1, `idx - width + 1 == row_off`, matching RFC 9649 & decoder.
+            // At x == width - 1, `idx - width + 1 == row_off`, matching RFC 9649 & decoder.
             let tr = argb[idx - width + 1];
             let pred = predict_pixel(MODE, l, t, tl, tr);
-            let res = sub_pixels(argb[idx], pred);
+            let mut res = sub_pixels(orig, pred);
+            if zero_transparent_rgb && argb_alpha(orig) == 0 {
+                res &= 0xff00_0000;
+            }
 
             hists[0].add(argb_green(res));
             if is_color {
@@ -579,10 +680,11 @@ mod tests {
                 );
             }
 
-            // 2. Test mixed multi-tile selected modes and verify residual_hists matches actual pixels.
-            let plan = select_predictor_modes(&orig, width, height, true, true);
+            // 2. Test mixed multi-tile selected modes and verify residual_hists + A=255 carrier.
+            let plan = select_predictor_modes(&orig, width, height, true, true, false, true);
             for &m in &plan.modes {
                 assert!(argb_green(m) < NUM_PREDICTOR_MODES);
+                assert_eq!(argb_alpha(m), 255);
             }
             let mut work = orig.clone();
             apply_predictor_in_place(&mut work, width, height, plan.size_bits, &plan.modes);
@@ -603,6 +705,22 @@ mod tests {
             )
             .unwrap();
             assert_eq!(decoded, expected_rgba);
+
+            // 3. Test O(N) FixedAvg2 predictor roundtrip against production decoder.
+            let mut fixed_work = orig.clone();
+            let (f_bits, _, f_modes) =
+                apply_fixed_avg2_predictor_in_place(&mut fixed_work, width, height);
+            assert!(f_modes.iter().all(|&m| m == pack_argb(255, 0, 7, 0)));
+            let mut fixed_dec = argb_to_rgba(&fixed_work);
+            decode_predictor(
+                &mut fixed_dec,
+                width as u16,
+                height as u16,
+                f_bits,
+                &argb_to_rgba(&f_modes),
+            )
+            .unwrap();
+            assert_eq!(fixed_dec, expected_rgba);
         }
     }
 }

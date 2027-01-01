@@ -38,7 +38,7 @@ pub(crate) const fn palette_pack_bits(table_size: usize) -> u8 {
     }
 }
 
-#[inline(always)]
+#[inline]
 const fn palette_hash(argb: u32) -> usize {
     (argb.wrapping_mul(0x9e37_79b1) >> 23) as usize & PALETTE_HASH_MASK
 }
@@ -131,17 +131,157 @@ fn order_palette(entries: &[(u32, u32)]) -> Vec<u32> {
     ordered
 }
 
-/// Attempts the forward Color Indexing transform on `argb`, bailing out early if more than
-/// `max_colors` (`<= 256`) unique colors are encountered.
+/// Palette index ordering strategy for Color Indexing.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum PaletteOrder {
+    /// Greedy L1 ARGB nearest-neighbor chain (minimizes delta-palette header bits).
+    ColorDelta,
+    /// Greedy spatial co-occurrence chain placing frequently adjacent colors at nearby indices
+    /// (improves `ColorIndexing + Predictor` on 17..=256-color palettes).
+    SpatialCoOccurrence,
+}
+
+fn order_palette_cooccurrence(
+    argb: &[u32],
+    width: usize,
+    height: usize,
+    entries: &[(u32, u32)],
+) -> Vec<u32> {
+    let n = entries.len();
+    debug_assert!((1..=MAX_PALETTE_SIZE).contains(&n));
+
+    let mut lookup: [Option<(u32, u8)>; PALETTE_HASH_SIZE] = [None; PALETTE_HASH_SIZE];
+    for (idx, &(color, _)) in entries.iter().enumerate() {
+        let mut slot = palette_hash(color);
+        while lookup[slot].is_some() {
+            slot = (slot + 1) & PALETTE_HASH_MASK;
+        }
+        lookup[slot] = Some((color, idx as u8));
+    }
+    let raw_idx = |color: u32| -> usize {
+        let mut slot = palette_hash(color);
+        loop {
+            match lookup[slot] {
+                Some((c, idx)) if c == color => return usize::from(idx),
+                Some(_) => slot = (slot + 1) & PALETTE_HASH_MASK,
+                None => unreachable!(),
+            }
+        }
+    };
+
+    // Symmetric n x n adjacency count matrix (<= 256 KiB).
+    let mut cooc = vec![0u32; n * n];
+    let mut prev_row: Vec<u8> = Vec::with_capacity(width);
+    for y in 0..height {
+        let row = &argb[y * width..(y + 1) * width];
+        let mut left = raw_idx(row[0]);
+        if y > 0 {
+            let top = usize::from(prev_row[0]);
+            if top != left {
+                cooc[top * n + left] += 1;
+                cooc[left * n + top] += 1;
+            }
+            prev_row[0] = left as u8;
+        } else {
+            prev_row.push(left as u8);
+        }
+        for (x, &pixel) in row.iter().enumerate().skip(1) {
+            let cur = raw_idx(pixel);
+            if cur != left {
+                cooc[left * n + cur] += 1;
+                cooc[cur * n + left] += 1;
+            }
+            if y > 0 {
+                let top = usize::from(prev_row[x]);
+                if cur != top {
+                    cooc[top * n + cur] += 1;
+                    cooc[cur * n + top] += 1;
+                }
+                prev_row[x] = cur as u8;
+            } else {
+                prev_row.push(cur as u8);
+            }
+            left = cur;
+        }
+    }
+
+    let start = entries
+        .iter()
+        .enumerate()
+        .max_by(|(_, &(ca, fa)), (_, &(cb, fb))| fa.cmp(&fb).then_with(|| cb.cmp(&ca)))
+        .map(|(i, _)| i)
+        .unwrap();
+
+    let mut used = vec![false; n];
+    used[start] = true;
+    let mut ordered = Vec::with_capacity(n);
+    ordered.push(entries[start].0);
+    let mut current = start;
+
+    for _ in 1..n {
+        let row_off = current * n;
+        let mut best_next = None;
+        let mut best_weight = 0u32;
+        let mut best_l1 = u32::MAX;
+        let mut best_color = u32::MAX;
+
+        for (i, &(color, _)) in entries.iter().enumerate() {
+            if used[i] {
+                continue;
+            }
+            let w = cooc[row_off + i];
+            let l1 = argb_l1_distance(entries[current].0, color);
+            let better = match best_next {
+                None => true,
+                Some(_) => {
+                    w > best_weight
+                        || (w == best_weight
+                            && (l1 < best_l1 || (l1 == best_l1 && color < best_color)))
+                }
+            };
+            if better {
+                best_next = Some(i);
+                best_weight = w;
+                best_l1 = l1;
+                best_color = color;
+            }
+        }
+        let next = best_next.unwrap();
+        used[next] = true;
+        ordered.push(entries[next].0);
+        current = next;
+    }
+
+    ordered
+}
+
+/// Attempts the forward Color Indexing transform using [`PaletteOrder::ColorDelta`].
 pub(crate) fn try_apply_color_indexing(
     argb: &[u32],
     width: usize,
     height: usize,
     max_colors: usize,
 ) -> Option<ColorIndexingOutput> {
+    try_apply_color_indexing_with_order(argb, width, height, max_colors, PaletteOrder::ColorDelta)
+}
+
+/// Attempts the forward Color Indexing transform with an explicit [`PaletteOrder`],
+/// bailing out early if more than `max_colors` (`<= 256`) unique colors are encountered.
+pub(crate) fn try_apply_color_indexing_with_order(
+    argb: &[u32],
+    width: usize,
+    height: usize,
+    max_colors: usize,
+    order: PaletteOrder,
+) -> Option<ColorIndexingOutput> {
     debug_assert_eq!(width * height, argb.len());
     let entries = collect_palette_counts(argb, max_colors)?;
-    let palette = order_palette(&entries);
+    let palette = match order {
+        PaletteOrder::ColorDelta => order_palette(&entries),
+        PaletteOrder::SpatialCoOccurrence => {
+            order_palette_cooccurrence(argb, width, height, &entries)
+        }
+    };
     let table_size = palette.len();
     let pack_bits = palette_pack_bits(table_size);
     let packed_width = subsample_size(width, pack_bits);
