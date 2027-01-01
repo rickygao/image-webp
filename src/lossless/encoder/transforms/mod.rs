@@ -900,9 +900,9 @@ pub(crate) fn select_best_transform_plan(
         spatial_main,
     );
 
-    let (mut winner, winner_chain) = match best_plan {
-        Some(prev) if prev.total_bits < spatial_plan.total_bits => (prev, None),
-        _ => (spatial_plan, spatial_chain),
+    let (mut winner, winner_chain) = match (best_plan, spatial_plan, spatial_chain) {
+        (Some(prev), spatial, _) if prev.total_bits < spatial.total_bits => (prev, None),
+        (_, spatial, chain) => (spatial, chain),
     };
 
     if defer_dp_to_winner {
