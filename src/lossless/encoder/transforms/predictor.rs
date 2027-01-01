@@ -3,7 +3,7 @@
 use crate::lossless::encoder::cost::{slog2_table, x_log2_x_u64, SLOG2_TABLE_SIZE};
 use crate::lossless::encoder::lz77::{argb_alpha, argb_blue, argb_green, argb_red, pack_argb};
 
-use super::{sub_pixels, subsample_size};
+use super::{sub_pixels, subsample_size, ChannelHistograms};
 
 /// Number of valid RFC 9649 predictor modes (`0..=13`; modes 14 and 15 are never emitted).
 pub(crate) const NUM_PREDICTOR_MODES: u8 = 14;
@@ -12,14 +12,15 @@ pub(crate) const NUM_PREDICTOR_MODES: u8 = 14;
 /// reflecting the reduced entropy of the predictor sub-image.
 const NEIGHBOR_MODE_BONUS_BITS: f64 = 2.0;
 
-/// Output of the forward tiled Predictor transform.
-pub(crate) struct PredictorOutput {
+/// Analysis plan produced by [`select_predictor_modes`] without allocating a full-resolution
+/// residual raster.
+pub(crate) struct PredictorPlan {
     pub(crate) size_bits: u8,
     pub(crate) block_width: usize,
     /// Sub-image storing `pack_argb(0, 0, mode, 0)` per tile (`block_width * block_height`).
     pub(crate) modes: Vec<u32>,
-    /// Residual ARGB pixels (`width * height`).
-    pub(crate) residuals: Vec<u32>,
+    /// Exact residual channel histograms (`[G, R, B, A]`) for profitability gating and Cross-Color.
+    pub(crate) residual_hists: ChannelHistograms,
 }
 
 /// Selects a tile `size_bits` (`2..=9`) balancing spatial adaptation, sub-image overhead, and speed.
@@ -168,17 +169,27 @@ impl SparseHist {
         }
         self.touched_len = 0;
     }
+
+    #[inline]
+    pub(super) fn commit_into(&mut self, accum: &mut [u32; 256]) {
+        for &sym in &self.touched[..self.touched_len] {
+            let idx = usize::from(sym);
+            accum[idx] += self.counts[idx];
+            self.counts[idx] = 0;
+        }
+        self.touched_len = 0;
+    }
 }
 
-/// Applies the forward tiled Predictor transform, selecting per-tile modes (`0..=13`) to
-/// minimize combined accumulated + tile channel entropy.
-pub(crate) fn apply_predictor_transform(
+/// Analyzes `argb` and selects per-tile Predictor modes (`0..=13`) minimizing combined
+/// accumulated + tile channel entropy, without allocating a full-resolution residual buffer.
+pub(crate) fn select_predictor_modes(
     argb: &[u32],
     width: usize,
     height: usize,
     is_color: bool,
     is_alpha: bool,
-) -> PredictorOutput {
+) -> PredictorPlan {
     debug_assert_eq!(width * height, argb.len());
 
     let size_bits = choose_predictor_size_bits(width, height);
@@ -186,36 +197,36 @@ pub(crate) fn apply_predictor_transform(
     let block_width = subsample_size(width, size_bits);
     let block_height = subsample_size(height, size_bits);
 
-    let mut residuals = vec![0u32; argb.len()];
     let mut modes = vec![0u32; block_width * block_height];
+    let mut residual_hists = ChannelHistograms::default();
 
-    // Accumulated residual histograms across channels [G, R, B, A].
-    let mut accum = [[0u32; 256]; 4];
-
-    // Compute fixed border pixels (which ignore tile modes per RFC 9649 Section 3.3.1).
-    let r0 = sub_pixels(argb[0], 0xff00_0000);
-    residuals[0] = r0;
-    record_pixel_into_accum(r0, &mut accum, is_color, is_alpha);
-
+    // Seed global residual histograms with fixed border pixels (which ignore tile modes).
+    residual_hists.add_pixel(sub_pixels(argb[0], 0xff00_0000), is_color, is_alpha);
     for x in 1..width {
-        let r = sub_pixels(argb[x], argb[x - 1]);
-        residuals[x] = r;
-        record_pixel_into_accum(r, &mut accum, is_color, is_alpha);
+        residual_hists.add_pixel(sub_pixels(argb[x], argb[x - 1]), is_color, is_alpha);
     }
     for y in 1..height {
         let idx = y * width;
-        let r = sub_pixels(argb[idx], argb[idx - width]);
-        residuals[idx] = r;
-        record_pixel_into_accum(r, &mut accum, is_color, is_alpha);
+        residual_hists.add_pixel(sub_pixels(argb[idx], argb[idx - width]), is_color, is_alpha);
     }
 
     let table = slog2_table();
-    let mut tile_hists = [
-        SparseHist::new(),
-        SparseHist::new(),
-        SparseHist::new(),
-        SparseHist::new(),
+    let mut hist_pair = [
+        [
+            SparseHist::new(),
+            SparseHist::new(),
+            SparseHist::new(),
+            SparseHist::new(),
+        ],
+        [
+            SparseHist::new(),
+            SparseHist::new(),
+            SparseHist::new(),
+            SparseHist::new(),
+        ],
     ];
+    let mut cur_slot = 0usize;
+    let mut best_slot = 1usize;
 
     for ty in 0..block_height {
         let y_start = (ty * tile_size).max(1);
@@ -239,6 +250,7 @@ pub(crate) fn apply_predictor_transform(
             let mut best_gain = f64::NEG_INFINITY;
 
             for mode in 0..NUM_PREDICTOR_MODES {
+                let tile_hists = &mut hist_pair[cur_slot];
                 dispatch_score_tile_mode(
                     mode,
                     argb,
@@ -247,65 +259,139 @@ pub(crate) fn apply_predictor_transform(
                     y_start..y_end,
                     is_color,
                     is_alpha,
-                    &mut tile_hists,
+                    tile_hists,
                 );
 
-                let mut gain = tile_hists[0].combined_entropy_gain(&accum[0], table);
+                let mut gain =
+                    tile_hists[0].combined_entropy_gain(&residual_hists.channels[0], table);
                 if is_color {
-                    gain += tile_hists[1].combined_entropy_gain(&accum[1], table);
-                    gain += tile_hists[2].combined_entropy_gain(&accum[2], table);
+                    gain += tile_hists[1].combined_entropy_gain(&residual_hists.channels[1], table);
+                    gain += tile_hists[2].combined_entropy_gain(&residual_hists.channels[2], table);
                 }
                 if is_alpha {
-                    gain += tile_hists[3].combined_entropy_gain(&accum[3], table);
+                    gain += tile_hists[3].combined_entropy_gain(&residual_hists.channels[3], table);
                 }
                 if left_mode == Some(mode) || top_mode == Some(mode) {
                     gain += NEIGHBOR_MODE_BONUS_BITS;
                 }
 
-                for h in &mut tile_hists {
-                    h.clear();
-                }
-
                 if gain > best_gain {
                     best_gain = gain;
                     best_mode = mode;
+                    std::mem::swap(&mut cur_slot, &mut best_slot);
+                }
+                for h in &mut hist_pair[cur_slot] {
+                    h.clear();
                 }
             }
 
             modes[ty * block_width + tx] = pack_argb(0, 0, best_mode, 0);
 
-            // Emit winning tile residuals and update global accumulated histograms.
-            emit_tile_residuals(
-                argb,
-                &mut residuals,
-                width,
-                x_start..x_end,
-                y_start..y_end,
-                best_mode,
-                is_color,
-                is_alpha,
-                &mut accum,
-            );
+            // Commit retained winning tile histograms into global accumulators (zero extra pass).
+            let best_hists = &mut hist_pair[best_slot];
+            best_hists[0].commit_into(&mut residual_hists.channels[0]);
+            if is_color {
+                best_hists[1].commit_into(&mut residual_hists.channels[1]);
+                best_hists[2].commit_into(&mut residual_hists.channels[2]);
+            }
+            if is_alpha {
+                best_hists[3].commit_into(&mut residual_hists.channels[3]);
+            }
         }
     }
 
-    PredictorOutput {
+    PredictorPlan {
         size_bits,
         block_width,
         modes,
-        residuals,
+        residual_hists,
     }
 }
 
-#[inline(always)]
-fn record_pixel_into_accum(res: u32, accum: &mut [[u32; 256]; 4], is_color: bool, is_alpha: bool) {
-    accum[0][usize::from(argb_green(res))] += 1;
-    if is_color {
-        accum[1][usize::from(argb_red(res))] += 1;
-        accum[2][usize::from(argb_blue(res))] += 1;
+/// Applies the forward tiled Predictor transform in place in reverse raster order (`0` extra
+/// full-resolution allocations).
+///
+/// Order invariant: rows decrease `y = height - 1 ..= 1` so row `y - 1` is untouched; within each
+/// row, tile spans decrease `tx = block_width - 1 ..= 0` and pixels decrease `x = x_end - 1 ..= 1`
+/// before `x = 0`, so both `L = (x - 1, y)` and right-edge `TR = (0, y)` remain unmodified.
+pub(crate) fn apply_predictor_in_place(
+    argb: &mut [u32],
+    width: usize,
+    height: usize,
+    size_bits: u8,
+    modes: &[u32],
+) {
+    debug_assert_eq!(width * height, argb.len());
+    let tile_size = 1usize << size_bits;
+    let block_width = subsample_size(width, size_bits);
+    debug_assert_eq!(block_width * subsample_size(height, size_bits), modes.len());
+
+    for y in (1..height).rev() {
+        let row_off = y * width;
+        let mode_row_off = (y >> size_bits) * block_width;
+        for tx in (0..block_width).rev() {
+            let x_start = (tx * tile_size).max(1);
+            let x_end = ((tx + 1) * tile_size).min(width);
+            if x_start >= x_end {
+                continue;
+            }
+            let mode = argb_green(modes[mode_row_off + tx]);
+            dispatch_apply_row_span_in_place(mode, argb, width, row_off, x_start..x_end);
+        }
+        // Left border (`x == 0, y >= 1`) always predicts Top.
+        argb[row_off] = sub_pixels(argb[row_off], argb[row_off - width]);
     }
-    if is_alpha {
-        accum[3][usize::from(argb_alpha(res))] += 1;
+
+    // Top border (`y == 0, x >= 1`) always predicts Left.
+    for x in (1..width).rev() {
+        argb[x] = sub_pixels(argb[x], argb[x - 1]);
+    }
+
+    // Origin `(0, 0)` always predicts `0xFF00_0000`.
+    argb[0] = sub_pixels(argb[0], 0xff00_0000);
+}
+
+#[inline]
+fn apply_row_span_in_place<const MODE: u8>(
+    argb: &mut [u32],
+    width: usize,
+    row_off: usize,
+    xs: std::ops::Range<usize>,
+) {
+    for x in xs.rev() {
+        let idx = row_off + x;
+        let l = argb[idx - 1];
+        let t = argb[idx - width];
+        let tl = argb[idx - width - 1];
+        // Safe at x == width - 1 because `idx - width + 1 == row_off` (x = 0) is updated after the span loop.
+        let tr = argb[idx - width + 1];
+        argb[idx] = sub_pixels(argb[idx], predict_pixel(MODE, l, t, tl, tr));
+    }
+}
+
+fn dispatch_apply_row_span_in_place(
+    mode: u8,
+    argb: &mut [u32],
+    width: usize,
+    row_off: usize,
+    xs: std::ops::Range<usize>,
+) {
+    match mode {
+        0 => apply_row_span_in_place::<0>(argb, width, row_off, xs),
+        1 => apply_row_span_in_place::<1>(argb, width, row_off, xs),
+        2 => apply_row_span_in_place::<2>(argb, width, row_off, xs),
+        3 => apply_row_span_in_place::<3>(argb, width, row_off, xs),
+        4 => apply_row_span_in_place::<4>(argb, width, row_off, xs),
+        5 => apply_row_span_in_place::<5>(argb, width, row_off, xs),
+        6 => apply_row_span_in_place::<6>(argb, width, row_off, xs),
+        7 => apply_row_span_in_place::<7>(argb, width, row_off, xs),
+        8 => apply_row_span_in_place::<8>(argb, width, row_off, xs),
+        9 => apply_row_span_in_place::<9>(argb, width, row_off, xs),
+        10 => apply_row_span_in_place::<10>(argb, width, row_off, xs),
+        11 => apply_row_span_in_place::<11>(argb, width, row_off, xs),
+        12 => apply_row_span_in_place::<12>(argb, width, row_off, xs),
+        13 => apply_row_span_in_place::<13>(argb, width, row_off, xs),
+        _ => unreachable!("invalid predictor mode {mode}"),
     }
 }
 
@@ -374,34 +460,6 @@ fn score_tile_mode<const MODE: u8>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_tile_residuals(
-    argb: &[u32],
-    residuals: &mut [u32],
-    width: usize,
-    xs: std::ops::Range<usize>,
-    ys: std::ops::Range<usize>,
-    mode: u8,
-    is_color: bool,
-    is_alpha: bool,
-    accum: &mut [[u32; 256]; 4],
-) {
-    for y in ys {
-        let row_off = y * width;
-        for x in xs.clone() {
-            let idx = row_off + x;
-            let l = argb[idx - 1];
-            let t = argb[idx - width];
-            let tl = argb[idx - width - 1];
-            let tr = argb[idx - width + 1];
-            let pred = predict_pixel(mode, l, t, tl, tr);
-            let res = sub_pixels(argb[idx], pred);
-            residuals[idx] = res;
-            record_pixel_into_accum(res, accum, is_color, is_alpha);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -448,108 +506,103 @@ mod tests {
     }
 
     #[test]
-    fn all_14_predictor_modes_roundtrip_against_decoder_including_edges_and_wrapping() {
-        // Test dimensions covering 1x1, 1xN, Nx1, and multi-block non-power-of-two grids.
-        let dims = [(1usize, 1usize), (1, 9), (9, 1), (17, 13)];
-
+    fn in_place_predictor_matches_out_of_place_reference_across_all_14_modes_and_geometries() {
+        let dims = [(1usize, 1usize), (1, 9), (9, 1), (17, 13), (37, 29)];
         for &(width, height) in &dims {
-            // Craft pixels exercising 0x00/0xFF wraparound edges, high contrast, and odd averages.
-            let mut argb = Vec::with_capacity(width * height);
-            let mut state = 0x517c_c1b7_2722_0a95u64 ^ ((width as u64) << 16) ^ (height as u64);
-            for i in 0..width * height {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                let p = match i % 7 {
-                    0 => 0x0000_0000,
-                    1 => 0xffff_ffff,
-                    2 => 0x00ff_00ff,
-                    3 => 0xff00_ff00,
-                    _ => state as u32,
-                };
-                argb.push(p);
-            }
-            let expected_rgba = argb_to_rgba(&argb);
+            let mut state = 0x9e37_79b9_7f4a_7c15u64 ^ ((width as u64) << 12) ^ (height as u64);
+            // Mix extreme 0x00/0xFF wraparound edges with pseudo-random pixels.
+            let orig: Vec<u32> = (0..width * height)
+                .map(|i| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    match i % 7 {
+                        0 => 0x0000_0000,
+                        1 => 0xffff_ffff,
+                        2 => 0x00ff_00ff,
+                        3 => 0xff00_ff00,
+                        _ => state as u32,
+                    }
+                })
+                .collect();
+            let expected_rgba = argb_to_rgba(&orig);
 
+            // 1. Test every uniform mode 0..=13 (explicitly covering right-edge TR = (0, y)).
+            let size_bits = 2u8;
+            let bw = subsample_size(width, size_bits);
+            let bh = subsample_size(height, size_bits);
             for mode in 0..NUM_PREDICTOR_MODES {
-                let mut residuals = vec![0u32; argb.len()];
-                residuals[0] = sub_pixels(argb[0], 0xff00_0000);
+                let modes = vec![pack_argb(0, 0, mode, 0); bw * bh];
+                let mut ref_out = vec![0u32; orig.len()];
+                ref_out[0] = sub_pixels(orig[0], 0xff00_0000);
                 for x in 1..width {
-                    residuals[x] = sub_pixels(argb[x], argb[x - 1]);
+                    ref_out[x] = sub_pixels(orig[x], orig[x - 1]);
                 }
                 for y in 1..height {
                     let row_off = y * width;
-                    residuals[row_off] = sub_pixels(argb[row_off], argb[row_off - width]);
+                    ref_out[row_off] = sub_pixels(orig[row_off], orig[row_off - width]);
                     for x in 1..width {
                         let idx = row_off + x;
-                        let pred = predict_pixel(
-                            mode,
-                            argb[idx - 1],
-                            argb[idx - width],
-                            argb[idx - width - 1],
-                            argb[idx - width + 1],
+                        ref_out[idx] = sub_pixels(
+                            orig[idx],
+                            predict_pixel(
+                                mode,
+                                orig[idx - 1],
+                                orig[idx - width],
+                                orig[idx - width - 1],
+                                orig[idx - width + 1],
+                            ),
                         );
-                        residuals[idx] = sub_pixels(argb[idx], pred);
                     }
                 }
 
-                let size_bits = 2u8;
-                let bw = subsample_size(width, size_bits);
-                let bh = subsample_size(height, size_bits);
-                let pred_sub = vec![pack_argb(0, 0, mode, 0); bw * bh];
+                let mut in_place = orig.clone();
+                apply_predictor_in_place(&mut in_place, width, height, size_bits, &modes);
+                assert_eq!(
+                    in_place, ref_out,
+                    "in-place mismatch for mode {mode} on {width}x{height}"
+                );
 
-                let mut decoded = argb_to_rgba(&residuals);
+                // Also verify against the production decoder for every individual mode 0..=13.
+                let mut decoded = argb_to_rgba(&in_place);
                 decode_predictor(
                     &mut decoded,
                     width as u16,
                     height as u16,
                     size_bits,
-                    &argb_to_rgba(&pred_sub),
+                    &argb_to_rgba(&modes),
                 )
                 .unwrap();
-
                 assert_eq!(
                     decoded, expected_rgba,
-                    "predictor mode {mode} mismatch on {width}x{height}"
+                    "decoder roundtrip mismatch for mode {mode} on {width}x{height}"
                 );
             }
-        }
-    }
 
-    #[test]
-    fn tiled_predictor_never_emits_modes_above_13_and_roundtrips() {
-        let width = 37usize;
-        let height = 29usize;
-        let mut argb = Vec::with_capacity(width * height);
-        for y in 0..height {
-            for x in 0..width {
-                argb.push(pack_argb(
-                    255,
-                    ((x * 7 + y * 3) & 0xff) as u8,
-                    ((x * 2 + y * 11) & 0xff) as u8,
-                    ((x.wrapping_mul(y) + 5) & 0xff) as u8,
-                ));
+            // 2. Test mixed multi-tile selected modes and verify residual_hists matches actual pixels.
+            let plan = select_predictor_modes(&orig, width, height, true, true);
+            for &m in &plan.modes {
+                assert!(argb_green(m) < NUM_PREDICTOR_MODES);
             }
-        }
+            let mut work = orig.clone();
+            apply_predictor_in_place(&mut work, width, height, plan.size_bits, &plan.modes);
 
-        let out = apply_predictor_transform(&argb, width, height, true, false);
-        for &m in &out.modes {
-            assert!(
-                argb_green(m) < NUM_PREDICTOR_MODES,
-                "emitted invalid predictor mode {}",
-                argb_green(m)
+            let actual_hists = ChannelHistograms::from_argb(&work, true, true);
+            assert_eq!(
+                plan.residual_hists.channels, actual_hists.channels,
+                "retained residual_hists mismatch on {width}x{height}"
             );
-        }
 
-        let mut decoded = argb_to_rgba(&out.residuals);
-        decode_predictor(
-            &mut decoded,
-            width as u16,
-            height as u16,
-            out.size_bits,
-            &argb_to_rgba(&out.modes),
-        )
-        .unwrap();
-        assert_eq!(decoded, argb_to_rgba(&argb));
+            let mut decoded = argb_to_rgba(&work);
+            decode_predictor(
+                &mut decoded,
+                width as u16,
+                height as u16,
+                plan.size_bits,
+                &argb_to_rgba(&plan.modes),
+            )
+            .unwrap();
+            assert_eq!(decoded, expected_rgba);
+        }
     }
 }

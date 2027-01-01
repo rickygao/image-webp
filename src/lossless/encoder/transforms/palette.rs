@@ -43,11 +43,13 @@ const fn palette_hash(argb: u32) -> usize {
     (argb.wrapping_mul(0x9e37_79b1) >> 23) as usize & PALETTE_HASH_MASK
 }
 
-/// Scans `argb` for unique colors, returning `None` immediately upon seeing the 257th unique color.
+/// Scans `argb` for unique colors, returning `None` immediately upon seeing more than
+/// `max_colors` unique colors (`max_colors <= 256`).
 ///
-/// Uses a 4 KiB stack hash table so non-palette photos exit within ~300 pixels with zero heap
-/// allocations.
-fn collect_palette_counts(argb: &[u32]) -> Option<Vec<(u32, u32)>> {
+/// Uses a 4 KiB stack hash table so non-palette photos exit within ~`max_colors` pixels with zero
+/// heap allocations.
+fn collect_palette_counts(argb: &[u32], max_colors: usize) -> Option<Vec<(u32, u32)>> {
+    debug_assert!((1..=MAX_PALETTE_SIZE).contains(&max_colors));
     if argb.is_empty() {
         return None;
     }
@@ -63,7 +65,7 @@ fn collect_palette_counts(argb: &[u32]) -> Option<Vec<(u32, u32)>> {
                     break;
                 }
                 None => {
-                    if entries.len() == MAX_PALETTE_SIZE {
+                    if entries.len() == max_colors {
                         return None;
                     }
                     let idx = entries.len() as u8;
@@ -129,16 +131,16 @@ fn order_palette(entries: &[(u32, u32)]) -> Vec<u32> {
     ordered
 }
 
-/// Attempts the forward Color Indexing transform on `argb`.
-///
-/// Returns `None` if `argb` contains more than 256 unique colors.
+/// Attempts the forward Color Indexing transform on `argb`, bailing out early if more than
+/// `max_colors` (`<= 256`) unique colors are encountered.
 pub(crate) fn try_apply_color_indexing(
     argb: &[u32],
     width: usize,
     height: usize,
+    max_colors: usize,
 ) -> Option<ColorIndexingOutput> {
     debug_assert_eq!(width * height, argb.len());
-    let entries = collect_palette_counts(argb)?;
+    let entries = collect_palette_counts(argb, max_colors)?;
     let palette = order_palette(&entries);
     let table_size = palette.len();
     let pack_bits = palette_pack_bits(table_size);
@@ -165,10 +167,11 @@ pub(crate) fn try_apply_color_indexing(
         }
     };
 
+    // RFC 9649 Section 3.5.4: pack indices into Green with opaque carrier Alpha = 255, R = 0, B = 0.
     let mut pixels = Vec::with_capacity(packed_width * height);
     if pack_bits == 0 {
         for &p in argb {
-            pixels.push(pack_argb(0, 0, find_index(p), 0));
+            pixels.push(pack_argb(255, 0, find_index(p), 0));
         }
     } else {
         let pixels_per_byte = 1usize << pack_bits;
@@ -183,7 +186,7 @@ pub(crate) fn try_apply_color_indexing(
                         byte |= find_index(row[x]) << ((sub as u8) * bits_per_pixel);
                     }
                 }
-                pixels.push(pack_argb(0, 0, byte, 0));
+                pixels.push(pack_argb(255, 0, byte, 0));
             }
         }
     }
@@ -248,11 +251,15 @@ mod tests {
                     argb.push(c);
                 }
 
-                let out = try_apply_color_indexing(&argb, width, height)
+                let out = try_apply_color_indexing(&argb, width, height, MAX_PALETTE_SIZE)
                     .expect("<= 256 colors must succeed");
                 let actual_colors = out.delta_palette.len();
                 assert_eq!(out.pack_bits, palette_pack_bits(actual_colors));
                 assert_eq!(out.packed_width, subsample_size(width, out.pack_bits));
+                assert!(
+                    out.pixels.iter().all(|&p| argb_alpha(p) == 255),
+                    "RFC 9649 index carrier alpha must be 255"
+                );
 
                 // Decode via production reverse_transform::apply_color_indexing_transform.
                 let table_rgba = undo_delta_palette_rgba(&out.delta_palette);
@@ -277,8 +284,10 @@ mod tests {
     }
 
     #[test]
-    fn color_indexing_returns_none_when_more_than_256_unique_colors() {
+    fn color_indexing_returns_none_when_exceeding_max_colors() {
         let argb: Vec<u32> = (0..257u32).map(|i| 0xff00_0000 | i).collect();
-        assert!(try_apply_color_indexing(&argb, 257, 1).is_none());
+        assert!(try_apply_color_indexing(&argb, 257, 1, MAX_PALETTE_SIZE).is_none());
+        assert!(try_apply_color_indexing(&argb[..17], 17, 1, 16).is_none());
+        assert!(try_apply_color_indexing(&argb[..16], 16, 1, 16).is_some());
     }
 }

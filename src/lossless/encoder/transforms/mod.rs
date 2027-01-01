@@ -16,12 +16,72 @@ pub(crate) mod palette;
 pub(crate) mod predictor;
 
 use color::apply_cross_color_transform_if_profitable;
-use palette::try_apply_color_indexing;
-use predictor::apply_predictor_transform;
+use palette::{try_apply_color_indexing, MAX_PALETTE_SIZE};
+use predictor::{apply_predictor_in_place, select_predictor_modes};
 
 const PREDICTOR_SUBIMAGE_CACHE_BITS: u8 = 0;
 const CROSS_COLOR_SUBIMAGE_CACHE_BITS: u8 = 6;
 const PALETTE_SUBIMAGE_CACHE_BITS: u8 = 4;
+
+/// Maximum unique colors considered for bit-packed Color Indexing on `ColorType::L8` (`pack_bits > 0`).
+const L8_BITPACK_MAX_COLORS: usize = 16;
+
+/// Retained per-channel byte histograms (`[G, R, B, A]`) shared across Predictor analysis,
+/// profitability gating, and Cross-Color early bailout to avoid redundant full-raster recounts.
+#[derive(Clone, Debug)]
+pub(crate) struct ChannelHistograms {
+    /// Channel order: `0 = G`, `1 = R`, `2 = B`, `3 = A`.
+    pub(crate) channels: [[u32; 256]; 4],
+}
+
+impl Default for ChannelHistograms {
+    fn default() -> Self {
+        Self {
+            channels: [[0u32; 256]; 4],
+        }
+    }
+}
+
+impl ChannelHistograms {
+    #[inline(always)]
+    pub(crate) fn add_pixel(&mut self, pixel: u32, is_color: bool, is_alpha: bool) {
+        self.channels[0][usize::from(argb_green(pixel))] += 1;
+        if is_color {
+            self.channels[1][usize::from(argb_red(pixel))] += 1;
+            self.channels[2][usize::from(argb_blue(pixel))] += 1;
+        }
+        if is_alpha {
+            self.channels[3][usize::from(argb_alpha(pixel))] += 1;
+        }
+    }
+
+    pub(crate) fn from_argb(argb: &[u32], is_color: bool, is_alpha: bool) -> Self {
+        let mut hists = Self::default();
+        for &p in argb {
+            hists.add_pixel(p, is_color, is_alpha);
+        }
+        hists
+    }
+
+    /// Exact literal Huffman `total_bits` summed across active channels (eliminates small-sample
+    /// Shannon-entropy overfitting on random noise).
+    pub(crate) fn exact_bits(&self, is_color: bool, is_alpha: bool) -> u64 {
+        let mut total = HuffmanCode::build(&self.channels[0]).total_bits(&self.channels[0]);
+        if is_color {
+            total += self.rb_bits();
+        }
+        if is_alpha {
+            total += HuffmanCode::build(&self.channels[3]).total_bits(&self.channels[3]);
+        }
+        total
+    }
+
+    /// Exact literal Huffman `total_bits` for Red + Blue channels.
+    pub(crate) fn rb_bits(&self) -> u64 {
+        HuffmanCode::build(&self.channels[1]).total_bits(&self.channels[1])
+            + HuffmanCode::build(&self.channels[2]).total_bits(&self.channels[2])
+    }
+}
 
 /// Computes `ceil(size / 2^bits)` matching RFC 9649 sub-image dimension rules.
 #[inline(always)]
@@ -187,38 +247,6 @@ impl TransformedFramePlan {
     }
 }
 
-/// Computes the exact sum of literal Huffman `total_bits` across the active channels of `argb`.
-///
-/// Using real prefix-code bit costs rather than raw sample entropy avoids small-sample overfitting
-/// on incompressible noise (where 14-mode selection shaves sample entropy while actual Huffman
-/// code lengths remain 8 bits/channel).
-fn exact_channel_huffman_bits(argb: &[u32], is_color: bool, is_alpha: bool) -> u64 {
-    let mut g = [0u32; 256];
-    let mut r = [0u32; 256];
-    let mut b = [0u32; 256];
-    let mut a = [0u32; 256];
-
-    for &p in argb {
-        g[usize::from(argb_green(p))] += 1;
-        if is_color {
-            r[usize::from(argb_red(p))] += 1;
-            b[usize::from(argb_blue(p))] += 1;
-        }
-        if is_alpha {
-            a[usize::from(argb_alpha(p))] += 1;
-        }
-    }
-
-    let mut total = HuffmanCode::build(&g).total_bits(&g);
-    if is_color {
-        total += HuffmanCode::build(&r).total_bits(&r) + HuffmanCode::build(&b).total_bits(&b);
-    }
-    if is_alpha {
-        total += HuffmanCode::build(&a).total_bits(&a);
-    }
-    total
-}
-
 /// Evaluates the VP8L transform pipelines (Uniform fast path, Color Indexing, and Spatial
 /// SubtractGreen + Predictor + Cross-Color) and returns the exact bit-minimum `TransformedFramePlan`.
 pub(crate) fn select_best_transform_plan(
@@ -230,10 +258,10 @@ pub(crate) fn select_best_transform_plan(
 ) -> TransformedFramePlan {
     debug_assert_eq!(width * height, raw_argb.len());
 
-    // Fast path: uniform image needs zero transforms -> 5 singleton trees, 0 payload bits.
+    // Fast path: uniform image needs zero transforms -> O(1) 5-singleton plan (no re-scan).
     if let Some(&first) = raw_argb.first() {
         if raw_argb.iter().all(|&p| p == first) {
-            let main_plan = select_best_stream_plan(&raw_argb, width, true, MAX_COLOR_CACHE_BITS);
+            let main_plan = BestStreamPlan::uniform(first, raw_argb.len(), true);
             return TransformedFramePlan::from_parts(Vec::new(), width, raw_argb, main_plan);
         }
     }
@@ -245,13 +273,16 @@ pub(crate) fn select_best_transform_plan(
         ColorType::Rgba8 => (true, true),
     };
 
-    // 1. Check Color Indexing candidacy (<= 256 unique colors).
-    // Skip for L8: SubtractGreen already yields an identical 1-channel green stream with 0 palette cost.
-    let palette_out = if color != ColorType::L8 {
-        try_apply_color_indexing(&raw_argb, width, height)
+    // 1. Check Color Indexing candidacy:
+    // - L8: allow <= 16 unique values (`pack_bits > 0` for 1/2/4-bit monochrome/binary masks;
+    //   exits after 17 distinct levels on grayscale photos in < 1 us).
+    // - La8/Rgb8/Rgba8: allow <= 256 unique colors.
+    let palette_limit = if color == ColorType::L8 {
+        L8_BITPACK_MAX_COLORS
     } else {
-        None
+        MAX_PALETTE_SIZE
     };
+    let palette_out = try_apply_color_indexing(&raw_argb, width, height, palette_limit);
 
     let mut best_plan: Option<TransformedFramePlan> = None;
 
@@ -268,19 +299,28 @@ pub(crate) fn select_best_transform_plan(
         let plain_bits = pal_sub.plan.exact_stream_bits + 11 + 1 + main_plan.exact_stream_bits;
 
         // For 8-bit unpacked palettes (`pack_bits == 0`, 17..=256 colors), also evaluate whether
-        // Predictor on the ordered indices improves compression when allowed.
+        // in-place Predictor on the ordered indices improves compression when allowed.
         let pred_candidate = if pal_pack_bits == 0 && use_predictor && pal.pixels.len() >= 256 {
-            let orig_bits = exact_channel_huffman_bits(&pal.pixels, false, false);
-            let pred = apply_predictor_transform(&pal.pixels, pal_width, height, false, false);
+            let orig_bits =
+                ChannelHistograms::from_argb(&pal.pixels, false, false).exact_bits(false, false);
+            let pred = select_predictor_modes(&pal.pixels, pal_width, height, false, false);
             let pred_sub = CompiledSubImage::compile(
                 pred.modes,
                 pred.block_width,
                 PREDICTOR_SUBIMAGE_CACHE_BITS,
             );
-            let pred_bits = exact_channel_huffman_bits(&pred.residuals, false, false);
+            let pred_bits = pred.residual_hists.exact_bits(false, false);
             if pred_bits + pred_sub.plan.exact_stream_bits + 6 < orig_bits {
+                let mut pred_pixels = pal.pixels.clone();
+                apply_predictor_in_place(
+                    &mut pred_pixels,
+                    pal_width,
+                    height,
+                    pred.size_bits,
+                    &pred_sub.data,
+                );
                 let pred_main =
-                    select_best_stream_plan(&pred.residuals, pal_width, true, MAX_COLOR_CACHE_BITS);
+                    select_best_stream_plan(&pred_pixels, pal_width, true, MAX_COLOR_CACHE_BITS);
                 let pred_total_bits = pal_sub.plan.exact_stream_bits
                     + 11
                     + pred_sub.plan.exact_stream_bits
@@ -288,7 +328,7 @@ pub(crate) fn select_best_transform_plan(
                     + 1
                     + pred_main.exact_stream_bits;
                 if pred_total_bits < plain_bits {
-                    Some((pred.size_bits, pred_sub, pred.residuals, pred_main))
+                    Some((pred.size_bits, pred_sub, pred_pixels, pred_main))
                 } else {
                     None
                 }
@@ -316,10 +356,12 @@ pub(crate) fn select_best_transform_plan(
             }
         };
 
-        // For non-tiny bit-packed palette images (`<= 16` colors) already achieving < 1.5 bpp,
-        // accept Color Indexing directly without paying for a full Spatial Predictor + Cross-Color pass.
+        // Fast-accept bit-packed palettes only on large non-degenerate 2D images already achieving
+        // < 1.5 bpp; narrow/small cases (e.g. 1024x1) always compare against Spatial.
         if pal_pack_bits > 0
-            && raw_argb.len() >= 1024
+            && width >= 16
+            && height >= 16
+            && raw_argb.len() >= 4096
             && pal_plan.total_bits * 2 < (raw_argb.len() as u64) * 3
         {
             return pal_plan;
@@ -327,7 +369,7 @@ pub(crate) fn select_best_transform_plan(
         best_plan = Some(pal_plan);
     }
 
-    // 2. Build the Spatial pipeline directly consuming `raw_argb` (zero extra full-image clone!).
+    // 2. Build the Spatial pipeline in place consuming `raw_argb` (strictly 1 full-res raster).
     let mut spatial_pixels = raw_argb;
     let mut spatial_transforms = Vec::with_capacity(3);
 
@@ -335,16 +377,26 @@ pub(crate) fn select_best_transform_plan(
     apply_subtract_green(&mut spatial_pixels);
     spatial_transforms.push(AppliedTransform::SubtractGreen);
 
-    // Predictor (when allowed and exact channel Huffman bits + sub-image cost improve over raw).
+    let mut current_hists = ChannelHistograms::from_argb(&spatial_pixels, is_color, is_alpha);
+
+    // Predictor: analyze modes without allocating a residual raster, gate on exact Huffman bits +
+    // sub-image cost, then apply in place in reverse raster order only if profitable.
     if use_predictor && ((width > 1 && height > 1) || spatial_pixels.len() >= 4) {
-        let orig_bits = exact_channel_huffman_bits(&spatial_pixels, is_color, is_alpha);
-        let pred = apply_predictor_transform(&spatial_pixels, width, height, is_color, is_alpha);
+        let orig_bits = current_hists.exact_bits(is_color, is_alpha);
+        let pred = select_predictor_modes(&spatial_pixels, width, height, is_color, is_alpha);
         let pred_sub =
             CompiledSubImage::compile(pred.modes, pred.block_width, PREDICTOR_SUBIMAGE_CACHE_BITS);
-        let pred_bits = exact_channel_huffman_bits(&pred.residuals, is_color, is_alpha);
+        let pred_bits = pred.residual_hists.exact_bits(is_color, is_alpha);
 
         if pred_bits + pred_sub.plan.exact_stream_bits + 6 < orig_bits {
-            spatial_pixels = pred.residuals;
+            apply_predictor_in_place(
+                &mut spatial_pixels,
+                width,
+                height,
+                pred.size_bits,
+                &pred_sub.data,
+            );
+            current_hists = pred.residual_hists;
             spatial_transforms.push(AppliedTransform::Predictor {
                 size_bits: pred.size_bits,
                 subimage: pred_sub,
@@ -352,11 +404,14 @@ pub(crate) fn select_best_transform_plan(
         }
     }
 
-    // Cross-Color transform (color images only, gated on net entropy savings > sub-image cost).
+    // Cross-Color transform (color images only, reusing `current_hists` with O(1) early bailout).
     if is_color {
-        if let Some(cc) =
-            apply_cross_color_transform_if_profitable(&mut spatial_pixels, width, height)
-        {
+        if let Some(cc) = apply_cross_color_transform_if_profitable(
+            &mut spatial_pixels,
+            width,
+            height,
+            &current_hists,
+        ) {
             let cc_sub =
                 CompiledSubImage::compile(cc.data, cc.block_width, CROSS_COLOR_SUBIMAGE_CACHE_BITS);
             spatial_transforms.push(AppliedTransform::CrossColor {
@@ -570,5 +625,97 @@ mod tests {
         enc.encode(&rgba64, width as u32, height as u32, ColorType::Rgba8)
             .unwrap();
         assert_dual_decode(&out64, width as u32, height as u32, &rgba64, true);
+    }
+
+    #[test]
+    fn l8_binary_pattern_selects_bit_packed_color_indexing() {
+        let width = 64usize;
+        let height = 64usize;
+        // High-entropy pseudo-random 1-bit monochrome L8 mask: Spatial needs ~1 bit/px literal
+        // without bit-packing, whereas 1-bit Color Indexing packs 8 pixels per green byte.
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut l8 = Vec::with_capacity(width * height);
+        let mut rgb_expected = Vec::with_capacity(width * height * 3);
+        let mut argb = Vec::with_capacity(width * height);
+        for _ in 0..width * height {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let v = if state & 1 == 0 { 0u8 } else { 255u8 };
+            l8.push(v);
+            rgb_expected.extend_from_slice(&[v, v, v]);
+            argb.push(pack_argb(255, v, v, v));
+        }
+
+        let plan = select_best_transform_plan(argb, width, height, ColorType::L8, true);
+        assert!(
+            plan.transforms
+                .iter()
+                .any(|t| matches!(t, AppliedTransform::ColorIndexing { .. })),
+            "expected bit-packed ColorIndexing on binary L8 mask"
+        );
+        assert_eq!(plan.width, width / 8);
+
+        let mut out = Vec::new();
+        WebPEncoder::new(&mut out)
+            .encode(&l8, width as u32, height as u32, ColorType::L8)
+            .unwrap();
+        assert_dual_decode(&out, width as u32, height as u32, &rgb_expected, false);
+    }
+
+    #[test]
+    fn narrow_1024x1_alternating_picks_smaller_spatial_plan_over_palette() {
+        let width = 1024usize;
+        let height = 1usize;
+        // Alternating [128, 0] in L8: Left predictor produces constant residual 128 for all x >= 1
+        // (1 literal + 1 copy or 5 singleton-like trees), beating Color Indexing's palette header.
+        let mut l8 = Vec::with_capacity(width);
+        let mut rgb_expected = Vec::with_capacity(width * 3);
+        let mut argb = Vec::with_capacity(width);
+        for x in 0..width {
+            let v = if x & 1 == 0 { 128u8 } else { 0u8 };
+            l8.push(v);
+            rgb_expected.extend_from_slice(&[v, v, v]);
+            argb.push(pack_argb(255, v, v, v));
+        }
+
+        let plan = select_best_transform_plan(argb, width, height, ColorType::L8, true);
+        assert!(
+            !plan
+                .transforms
+                .iter()
+                .any(|t| matches!(t, AppliedTransform::ColorIndexing { .. })),
+            "expected Spatial (SubtractGreen + Predictor/LZ77) to beat ColorIndexing on 1024x1 alternating strip"
+        );
+
+        let mut out = Vec::new();
+        WebPEncoder::new(&mut out)
+            .encode(&l8, width as u32, height as u32, ColorType::L8)
+            .unwrap();
+        assert_dual_decode(&out, width as u32, height as u32, &rgb_expected, false);
+    }
+
+    #[test]
+    fn large_uniform_image_uses_o1_zero_payload_emission() {
+        let width = 1024usize;
+        let height = 1024usize;
+        let rgb = vec![42u8, 128, 200].repeat(width * height);
+        let argb = vec![pack_argb(255, 42, 128, 200); width * height];
+
+        let plan = select_best_transform_plan(argb, width, height, ColorType::Rgb8, true);
+        assert!(plan.transforms.is_empty());
+        assert_eq!(plan.main_plan.cache_bits, 0);
+        assert!(plan.main_plan.trees.is_uniform_literal());
+
+        let mut out = Vec::new();
+        WebPEncoder::new(&mut out)
+            .encode(&rgb, width as u32, height as u32, ColorType::Rgb8)
+            .unwrap();
+        assert!(
+            out.len() <= 40,
+            "1024x1024 uniform WebP should be tiny (0 payload bits), got {} bytes",
+            out.len()
+        );
+        assert_dual_decode(&out, width as u32, height as u32, &rgb, false);
     }
 }

@@ -232,6 +232,12 @@ impl HuffmanCode {
         }
     }
 
+    /// Returns `true` when this tree encodes a single literal symbol `< 256` (0 payload bits).
+    #[inline]
+    pub(crate) const fn is_single_literal(&self) -> bool {
+        matches!(self.encoding, TreeEncoding::SimpleOne { .. })
+    }
+
     /// Returns the exact number of bits required to serialize this prefix code's header.
     #[inline]
     pub(crate) fn header_bits(&self) -> u64 {

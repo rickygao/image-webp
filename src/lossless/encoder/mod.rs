@@ -91,6 +91,12 @@ pub(crate) fn write_image_stream_plan<W: Write>(
     plan.trees.alpha.write_header(w)?;
     plan.trees.dist.write_header(w)?;
 
+    // O(1) fast path: when cache is disabled and all 4 literal channel trees are 0-bit singletons,
+    // every pixel emits 0 payload bits.
+    if plan.cache_bits == 0 && plan.trees.is_uniform_literal() {
+        return Ok(());
+    }
+
     let green = &plan.trees.green;
     let red = &plan.trees.red;
     let blue = &plan.trees.blue;

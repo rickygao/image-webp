@@ -5,7 +5,7 @@ use crate::lossless::encoder::huffman::HuffmanCode;
 use crate::lossless::encoder::lz77::{argb_alpha, argb_blue, argb_green, argb_red, pack_argb};
 
 use super::predictor::SparseHist;
-use super::subsample_size;
+use super::{subsample_size, ChannelHistograms};
 
 /// Minimum image pixel count below which Cross-Color transform overhead is rarely worthwhile.
 const MIN_CROSS_COLOR_PIXELS: usize = 64;
@@ -17,11 +17,15 @@ const MULTIPLIER_COHERENCE_BONUS_BITS: f64 = 2.5;
 /// Fixed bitstream overhead estimate (in bits) for transform header + sub-image framing.
 const CROSS_COLOR_HEADER_OVERHEAD_BITS: f64 = 48.0;
 
+/// Minimum baseline Red + Blue Huffman bit cost required before searching tiles (since Cross-Color
+/// cannot possibly beat its own transform header + sub-image when Red + Blue already cost <= 64 bits).
+const MIN_CROSS_COLOR_BASELINE_RB_BITS: u64 = 64;
+
 /// Output of a profitable forward Cross-Color transform.
 pub(crate) struct CrossColorOutput {
     pub(crate) size_bits: u8,
     pub(crate) block_width: usize,
-    /// Sub-image storing `pack_argb(0, red_to_blue as u8, green_to_blue as u8, green_to_red as u8)`.
+    /// Sub-image storing `pack_argb(255, red_to_blue as u8, green_to_blue as u8, green_to_red as u8)`.
     pub(crate) data: Vec<u32>,
 }
 
@@ -66,35 +70,34 @@ fn choose_color_size_bits(width: usize, height: usize) -> u8 {
     }
 }
 
-/// Searches for profitable per-tile Cross-Color multipliers on `argb` (typically Predictor residuals).
+/// Searches for profitable per-tile Cross-Color multipliers on `argb` (typically Predictor residuals),
+/// reusing the caller's precomputed `baseline_hists` to skip redundant Red/Blue recounts and bail
+/// out in O(1) when Red + Blue are already constant or trivially cheap.
 ///
-/// If Cross-Color reduces total Red + Blue entropy by more than its sub-image cost, mutates
+/// If Cross-Color reduces total Red + Blue Huffman bits by more than its sub-image cost, mutates
 /// `argb` in place and returns `Some(CrossColorOutput)`; otherwise leaves `argb` untouched and
 /// returns `None`.
 pub(crate) fn apply_cross_color_transform_if_profitable(
     argb: &mut [u32],
     width: usize,
     height: usize,
+    baseline_hists: &ChannelHistograms,
 ) -> Option<CrossColorOutput> {
     debug_assert_eq!(width * height, argb.len());
     if argb.len() < MIN_CROSS_COLOR_PIXELS {
         return None;
     }
 
+    let baseline_rb_bits = baseline_hists.rb_bits();
+    if baseline_rb_bits <= MIN_CROSS_COLOR_BASELINE_RB_BITS {
+        return None;
+    }
+    let baseline_bits = baseline_rb_bits as f64;
+
     let size_bits = choose_color_size_bits(width, height);
     let tile_size = 1usize << size_bits;
     let block_width = subsample_size(width, size_bits);
     let block_height = subsample_size(height, size_bits);
-
-    // Baseline Red and Blue histograms before Cross-Color.
-    let mut orig_r = [0u32; 256];
-    let mut orig_b = [0u32; 256];
-    for &p in argb.iter() {
-        orig_r[usize::from(argb_red(p))] += 1;
-        orig_b[usize::from(argb_blue(p))] += 1;
-    }
-    let baseline_bits = (HuffmanCode::build(&orig_r).total_bits(&orig_r)
-        + HuffmanCode::build(&orig_b).total_bits(&orig_b)) as f64;
 
     let table = slog2_table();
     let mut accum_r = [0u32; 256];
@@ -171,8 +174,9 @@ pub(crate) fn apply_cross_color_transform_if_profitable(
             if g2r != 0 || g2b != 0 || r2b != 0 {
                 any_nonzero = true;
             }
-            // RFC 9649 Section 3.3.2 packing: R = red_to_blue, G = green_to_blue, B = green_to_red.
-            data[ty * block_width + tx] = pack_argb(0, r2b as u8, g2b as u8, g2r as u8);
+            // RFC 9649 Section 3.3.2 / 3.5.2 packing: A = 255, R = red_to_blue,
+            // G = green_to_blue, B = green_to_red.
+            data[ty * block_width + tx] = pack_argb(255, r2b as u8, g2b as u8, g2r as u8);
         }
     }
 
@@ -587,7 +591,7 @@ mod tests {
                 .iter()
                 .map(|&p| transform_pixel_color(p, g2r, g2b, r2b))
                 .collect();
-            let sub = [pack_argb(0, r2b as u8, g2b as u8, g2r as u8)];
+            let sub = [pack_argb(255, r2b as u8, g2b as u8, g2r as u8)];
             let mut decoded = argb_to_rgba(&transformed);
             decode_color_transform(&mut decoded, width as u16, 4, &argb_to_rgba(&sub));
             assert_eq!(
@@ -615,9 +619,14 @@ mod tests {
             })
             .collect();
 
+        let hists = ChannelHistograms::from_argb(&orig, true, false);
         let mut work = orig.clone();
-        let out = apply_cross_color_transform_if_profitable(&mut work, width, height)
+        let out = apply_cross_color_transform_if_profitable(&mut work, width, height, &hists)
             .expect("strongly correlated channels must trigger cross-color transform");
+        assert!(
+            out.data.iter().all(|&p| argb_alpha(p) == 255),
+            "RFC 9649 carrier alpha must be 255"
+        );
 
         let mut decoded = argb_to_rgba(&work);
         decode_color_transform(
@@ -630,7 +639,7 @@ mod tests {
     }
 
     #[test]
-    fn cross_color_skips_uncorrelated_noise_without_mutating_pixels() {
+    fn cross_color_skips_uncorrelated_noise_and_rgb_grayscale() {
         let width = 64usize;
         let height = 64usize;
         let mut state = 0xd1b5_4a32_d192_ed03u64;
@@ -643,8 +652,27 @@ mod tests {
             })
             .collect();
 
+        let hists = ChannelHistograms::from_argb(&orig, true, false);
         let mut work = orig.clone();
-        assert!(apply_cross_color_transform_if_profitable(&mut work, width, height).is_none());
+        assert!(
+            apply_cross_color_transform_if_profitable(&mut work, width, height, &hists).is_none()
+        );
         assert_eq!(work, orig);
+
+        // Grayscale stored in Rgb8 after SubtractGreen has R == 0 and B == 0 -> O(1) early bailout.
+        let gray_in_rgb: Vec<u32> = (0..width * height)
+            .map(|i| pack_argb(0, 0, (i & 0xff) as u8, 0))
+            .collect();
+        let gray_hists = ChannelHistograms::from_argb(&gray_in_rgb, true, false);
+        assert!(gray_hists.rb_bits() <= MIN_CROSS_COLOR_BASELINE_RB_BITS);
+        let mut gray_work = gray_in_rgb.clone();
+        assert!(apply_cross_color_transform_if_profitable(
+            &mut gray_work,
+            width,
+            height,
+            &gray_hists
+        )
+        .is_none());
+        assert_eq!(gray_work, gray_in_rgb);
     }
 }

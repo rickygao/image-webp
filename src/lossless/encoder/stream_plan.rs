@@ -42,6 +42,18 @@ pub(crate) struct HuffmanTreeGroup {
     pub(crate) dist: HuffmanCode,
 }
 
+impl HuffmanTreeGroup {
+    /// Returns `true` when all 4 literal color channels are 0-bit single-literal trees
+    /// (meaning every pixel in a `cache_bits == 0` stream emits 0 payload bits).
+    #[inline]
+    pub(crate) const fn is_uniform_literal(&self) -> bool {
+        self.green.is_single_literal()
+            && self.red.is_single_literal()
+            && self.blue.is_single_literal()
+            && self.alpha.is_single_literal()
+    }
+}
+
 impl HistogramSet {
     /// Allocates an empty histogram set sized for `cache_bits` (`0..=11`).
     pub(crate) fn new(cache_bits: u8) -> Self {
@@ -455,46 +467,48 @@ pub(crate) struct BestStreamPlan {
     pub(crate) exact_stream_bits: u64,
 }
 
-/// Builds a zero-payload singleton plan when every transformed pixel in `argb` is identical.
-fn build_uniform_stream_plan(first: u32, count: usize, is_argb_img: bool) -> BestStreamPlan {
-    let mut green_f = [0u32; NUM_GREEN_AND_LENGTH_CODES];
-    let mut red_f = [0u32; 256];
-    let mut blue_f = [0u32; 256];
-    let mut alpha_f = [0u32; 256];
-    let dist_f = [0u32; NUM_DISTANCE_CODES];
+impl BestStreamPlan {
+    /// Builds a zero-payload singleton plan when every pixel in the stream equals `first`.
+    pub(crate) fn uniform(first: u32, count: usize, is_argb_img: bool) -> Self {
+        let mut green_f = [0u32; NUM_GREEN_AND_LENGTH_CODES];
+        let mut red_f = [0u32; 256];
+        let mut blue_f = [0u32; 256];
+        let mut alpha_f = [0u32; 256];
+        let dist_f = [0u32; NUM_DISTANCE_CODES];
 
-    green_f[usize::from(argb_green(first))] = 1;
-    red_f[usize::from(argb_red(first))] = 1;
-    blue_f[usize::from(argb_blue(first))] = 1;
-    alpha_f[usize::from(argb_alpha(first))] = 1;
+        green_f[usize::from(argb_green(first))] = 1;
+        red_f[usize::from(argb_red(first))] = 1;
+        blue_f[usize::from(argb_blue(first))] = 1;
+        alpha_f[usize::from(argb_alpha(first))] = 1;
 
-    let green = HuffmanCode::build(&green_f);
-    let red = HuffmanCode::build(&red_f);
-    let blue = HuffmanCode::build(&blue_f);
-    let alpha = HuffmanCode::build(&alpha_f);
-    let dist = HuffmanCode::build(&dist_f);
+        let green = HuffmanCode::build(&green_f);
+        let red = HuffmanCode::build(&red_f);
+        let blue = HuffmanCode::build(&blue_f);
+        let alpha = HuffmanCode::build(&alpha_f);
+        let dist = HuffmanCode::build(&dist_f);
 
-    let exact_stream_bits = 1
-        + u64::from(is_argb_img)
-        + green.header_bits()
-        + red.header_bits()
-        + blue.header_bits()
-        + alpha.header_bits()
-        + dist.header_bits();
+        let exact_stream_bits = 1
+            + u64::from(is_argb_img)
+            + green.header_bits()
+            + red.header_bits()
+            + blue.header_bits()
+            + alpha.header_bits()
+            + dist.header_bits();
 
-    BestStreamPlan {
-        refs: BackwardRefs {
-            tokens: vec![RefToken::Literals(count as u32)],
-        },
-        cache_bits: 0,
-        trees: HuffmanTreeGroup {
-            green,
-            red,
-            blue,
-            alpha,
-            dist,
-        },
-        exact_stream_bits,
+        Self {
+            refs: BackwardRefs {
+                tokens: vec![RefToken::Literals(count as u32)],
+            },
+            cache_bits: 0,
+            trees: HuffmanTreeGroup {
+                green,
+                red,
+                blue,
+                alpha,
+                dist,
+            },
+            exact_stream_bits,
+        }
     }
 }
 
@@ -509,7 +523,7 @@ pub(crate) fn select_best_stream_plan(
     // Fast path: uniform transformed image -> 5 singleton trees with 0 payload bits.
     if let Some(&first) = argb.first() {
         if argb.iter().all(|&p| p == first) {
-            return build_uniform_stream_plan(first, argb.len(), use_distance_map);
+            return BestStreamPlan::uniform(first, argb.len(), use_distance_map);
         }
     }
 
