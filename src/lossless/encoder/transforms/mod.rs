@@ -359,7 +359,7 @@ fn evaluate_palette_candidate(
             ImageView::new(&pal.pixels, pal_width, height),
             channels,
             fast_pred,
-            true,
+            false,
         );
         let pred_sub = CompiledSubImage::compile(
             pred.modes,
@@ -493,11 +493,7 @@ fn select_palette_pipeline(
         }
     }
 
-    // Skip Spatial comparison only on fast single-config presets (`Fastest`/`Fast`) when
-    // bit-packed Color Indexing already achieves < 1.5 bpp; `Balanced` and Crunch compare Spatial
-    // too so simple uniform/striped low-color motifs can beat palette header overhead.
-    if !is_crunch
-        && config.predictor != PredictorStrategy::TiledFull
+    if config.palette_early_exit
         && pal_pack_bits > 0
         && width >= 16
         && height >= 16
@@ -552,6 +548,7 @@ fn scan_fused_spatial_hists(
 struct SpatialStageCtx {
     width: usize,
     height: usize,
+    is_rgb_ingress: bool,
     channels: WorkingChannels,
     config: EncodeConfig,
     cand_cfg: EncodeConfig,
@@ -570,6 +567,7 @@ fn apply_spatial_predictor_stage(
         channels,
         config,
         cand_cfg,
+        ..
     } = ctx;
 
     match config.predictor {
@@ -600,11 +598,13 @@ fn apply_spatial_predictor_stage(
             }
             let orig_bits = hists.exact_bits(channels.has_chroma, channels.has_alpha);
             let fast_mode = config.predictor == PredictorStrategy::TiledFast;
+            let smooth_transparent =
+                !config.exact && channels.has_alpha && hists.channels[3][0] > 0;
             let pred = select_predictor_modes(
                 ImageView::new(pixels, width, height),
                 channels,
                 fast_mode,
-                config.exact,
+                smooth_transparent,
             );
             let pred_sub = CompiledSubImage::compile(
                 pred.modes,
@@ -646,7 +646,7 @@ fn apply_spatial_predictor_stage(
             if pred_total_est >= orig_bits {
                 return (false, Some(hists));
             }
-            if !config.exact && channels.has_alpha {
+            if smooth_transparent {
                 smooth_transparent_for_predictor(
                     pixels,
                     width,
@@ -656,16 +656,11 @@ fn apply_spatial_predictor_stage(
                 );
             }
             apply_predictor_in_place(pixels, width, height, pred.size_bits, &pred_sub.data);
-            let next_hists = if !config.exact && channels.has_alpha {
-                ChannelHistograms::from_argb(pixels, channels.has_chroma, channels.has_alpha)
-            } else {
-                pred.residual_hists
-            };
             transforms.push(AppliedTransform::Predictor {
                 size_bits: pred.size_bits,
                 subimage: pred_sub,
             });
-            (true, Some(next_hists))
+            (true, Some(pred.residual_hists))
         }
     }
 }
@@ -681,11 +676,38 @@ fn apply_spatial_cross_color_stage(
     let SpatialStageCtx {
         width,
         height,
+        is_rgb_ingress,
         channels,
         config,
         cand_cfg,
     } = ctx;
     if !channels.has_chroma || !config.use_cross_color {
+        return;
+    }
+
+    // For L8/La8 when SubtractGreen was disabled, `R == G == B` holds identically at every pixel
+    // (including after Predictor). Retain the no-Cross-Color candidate so RLE-heavy grayscale
+    // frames never regress, and apply the exact analytical `(g2r=32, g2b=32, r2b=0)` transform
+    // directly with a single uniform `size_bits = 9` subimage.
+    if !is_rgb_ingress {
+        let no_cc_main = select_stream_plan_with_config(pixels, width, height, true, cand_cfg);
+        consider_candidate_reusing_buf(best_plan, transforms.clone(), width, pixels, no_cc_main);
+
+        const SIZE_BITS: u8 = 9;
+        let block_width = subsample_size(width, SIZE_BITS);
+        let block_height = subsample_size(height, SIZE_BITS);
+        let m_pixel = pack_argb(255, 0, 32, 32);
+        let data = vec![m_pixel; block_width * block_height];
+        apply_cross_color_in_place(pixels, width, height, SIZE_BITS, &data);
+        let cc_sub = CompiledSubImage {
+            width: block_width,
+            data,
+            plan: BestStreamPlan::uniform(m_pixel, false),
+        };
+        transforms.push(AppliedTransform::CrossColor {
+            size_bits: SIZE_BITS,
+            subimage: cc_sub,
+        });
         return;
     }
 
@@ -810,12 +832,11 @@ pub(crate) fn select_best_transform_plan(
         } else if !is_rgb_ingress && all_green_zero {
             // For L8/La8, G == 0 everywhere implies R == B == 0 everywhere as well.
             channels.has_chroma = false;
-        } else if !record_orig_rb && channels.has_chroma {
-            // SubtractGreen was enabled but skipped because G == 0 everywhere; fill R/B hists.
-            for &p in &spatial_pixels {
-                scan.orig.channels[1][usize::from(argb_red(p))] += 1;
-                scan.orig.channels[2][usize::from(argb_blue(p))] += 1;
-            }
+        } else if !record_orig_rb && record_sg_rb {
+            // When G == 0 everywhere, `r - 0 == r` and `b - 0 == b`, so `sg_r`/`sg_b` already
+            // hold the exact original R/B histograms.
+            scan.orig.channels[1] = scan.sg_r;
+            scan.orig.channels[2] = scan.sg_b;
         }
         Some(scan.orig)
     } else {
@@ -834,6 +855,7 @@ pub(crate) fn select_best_transform_plan(
     let stage_ctx = SpatialStageCtx {
         width,
         height,
+        is_rgb_ingress,
         channels,
         config,
         cand_cfg,
@@ -1331,6 +1353,96 @@ mod tests {
             EncodeConfig::from_params(p_cap2),
         );
         assert_recursive_cache_cap(&plan_cap2, 2);
+
+        // 1b. Positive control for Meta-Huffman entropy subimage color cache (`> 256` groups so
+        // `R = id >> 8` varies alongside `G = id & 0xff`, with 744 trailing tiles cycling across
+        // 12 distinct `(R, G)` IDs so the uncapped entropy subimage itself picks `cache_bits > 2`
+        // while Meta-Huffman remains active under `Some(2)` and `None`).
+        let ew = 256usize;
+        let eh = 256usize;
+        let bw = ew / 8; // 32
+        let bh = eh / 8; // 32 -> 1024 tiles
+        let mut ent_argb = vec![0u32; ew * eh];
+        let reused_ids: [usize; 12] = [0, 17, 34, 51, 68, 85, 256, 259, 262, 265, 268, 271];
+        let mut ent_rng = 0x517c_c1b7_2722_0a95u64;
+        for ty in 0..bh {
+            for tx in 0..bw {
+                let tile_idx = ty * bw + tx;
+                let group_seed = if tile_idx < 280 {
+                    tile_idx
+                } else {
+                    ent_rng ^= ent_rng << 13;
+                    ent_rng ^= ent_rng >> 7;
+                    ent_rng ^= ent_rng << 17;
+                    reused_ids[(ent_rng as usize) % reused_ids.len()]
+                };
+                let hi = group_seed >> 8;
+                let r0 = ((group_seed * 37 + hi * 13 + 11) & 0xff) as u8;
+                let g0 = ((group_seed * 73 + hi * 29 + 17) & 0xff) as u8;
+                let b0 = ((group_seed * 113 + hi * 53 + 23) & 0xff) as u8;
+                let r1 = r0.wrapping_add(127);
+                let g1 = g0.wrapping_add(97);
+                let b1 = b0.wrapping_add(61);
+                let mut lcg = (tile_idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x55aa_1234;
+                for dy in 0..8usize {
+                    for dx in 0..8usize {
+                        lcg ^= lcg << 13;
+                        lcg ^= lcg >> 7;
+                        lcg ^= lcg << 17;
+                        let (r, g, b) = if lcg & 1 == 0 {
+                            (r0, g0, b0)
+                        } else {
+                            (r1, g1, b1)
+                        };
+                        ent_argb[(ty * 8 + dy) * ew + (tx * 8 + dx)] = pack_argb(255, r, g, b);
+                    }
+                }
+            }
+        }
+        let make_ent_cfg = |cap: Option<NonZeroU8>| {
+            let mut p = EncoderParams::default();
+            p.use_predictor_transform = false;
+            p.use_subtract_green_transform = false;
+            p.use_color_transform = false;
+            p.use_color_indexing_transform = false;
+            p.max_color_cache_bits = cap;
+            let mut c = EncodeConfig::from_params(p);
+            c.meta_huffman_bits = Some(3);
+            c.meta_huffman_max_tiles = 1024;
+            c.lz77_chain_depth = 0;
+            c
+        };
+        let ent_uncapped = select_best_transform_plan(
+            ent_argb.clone(),
+            ew,
+            eh,
+            ColorType::Rgb8,
+            make_ent_cfg(NonZeroU8::new(11)),
+        );
+        match ent_uncapped.main_plan.coding {
+            EntropyCoding::Meta(ref meta) => {
+                assert!(
+                    meta.entropy_image_plan.cache_bits > 2,
+                    "uncapped entropy subimage must choose cache_bits > 2, got {}",
+                    meta.entropy_image_plan.cache_bits
+                );
+            }
+            EntropyCoding::Single(_) => panic!("uncapped >256-group fixture must use Meta-Huffman"),
+        }
+        for (cap, limit) in [(NonZeroU8::new(2), 2u8), (None, 0u8)] {
+            let capped = select_best_transform_plan(
+                ent_argb.clone(),
+                ew,
+                eh,
+                ColorType::Rgb8,
+                make_ent_cfg(cap),
+            );
+            assert!(
+                matches!(capped.main_plan.coding, EntropyCoding::Meta(_)),
+                "Meta-Huffman must remain active under cache cap {cap:?}"
+            );
+            assert_recursive_cache_cap(&capped, limit);
+        }
 
         // 2. Correlated 64x64 RGB fixture: disabling each transform / Meta-Huffman omits it cleanly.
         let mut state = 0x517c_c1b7_2722_0a95u64;

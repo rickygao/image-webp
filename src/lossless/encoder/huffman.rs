@@ -775,18 +775,11 @@ fn tokenize_code_lengths(lengths: &[u8], cfg: RleConfig, out: &mut Vec<ClToken>)
 fn emit_zero_run(mut run: usize, rle17: bool, rle18: bool, out: &mut Vec<ClToken>) {
     while run > 0 {
         if rle18 && run >= 11 {
-            let chunk = if run > 138 && !rle17 && run < 138 + 11 {
-                run - 11
-            } else if rle17 && (run == 139 || run == 140) {
-                run - 3
-            } else {
-                run.min(138)
-            };
+            let chunk = run.min(138);
             out.push(ClToken::repeat_zero_long(chunk));
             run -= chunk;
         } else if rle17 && run >= 3 {
-            // Avoid a 2-zero tail (`run == 12` -> `9 + 3` uses 2 RLE17 tokens instead of 3).
-            let chunk = if run == 12 { 9 } else { run.min(10) };
+            let chunk = run.min(10);
             out.push(ClToken::repeat_zero_short(chunk));
             run -= chunk;
         } else {

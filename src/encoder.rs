@@ -127,14 +127,18 @@ fn write_chunk<W: Write>(mut w: W, name: &[u8], data: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Writes an owned RIFF chunk whose payload can absorb the trailing pad byte directly so `w`
-/// never sees a trailing 1-byte `write_all` after a large frame write.
+/// Writes an owned RIFF chunk, absorbing the odd-length pad byte in place when spare capacity was
+/// pre-reserved (VP8L/ALPH) so `w` never sees a trailing 1-byte `write_all` after a large frame.
 fn write_owned_chunk<W: Write>(mut w: W, name: &[u8], mut data: Vec<u8>) -> io::Result<()> {
     debug_assert!(name.len() == 4);
 
     let unpadded_len = data.len();
     if unpadded_len % 2 == 1 {
-        data.push(0);
+        if data.capacity() > unpadded_len {
+            data.push(0);
+        } else {
+            return write_chunk(w, name, &data);
+        }
     }
     w.write_all(name)?;
     w.write_all(&(unpadded_len as u32).to_le_bytes())?;

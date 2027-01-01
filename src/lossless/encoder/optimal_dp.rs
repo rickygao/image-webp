@@ -32,7 +32,6 @@ struct GroupCost {
     dist_sym: [f32; NUM_DISTANCE_CODES],
     min_dist_cost_from_sym: [f32; NUM_DISTANCE_CODES],
     plane_code_2d: [f32; 121],
-    min_2d_dc: f32,
     min_box1_cost: f32,
 }
 
@@ -84,14 +83,9 @@ impl GroupCost {
         }
 
         let mut plane_code_2d = [0.0f32; 121];
-        let mut min_2d_dc = f32::INFINITY;
         for (pc, slot) in plane_code_2d.iter_mut().enumerate().skip(1) {
             let (sym, _, _) = prefix_encode(pc as u32);
-            let c = dist_sym[usize::from(sym)];
-            *slot = c;
-            if c < min_2d_dc {
-                min_2d_dc = c;
-            }
+            *slot = dist_sym[usize::from(sym)];
         }
         let mut min_box1_cost = f32::INFINITY;
         for &dc in &plane_code_2d[1..=BOX_SINGLE_PIXEL_NEIGHBORS] {
@@ -111,7 +105,6 @@ impl GroupCost {
             dist_sym,
             min_dist_cost_from_sym,
             plane_code_2d,
-            min_2d_dc,
             min_box1_cost,
         }
     }
@@ -426,7 +419,6 @@ impl MatchTrackers {
                         best_len: best_overall_len,
                         min_dc_len,
                         min_dc,
-                        min_2d_dc: group.min_2d_dc,
                         far_len: best_far_len,
                         far_dist_cost: best_far_dc,
                         plane_code_2d_cost: &group.plane_code_2d,

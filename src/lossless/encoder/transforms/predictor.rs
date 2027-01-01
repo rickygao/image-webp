@@ -161,14 +161,14 @@ impl SparseHist {
 const FAST_PREDICTOR_MODES: [u8; 6] = [0, 1, 2, 7, 11, 12];
 
 /// Selects per-tile Predictor modes (`0..=13`) minimizing combined channel entropy.
-/// When `exact` is `false` and `channels.has_alpha` is `true`, smoothed transparent pixels are
-/// propagated causally across rows and tile boundaries so mode selection and residual histograms
-/// match [`smooth_transparent_for_predictor`] + [`apply_predictor_in_place`].
+/// When `smooth_transparent` is `true`, smoothed transparent pixels are propagated causally so
+/// mode selection and the returned `residual_hists` match [`smooth_transparent_for_predictor`]
+/// followed by [`apply_predictor_in_place`] exactly (including across tile `TR` seams).
 pub(crate) fn select_predictor_modes(
     view: ImageView<'_>,
     channels: WorkingChannels,
     fast_mode: bool,
-    exact: bool,
+    smooth_transparent: bool,
 ) -> PredictorPlan {
     let ImageView {
         argb,
@@ -193,7 +193,6 @@ pub(crate) fn select_predictor_modes(
 
     let mut modes = vec![0u32; block_width * block_height];
     let mut residual_hists = ChannelHistograms::default();
-    let smooth_transparent = has_alpha && !exact;
 
     // Rolling band rows for causal transparent smoothing (`2 * width` pixels, allocated only when
     // `smooth_transparent` is active).
@@ -377,12 +376,85 @@ pub(crate) fn select_predictor_modes(
         }
     }
 
+    // Reconcile tile right-boundary `TR` seams across multi-tile rows in exact raster order so
+    // `residual_hists` matches `smooth_transparent_for_predictor` + `apply_predictor_in_place`
+    // bit-for-bit before the acceptance gate and can be reused directly if accepted.
+    if smooth_transparent && block_width > 1 {
+        residual_hists = exact_smoothed_residual_hists(view, channels, size_bits, &modes);
+    }
+
     PredictorPlan {
         size_bits,
         block_width,
         modes,
         residual_hists,
     }
+}
+
+fn exact_smoothed_residual_hists(
+    view: ImageView<'_>,
+    channels: WorkingChannels,
+    size_bits: u8,
+    modes: &[u32],
+) -> ChannelHistograms {
+    let ImageView {
+        argb,
+        width,
+        height,
+    } = view;
+    let WorkingChannels {
+        has_chroma,
+        has_alpha,
+    } = channels;
+    let block_width = subsample_size(width, size_bits);
+    let mut hists = ChannelHistograms::default();
+    let mut row = vec![0u32; width];
+
+    row[0] = if argb_alpha(argb[0]) == 0 { 0 } else { argb[0] };
+    hists.add_pixel(sub_pixels(row[0], 0xff00_0000), has_chroma, has_alpha);
+    for x in 1..width {
+        let p = if argb_alpha(argb[x]) == 0 {
+            row[x - 1] & 0x00ff_ffff
+        } else {
+            argb[x]
+        };
+        hists.add_pixel(sub_pixels(p, row[x - 1]), has_chroma, has_alpha);
+        row[x] = p;
+    }
+
+    for y in 1..height {
+        let row_off = y * width;
+        let mode_row_off = (y >> size_bits) * block_width;
+        let mut cur_tl = row[0];
+        let orig0 = argb[row_off];
+        let cur_col0 = if argb_alpha(orig0) == 0 {
+            cur_tl & 0x00ff_ffff
+        } else {
+            orig0
+        };
+        hists.add_pixel(sub_pixels(cur_col0, cur_tl), has_chroma, has_alpha);
+        row[0] = cur_col0;
+        let mut cur_left = cur_col0;
+
+        for x in 1..width {
+            let t = row[x];
+            let tr = if x + 1 < width { row[x + 1] } else { cur_col0 };
+            let mode = argb_green(modes[mode_row_off + (x >> size_bits)]);
+            let pred = predict_pixel(mode, cur_left, t, cur_tl, tr);
+            let orig = argb[row_off + x];
+            let smoothed = if argb_alpha(orig) == 0 {
+                pred & 0x00ff_ffff
+            } else {
+                orig
+            };
+            hists.add_pixel(sub_pixels(smoothed, pred), has_chroma, has_alpha);
+            row[x] = smoothed;
+            cur_left = smoothed;
+            cur_tl = t;
+        }
+    }
+
+    hists
 }
 
 /// Forward-raster `exact = false` pre-pass replacing RGB of `alpha == 0` pixels with their exact
@@ -689,9 +761,8 @@ fn score_tile_mode_smoothed<const MODE: u8>(
     } = ctx.channels;
     let tile_w = x_end - x_start;
 
-    let mut prev_row = [0u32; MAX_PRED_TILE_SIZE];
-    let mut cur_row = [0u32; MAX_PRED_TILE_SIZE];
-    prev_row[..tile_w].copy_from_slice(&boundary.top_row[x_start..x_end]);
+    let mut row = [0u32; MAX_PRED_TILE_SIZE];
+    row[..tile_w].copy_from_slice(&boundary.top_row[x_start..x_end]);
     let mut tl_left_boundary = boundary.top_row[x_start - 1];
 
     for (dy, y) in (y_start..y_end).enumerate() {
@@ -702,9 +773,9 @@ fn score_tile_mode_smoothed<const MODE: u8>(
         for dx in 0..tile_w {
             let x = x_start + dx;
             let orig = argb[row_off + x];
-            let t = prev_row[dx];
+            let t = row[dx];
             let tr = if dx + 1 < tile_w {
-                prev_row[dx + 1]
+                row[dx + 1]
             } else if x + 1 == width {
                 boundary.band_col0[dy]
             } else if dy == 0 {
@@ -730,17 +801,16 @@ fn score_tile_mode_smoothed<const MODE: u8>(
                 hists[3].add(argb_alpha(res));
             }
 
-            cur_row[dx] = smoothed;
+            row[dx] = smoothed;
             cur_left = smoothed;
             cur_tl = t;
         }
 
-        out_right_col[dy] = cur_row[tile_w - 1];
+        out_right_col[dy] = row[tile_w - 1];
         tl_left_boundary = boundary.left_col[dy];
-        std::mem::swap(&mut prev_row, &mut cur_row);
     }
 
-    out_bottom_row[..tile_w].copy_from_slice(&prev_row[..tile_w]);
+    out_bottom_row[..tile_w].copy_from_slice(&row[..tile_w]);
 }
 
 #[cfg(test)]
@@ -870,7 +940,7 @@ mod tests {
                     has_alpha: true,
                 },
                 false,
-                true,
+                false,
             );
             for &m in &plan.modes {
                 assert!(argb_green(m) < NUM_PREDICTOR_MODES);
@@ -912,5 +982,42 @@ mod tests {
             .unwrap();
             assert_eq!(fixed_dec, expected_rgba);
         }
+    }
+
+    #[test]
+    fn smoothed_predictor_residual_hists_match_actual_across_tile_right_tr_seam() {
+        // 16x8 (`size_bits = 3` -> 2x1 tiles, seam at x = 8) with a transparent pixel at `(8, 1)`
+        // whose smoothed RGB affects `(7, 2)` via TR across the tile seam.
+        let width = 16usize;
+        let height = 8usize;
+        let mut argb = Vec::with_capacity(width * height);
+        for y in 0..height {
+            for x in 0..width {
+                let p = if (x == 8 && y == 1) || ((x + y) % 5 == 0 && y > 0) {
+                    0
+                } else {
+                    let l = ((x * 13 + y * 19 + 40) & 0xff) as u8;
+                    pack_argb(255, l, l, l)
+                };
+                argb.push(p);
+            }
+        }
+        let channels = WorkingChannels {
+            has_chroma: true,
+            has_alpha: true,
+        };
+        let plan =
+            select_predictor_modes(ImageView::new(&argb, width, height), channels, false, true);
+        assert_eq!(plan.size_bits, 3);
+        assert_eq!(plan.block_width, 2);
+
+        let mut work = argb;
+        smooth_transparent_for_predictor(&mut work, width, height, plan.size_bits, &plan.modes);
+        apply_predictor_in_place(&mut work, width, height, plan.size_bits, &plan.modes);
+        let actual_hists = ChannelHistograms::from_argb(&work, true, true);
+        assert_eq!(
+            plan.residual_hists.channels, actual_hists.channels,
+            "smoothed residual_hists must match actual post-smoothing residuals across tile TR seams"
+        );
     }
 }

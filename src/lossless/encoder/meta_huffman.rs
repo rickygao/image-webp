@@ -23,7 +23,6 @@ const MIN_META_HUFFMAN_PIXELS: usize = 256;
 const MERGE_PROFIT_MARGIN_BITS: f64 = 8.0;
 const BINNING_TILE_THRESHOLD: usize = 48;
 const EXACT_ALL_PAIRS_LIMIT: usize = 32;
-const MAX_REASSIGN_CANDIDATE_GROUPS: usize = 64;
 
 #[derive(Clone)]
 pub(crate) struct MetaHuffmanPlan {
@@ -434,13 +433,12 @@ fn resolve_cluster_root(merged_into: &[usize], mut c: usize) -> usize {
 }
 
 /// Assigns each non-empty tile to the provisional group minimizing its coded symbol cost, seeding
-/// from the tile's own surviving cluster group for immediate incumbent pruning.
+/// from the tile's own surviving cluster group while preserving lowest-group-ID tie-breaking.
 fn assign_tiles_to_groups(
     tile_hists: &[HistogramSet],
     tile_origin_group: &[Option<usize>],
     tile_green_used: &[usize],
     initial_groups: &[ProvisionalGroup],
-    candidate_groups: &[usize],
 ) -> Vec<Option<usize>> {
     let mut raw_tile_group = vec![None; tile_hists.len()];
     for (tile_idx, tile_hist) in tile_hists.iter().enumerate() {
@@ -452,11 +450,17 @@ fn assign_tiles_to_groups(
         let mut best_bits = sparse
             .score_under_group(&initial_groups[own_g], u64::MAX)
             .unwrap_or(u64::MAX);
-        for &g in candidate_groups {
+        for (g, group) in initial_groups.iter().enumerate() {
             if g == own_g {
                 continue;
             }
-            if let Some(bits) = sparse.score_under_group(&initial_groups[g], best_bits) {
+            // Allow exact ties to coalesce deterministically onto strictly lower group IDs.
+            let limit = if g < best_g {
+                best_bits.saturating_add(1)
+            } else {
+                best_bits
+            };
+            if let Some(bits) = sparse.score_under_group(group, limit) {
                 best_bits = bits;
                 best_g = g;
             }
@@ -609,9 +613,11 @@ pub(crate) fn build_meta_huffman_plan(
         .map(|origin| origin.map(|c| cluster_to_group[resolve_cluster_root(&merged_into, c)]))
         .collect();
 
-    let (tile_to_group, groups, groups_exact_bits) = if alive_indices.len() == initial_clusters {
-        // Zero merges occurred: each non-empty tile's own Huffman tree is already optimal for its
-        // histogram, so skip provisional group reassignment and compile directly.
+    let (tile_to_group, groups, groups_exact_bits) = if alive_indices.len() == initial_clusters
+        && initial_clusters <= EXACT_ALL_PAIRS_LIMIT
+    {
+        // Exhaustive all-pairs search found zero profitable merges: each non-empty tile's own
+        // Huffman tree is already optimal for its histogram, so compile directly.
         drop(clusters);
         let mut raw_tile_group = tile_origin_group;
         fill_empty_tile_neighbors(&mut raw_tile_group, grid);
@@ -635,23 +641,6 @@ pub(crate) fn build_meta_huffman_plan(
             .map(|&idx| ProvisionalGroup::from_histogram(&clusters[idx].hist))
             .collect();
 
-        // Bound reassignment candidates when many groups survive, keeping the largest groups plus
-        // every tile's own originating group.
-        let candidate_groups: Vec<usize> = if alive_indices.len() <= MAX_REASSIGN_CANDIDATE_GROUPS {
-            (0..alive_indices.len()).collect()
-        } else {
-            let mut ranked: Vec<usize> = (0..alive_indices.len()).collect();
-            ranked.sort_by(|&a, &b| {
-                clusters[alive_indices[b]]
-                    .token_count
-                    .cmp(&clusters[alive_indices[a]].token_count)
-                    .then_with(|| a.cmp(&b))
-            });
-            ranked.truncate(MAX_REASSIGN_CANDIDATE_GROUPS);
-            ranked.sort_unstable();
-            ranked
-        };
-
         // Free all cluster histograms before reassignment and final compilation.
         drop(clusters);
 
@@ -660,7 +649,6 @@ pub(crate) fn build_meta_huffman_plan(
             &tile_origin_group,
             &tile_green_used,
             &initial_groups,
-            &candidate_groups,
         );
         drop(initial_groups);
         fill_empty_tile_neighbors(&mut raw_tile_group, grid);

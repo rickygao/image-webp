@@ -336,7 +336,6 @@ pub(crate) struct DpChainQuery<'a> {
     pub(crate) best_len: usize,
     pub(crate) min_dc_len: usize,
     pub(crate) min_dc: f32,
-    pub(crate) min_2d_dc: f32,
     pub(crate) far_len: usize,
     pub(crate) far_dist_cost: f32,
     pub(crate) plane_code_2d_cost: &'a [f32; 121],
@@ -565,7 +564,6 @@ impl SlidingHashChain {
             best_len,
             mut min_dc_len,
             mut min_dc,
-            min_2d_dc,
             far_len,
             far_dist_cost,
             plane_code_2d_cost,
@@ -625,16 +623,17 @@ impl SlidingHashChain {
                 let (sym, _, _) = super::cost::prefix_encode(pc);
                 let sym_idx = usize::from(sym);
                 let dc = dist_sym_cost[sym_idx];
+                let dominated_by_far = dc >= best_far_dc;
 
                 let mut dom_len = 0usize;
-                if dc >= best_far_dc {
+                if dominated_by_far {
                     dom_len = dom_len.max(best_far_len);
                 }
                 if dc >= min_dc {
                     dom_len = dom_len.max(min_dc_len);
                 }
                 if dom_len >= max_len {
-                    if dc >= best_far_dc && min_dist_cost_from_sym[sym_idx] >= best_far_dc {
+                    if dominated_by_far && min_dist_cost_from_sym[sym_idx] >= best_far_dc {
                         break;
                     }
                     continue;
@@ -664,14 +663,14 @@ impl SlidingHashChain {
                 {
                     break;
                 }
-                if best_overall_len >= 24 {
+                if dominated_by_far && best_overall_len >= 24 {
                     chain_budget = chain_budget.min((max_chain / 2).max(8));
                 }
             } else {
-                // Fast pre-division reject: when an already-seen match has `min_dc <= min_2d_dc`,
-                // no 2D offset can beat its distance cost, so any surviving match must exceed
-                // `min_dc_len` in length.
-                if min_dc <= min_2d_dc {
+                // Fast pre-division reject using the sound global minimum distance cost: when an
+                // already-seen match achieves `min_dist_cost_from_sym[0]`, no candidate (2D or
+                // linear gap inside `max_2d_dist`) can beat its distance cost.
+                if min_dc <= min_dist_cost_from_sym[0] {
                     if min_dc_len >= max_len {
                         continue;
                     }
