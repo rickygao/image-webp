@@ -7,7 +7,7 @@ use super::color_cache::ColorCache;
 use super::config::EncodeConfig;
 use super::cost::{combined_population_cost, population_cost};
 use super::huffman::ProvisionalHuffmanLengths;
-use super::lz77::{pack_argb, TokenSource, NUM_DISTANCE_CODES};
+use super::lz77::{pack_argb, TokenSource};
 use super::stream_plan::{
     select_subimage_stream_plan, stream_tokens_with_cache, BestStreamPlan, EmittedToken,
     HistogramSet, HuffmanTreeGroup,
@@ -23,6 +23,7 @@ const MIN_META_HUFFMAN_PIXELS: usize = 256;
 const MERGE_PROFIT_MARGIN_BITS: f64 = 8.0;
 const BINNING_TILE_THRESHOLD: usize = 48;
 const EXACT_ALL_PAIRS_LIMIT: usize = 32;
+const MAX_REASSIGN_CANDIDATE_GROUPS: usize = 64;
 
 #[derive(Clone)]
 pub(crate) struct MetaHuffmanPlan {
@@ -145,19 +146,11 @@ impl Cluster {
         ];
     }
 
-    fn merge_from(&mut self, other: &Cluster) {
-        let max_g = self.green_used.max(other.green_used);
-        for i in 0..max_g {
-            self.hist.green[i] += other.hist.green[i];
-        }
-        for i in 0..256 {
-            self.hist.red[i] += other.hist.red[i];
-            self.hist.blue[i] += other.hist.blue[i];
-            self.hist.alpha[i] += other.hist.alpha[i];
-        }
-        for i in 0..NUM_DISTANCE_CODES {
-            self.hist.dist[i] += other.hist.dist[i];
-        }
+    fn merge_from(&mut self, other: &mut Cluster) {
+        self.hist.add_from(&other.hist, other.green_used);
+        // Release dead cluster's dynamic green buffer immediately.
+        other.hist.green = Vec::new();
+        other.alive = false;
         self.generation += 1;
         self.refresh_stats();
     }
@@ -374,36 +367,20 @@ impl SparseTileBins {
         }
     }
 
-    fn score_under_group(&self, group: &ProvisionalGroup) -> u64 {
+    /// Scores this tile under `group`, returning `None` as soon as the partial bit total reaches
+    /// `limit`. Checks sparse channels (`alpha`, `dist`, `red`, `blue`) before dense `green`.
+    fn score_under_group(&self, group: &ProvisionalGroup, limit: u64) -> Option<u64> {
         const ABSENT_PENALTY: u64 = 16;
         let mut bits = 0u64;
-        for &(sym, f) in &self.green {
-            let len = group
-                .green
-                .symbol_bit_length(usize::from(sym))
-                .map_or(ABSENT_PENALTY, u64::from);
-            bits += u64::from(f) * len;
-        }
-        for &(sym, f) in &self.red {
-            let len = group
-                .red
-                .symbol_bit_length(usize::from(sym))
-                .map_or(ABSENT_PENALTY, u64::from);
-            bits += u64::from(f) * len;
-        }
-        for &(sym, f) in &self.blue {
-            let len = group
-                .blue
-                .symbol_bit_length(usize::from(sym))
-                .map_or(ABSENT_PENALTY, u64::from);
-            bits += u64::from(f) * len;
-        }
         for &(sym, f) in &self.alpha {
             let len = group
                 .alpha
                 .symbol_bit_length(usize::from(sym))
                 .map_or(ABSENT_PENALTY, u64::from);
             bits += u64::from(f) * len;
+        }
+        if bits >= limit {
+            return None;
         }
         for &(sym, f) in &self.dist {
             let len = group
@@ -412,51 +389,97 @@ impl SparseTileBins {
                 .map_or(ABSENT_PENALTY, u64::from);
             bits += u64::from(f) * len;
         }
-        bits
+        if bits >= limit {
+            return None;
+        }
+        for &(sym, f) in &self.red {
+            let len = group
+                .red
+                .symbol_bit_length(usize::from(sym))
+                .map_or(ABSENT_PENALTY, u64::from);
+            bits += u64::from(f) * len;
+        }
+        if bits >= limit {
+            return None;
+        }
+        for &(sym, f) in &self.blue {
+            let len = group
+                .blue
+                .symbol_bit_length(usize::from(sym))
+                .map_or(ABSENT_PENALTY, u64::from);
+            bits += u64::from(f) * len;
+        }
+        if bits >= limit {
+            return None;
+        }
+        for &(sym, f) in &self.green {
+            let len = group
+                .green
+                .symbol_bit_length(usize::from(sym))
+                .map_or(ABSENT_PENALTY, u64::from);
+            bits += u64::from(f) * len;
+            if bits >= limit {
+                return None;
+            }
+        }
+        Some(bits)
     }
 }
 
-/// Assigns each non-empty tile to the provisional group minimizing its coded symbol cost.
+fn resolve_cluster_root(merged_into: &[usize], mut c: usize) -> usize {
+    while merged_into[c] != c {
+        c = merged_into[c];
+    }
+    c
+}
+
+/// Assigns each non-empty tile to the provisional group minimizing its coded symbol cost, seeding
+/// from the tile's own surviving cluster group for immediate incumbent pruning.
 fn assign_tiles_to_groups(
     tile_hists: &[HistogramSet],
-    tile_to_cluster: &[u32],
+    tile_origin_group: &[Option<usize>],
     tile_green_used: &[usize],
     initial_groups: &[ProvisionalGroup],
-) -> Vec<u32> {
-    let mut raw_tile_group = vec![u32::MAX; tile_hists.len()];
+    candidate_groups: &[usize],
+) -> Vec<Option<usize>> {
+    let mut raw_tile_group = vec![None; tile_hists.len()];
     for (tile_idx, tile_hist) in tile_hists.iter().enumerate() {
-        if tile_to_cluster[tile_idx] == u32::MAX {
+        let Some(own_g) = tile_origin_group[tile_idx] else {
             continue;
-        }
+        };
         let sparse = SparseTileBins::from_histogram(tile_hist, tile_green_used[tile_idx]);
-        let mut best_g = 0u32;
-        let mut best_bits = u64::MAX;
-        for (g, group) in initial_groups.iter().enumerate() {
-            let bits = sparse.score_under_group(group);
-            if bits < best_bits {
+        let mut best_g = own_g;
+        let mut best_bits = sparse
+            .score_under_group(&initial_groups[own_g], u64::MAX)
+            .unwrap_or(u64::MAX);
+        for &g in candidate_groups {
+            if g == own_g {
+                continue;
+            }
+            if let Some(bits) = sparse.score_under_group(&initial_groups[g], best_bits) {
                 best_bits = bits;
-                best_g = g as u32;
+                best_g = g;
             }
         }
-        raw_tile_group[tile_idx] = best_g;
+        raw_tile_group[tile_idx] = Some(best_g);
     }
     raw_tile_group
 }
 
 /// Assigns empty tiles (jumped across by multi-tile copies) to their left/top neighbor for smooth
 /// entropy-image compression.
-fn fill_empty_tile_neighbors(raw_tile_group: &mut [u32], grid: MetaTileGrid) {
+fn fill_empty_tile_neighbors(raw_tile_group: &mut [Option<usize>], grid: MetaTileGrid) {
     let block_width = grid.block_width;
     for ty in 0..grid.block_height {
         for tx in 0..block_width {
             let idx = ty * block_width + tx;
-            if raw_tile_group[idx] == u32::MAX {
-                raw_tile_group[idx] = if tx > 0 && raw_tile_group[idx - 1] != u32::MAX {
+            if raw_tile_group[idx].is_none() {
+                raw_tile_group[idx] = if tx > 0 && raw_tile_group[idx - 1].is_some() {
                     raw_tile_group[idx - 1]
-                } else if ty > 0 && raw_tile_group[idx - block_width] != u32::MAX {
+                } else if ty > 0 && raw_tile_group[idx - block_width].is_some() {
                     raw_tile_group[idx - block_width]
                 } else {
-                    0
+                    Some(0)
                 };
             }
         }
@@ -464,19 +487,23 @@ fn fill_empty_tile_neighbors(raw_tile_group: &mut [u32], grid: MetaTileGrid) {
 }
 
 /// Compacts active group IDs contiguously to `0..num_groups` in first-seen raster order.
-fn compact_group_ids(raw_tile_group: &[u32], num_initial: usize) -> Option<(Vec<u16>, usize)> {
-    let mut remap = vec![u32::MAX; num_initial];
+fn compact_group_ids(
+    raw_tile_group: &[Option<usize>],
+    num_initial: usize,
+) -> Option<(Vec<u16>, usize)> {
+    let mut remap = vec![None; num_initial];
     let mut compacted = Vec::with_capacity(raw_tile_group.len());
     let mut num_groups = 0usize;
-    for &old_g in raw_tile_group {
-        let old = old_g as usize;
-        let mapped = if remap[old] == u32::MAX {
-            let id = num_groups as u32;
-            remap[old] = id;
-            num_groups += 1;
-            id
-        } else {
-            remap[old]
+    for &entry in raw_tile_group {
+        let old = entry.expect("empty tiles must be filled before compaction");
+        let mapped = match remap[old] {
+            Some(id) => id,
+            None => {
+                let id = num_groups;
+                remap[old] = Some(id);
+                num_groups += 1;
+                id
+            }
         };
         compacted.push(mapped);
     }
@@ -490,7 +517,7 @@ fn compact_group_ids(raw_tile_group: &[u32], num_initial: usize) -> Option<(Vec<
 /// Rebuilds exact per-group histograms and compiles the final Huffman tree groups.
 fn compile_final_groups(
     tile_hists: &[HistogramSet],
-    tile_to_cluster: &[u32],
+    tile_non_empty: &[bool],
     tile_green_used: &[usize],
     tile_to_group: &[u16],
     num_groups: usize,
@@ -498,21 +525,11 @@ fn compile_final_groups(
 ) -> (Vec<HuffmanTreeGroup>, u64) {
     let mut final_hists = vec![HistogramSet::new(cache_bits); num_groups];
     for (tile_idx, tile_hist) in tile_hists.iter().enumerate() {
-        if tile_to_cluster[tile_idx] == u32::MAX {
+        if !tile_non_empty[tile_idx] {
             continue;
         }
-        let dst = &mut final_hists[usize::from(tile_to_group[tile_idx])];
-        for i in 0..tile_green_used[tile_idx] {
-            dst.green[i] += tile_hist.green[i];
-        }
-        for i in 0..256 {
-            dst.red[i] += tile_hist.red[i];
-            dst.blue[i] += tile_hist.blue[i];
-            dst.alpha[i] += tile_hist.alpha[i];
-        }
-        for i in 0..NUM_DISTANCE_CODES {
-            dst.dist[i] += tile_hist.dist[i];
-        }
+        final_hists[usize::from(tile_to_group[tile_idx])]
+            .add_from(tile_hist, tile_green_used[tile_idx]);
     }
 
     let mut groups = Vec::with_capacity(num_groups);
@@ -544,27 +561,34 @@ pub(crate) fn build_meta_huffman_plan(
 
     let grid = MetaTileGrid::new(view.width, view.height, explicit_bits, max_tiles)?;
     let num_tiles = grid.num_tiles();
-    let tile_hists = build_tile_histograms(view.argb, tokens, view.width, cache_bits, grid);
+    let mut tile_hists = build_tile_histograms(view.argb, tokens, view.width, cache_bits, grid);
 
-    let mut tile_to_cluster = vec![u32::MAX; num_tiles];
+    let mut tile_origin_cluster = vec![None; num_tiles];
+    let mut tile_non_empty = vec![false; num_tiles];
     let mut tile_green_used = vec![0usize; num_tiles];
     let mut clusters: Vec<Cluster> = Vec::with_capacity(num_tiles);
-    for (tile_idx, hist) in tile_hists.iter().enumerate() {
+    for (tile_idx, hist) in tile_hists.iter_mut().enumerate() {
         let cluster = Cluster::from_histogram(hist.clone());
         if cluster.token_count > 0 {
+            tile_non_empty[tile_idx] = true;
             tile_green_used[tile_idx] = cluster.green_used;
-            tile_to_cluster[tile_idx] = clusters.len() as u32;
+            tile_origin_cluster[tile_idx] = Some(clusters.len());
             clusters.push(cluster);
+        } else {
+            hist.green = Vec::new();
         }
     }
 
-    if clusters.len() <= 1 {
+    let initial_clusters = clusters.len();
+    if initial_clusters <= 1 {
         return None;
     }
-    if clusters.len() > BINNING_TILE_THRESHOLD {
-        bin_similar_clusters(&mut clusters);
+
+    let mut merged_into: Vec<usize> = (0..initial_clusters).collect();
+    if initial_clusters > BINNING_TILE_THRESHOLD {
+        bin_similar_clusters(&mut clusters, &mut merged_into);
     }
-    agglomerative_merge(&mut clusters);
+    agglomerative_merge(&mut clusters, &mut merged_into);
 
     let alive_indices: Vec<usize> = clusters
         .iter()
@@ -575,28 +599,82 @@ pub(crate) fn build_meta_huffman_plan(
         return None;
     }
 
-    let initial_groups: Vec<ProvisionalGroup> = alive_indices
+    let mut cluster_to_group = vec![0usize; initial_clusters];
+    for (g, &cluster_idx) in alive_indices.iter().enumerate() {
+        cluster_to_group[cluster_idx] = g;
+    }
+
+    let tile_origin_group: Vec<Option<usize>> = tile_origin_cluster
         .iter()
-        .map(|&idx| ProvisionalGroup::from_histogram(&clusters[idx].hist))
+        .map(|origin| origin.map(|c| cluster_to_group[resolve_cluster_root(&merged_into, c)]))
         .collect();
 
-    let mut raw_tile_group = assign_tiles_to_groups(
-        &tile_hists,
-        &tile_to_cluster,
-        &tile_green_used,
-        &initial_groups,
-    );
-    fill_empty_tile_neighbors(&mut raw_tile_group, grid);
-    let (tile_to_group, num_groups) = compact_group_ids(&raw_tile_group, initial_groups.len())?;
+    let (tile_to_group, groups, groups_exact_bits) = if alive_indices.len() == initial_clusters {
+        // Zero merges occurred: each non-empty tile's own Huffman tree is already optimal for its
+        // histogram, so skip provisional group reassignment and compile directly.
+        drop(clusters);
+        let mut raw_tile_group = tile_origin_group;
+        fill_empty_tile_neighbors(&mut raw_tile_group, grid);
+        let (tile_to_group, num_groups) = compact_group_ids(&raw_tile_group, alive_indices.len())?;
+        let mut groups = Vec::with_capacity(num_groups);
+        let mut groups_exact_bits = 0u64;
+        for (tile_idx, &non_empty) in tile_non_empty.iter().enumerate() {
+            if !non_empty {
+                continue;
+            }
+            debug_assert_eq!(usize::from(tile_to_group[tile_idx]), groups.len());
+            let (trees, group_bits) = tile_hists[tile_idx].build_trees_with_group_cost();
+            groups_exact_bits += group_bits;
+            groups.push(trees);
+        }
+        debug_assert_eq!(groups.len(), num_groups);
+        (tile_to_group, groups, groups_exact_bits)
+    } else {
+        let initial_groups: Vec<ProvisionalGroup> = alive_indices
+            .iter()
+            .map(|&idx| ProvisionalGroup::from_histogram(&clusters[idx].hist))
+            .collect();
 
-    let (groups, groups_exact_bits) = compile_final_groups(
-        &tile_hists,
-        &tile_to_cluster,
-        &tile_green_used,
-        &tile_to_group,
-        num_groups,
-        cache_bits,
-    );
+        // Bound reassignment candidates when many groups survive, keeping the largest groups plus
+        // every tile's own originating group.
+        let candidate_groups: Vec<usize> = if alive_indices.len() <= MAX_REASSIGN_CANDIDATE_GROUPS {
+            (0..alive_indices.len()).collect()
+        } else {
+            let mut ranked: Vec<usize> = (0..alive_indices.len()).collect();
+            ranked.sort_by(|&a, &b| {
+                clusters[alive_indices[b]]
+                    .token_count
+                    .cmp(&clusters[alive_indices[a]].token_count)
+                    .then_with(|| a.cmp(&b))
+            });
+            ranked.truncate(MAX_REASSIGN_CANDIDATE_GROUPS);
+            ranked.sort_unstable();
+            ranked
+        };
+
+        // Free all cluster histograms before reassignment and final compilation.
+        drop(clusters);
+
+        let mut raw_tile_group = assign_tiles_to_groups(
+            &tile_hists,
+            &tile_origin_group,
+            &tile_green_used,
+            &initial_groups,
+            &candidate_groups,
+        );
+        drop(initial_groups);
+        fill_empty_tile_neighbors(&mut raw_tile_group, grid);
+        let (tile_to_group, num_groups) = compact_group_ids(&raw_tile_group, alive_indices.len())?;
+        let (groups, groups_exact_bits) = compile_final_groups(
+            &tile_hists,
+            &tile_non_empty,
+            &tile_green_used,
+            &tile_to_group,
+            num_groups,
+            cache_bits,
+        );
+        (tile_to_group, groups, groups_exact_bits)
+    };
 
     // Pack entropy image per RFC 9649 Section 3.5.3: A = 255, R = id >> 8, G = id & 0xff, B = 0.
     let entropy_image_data: Vec<u32> = tile_to_group
@@ -631,7 +709,7 @@ pub(crate) fn build_meta_huffman_plan(
     ))
 }
 
-fn bin_similar_clusters(clusters: &mut [Cluster]) {
+fn bin_similar_clusters(clusters: &mut [Cluster], merged_into: &mut [usize]) {
     let mut min_bpp = [f64::INFINITY; 3];
     let mut max_bpp = [f64::NEG_INFINITY; 3];
 
@@ -670,8 +748,8 @@ fn bin_similar_clusters(clusters: &mut [Cluster]) {
             let delta = cluster_merge_delta(&clusters[rep], &clusters[idx]);
             if delta < MERGE_PROFIT_MARGIN_BITS {
                 let (lo, hi) = clusters.split_at_mut(idx);
-                lo[rep].merge_from(&hi[0]);
-                hi[0].alive = false;
+                lo[rep].merge_from(&mut hi[0]);
+                merged_into[idx] = rep;
             }
         }
     }
@@ -696,7 +774,11 @@ fn push_merge_candidate(
     }
 }
 
-fn reduce_by_neighbor_strides(clusters: &mut [Cluster], alive: &mut Vec<usize>) {
+fn reduce_by_neighbor_strides(
+    clusters: &mut [Cluster],
+    merged_into: &mut [usize],
+    alive: &mut Vec<usize>,
+) {
     for &stride in &[1usize, 2, 5, 13] {
         let mut pos = 0usize;
         while pos + stride < alive.len() {
@@ -706,8 +788,8 @@ fn reduce_by_neighbor_strides(clusters: &mut [Cluster], alive: &mut Vec<usize>) 
                 let delta = cluster_merge_delta(&clusters[a], &clusters[b]);
                 if delta < MERGE_PROFIT_MARGIN_BITS {
                     let (lo, hi) = clusters.split_at_mut(b);
-                    lo[a].merge_from(&hi[0]);
-                    hi[0].alive = false;
+                    lo[a].merge_from(&mut hi[0]);
+                    merged_into[b] = a;
                 }
             }
             pos += 1;
@@ -745,7 +827,7 @@ fn seed_merge_heap(clusters: &[Cluster], alive: &[usize]) -> BinaryHeap<MergeCan
     heap
 }
 
-fn agglomerative_merge(clusters: &mut [Cluster]) {
+fn agglomerative_merge(clusters: &mut [Cluster], merged_into: &mut [usize]) {
     let mut alive: Vec<usize> = clusters
         .iter()
         .enumerate()
@@ -756,7 +838,7 @@ fn agglomerative_merge(clusters: &mut [Cluster]) {
     }
 
     if alive.len() > EXACT_ALL_PAIRS_LIMIT {
-        reduce_by_neighbor_strides(clusters, &mut alive);
+        reduce_by_neighbor_strides(clusters, merged_into, &mut alive);
     }
 
     let mut heap = seed_merge_heap(clusters, &alive);
@@ -780,8 +862,8 @@ fn agglomerative_merge(clusters: &mut [Cluster]) {
         }
 
         let (lo, hi) = clusters.split_at_mut(b);
-        lo[a].merge_from(&hi[0]);
-        hi[0].alive = false;
+        lo[a].merge_from(&mut hi[0]);
+        merged_into[b] = a;
         active_count -= 1;
 
         if active_count <= 1 {
@@ -1054,7 +1136,8 @@ mod tests {
         );
 
         // Serialize full VP8L frame directly and verify both decoders match bit-for-bit!
-        let mut bw = BitWriter::new();
+        let mut vp8l = Vec::new();
+        let mut bw = BitWriter::new(&mut vp8l, 0);
         bw.write_bits(0x2f, 8);
         bw.write_bits((w - 1) as u64, 14);
         bw.write_bits((h - 1) as u64, 14);
@@ -1062,7 +1145,7 @@ mod tests {
         bw.write_bits(0, 3);
         bw.write_bit(false); // no transforms
         crate::lossless::encoder::write_image_stream_plan(&mut bw, &argb, &plan, w, true);
-        let vp8l = bw.finish();
+        bw.finish();
         let mut webp = Vec::new();
         let padded = vp8l.len() + (vp8l.len() & 1);
         webp.extend_from_slice(b"RIFF");

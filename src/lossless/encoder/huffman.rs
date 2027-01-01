@@ -10,7 +10,7 @@ const MAX_CODE_LENGTH_BITS: u8 = 7;
 // RFC 9649 Section 3.5.2.2: initial `prev_code_len` for code-length RLE symbol 16.
 const DEFAULT_PREV_CODE_LEN: u8 = 8;
 
-pub(crate) fn write_single_symbol_tree(w: &mut BitWriter, symbol: u8) {
+pub(crate) fn write_single_symbol_tree(w: &mut BitWriter<'_>, symbol: u8) {
     // simple = 1, num_symbols - 1 = 0
     w.write_bits(0b01, 2);
     if symbol <= 1 {
@@ -305,7 +305,7 @@ impl HuffmanCode {
         self.header_bits() + payload
     }
 
-    pub(crate) fn write_header(&self, w: &mut BitWriter) {
+    pub(crate) fn write_header(&self, w: &mut BitWriter<'_>) {
         match &self.encoding {
             TreeEncoding::SimpleOne { symbol } => write_single_symbol_tree(w, *symbol),
             TreeEncoding::SimpleTwo { zero, one } => {
@@ -775,11 +775,18 @@ fn tokenize_code_lengths(lengths: &[u8], cfg: RleConfig, out: &mut Vec<ClToken>)
 fn emit_zero_run(mut run: usize, rle17: bool, rle18: bool, out: &mut Vec<ClToken>) {
     while run > 0 {
         if rle18 && run >= 11 {
-            let chunk = run.min(138);
+            let chunk = if run > 138 && !rle17 && run < 138 + 11 {
+                run - 11
+            } else if rle17 && (run == 139 || run == 140) {
+                run - 3
+            } else {
+                run.min(138)
+            };
             out.push(ClToken::repeat_zero_long(chunk));
             run -= chunk;
         } else if rle17 && run >= 3 {
-            let chunk = run.min(10);
+            // Avoid a 2-zero tail (`run == 12` -> `9 + 3` uses 2 RLE17 tokens instead of 3).
+            let chunk = if run == 12 { 9 } else { run.min(10) };
             out.push(ClToken::repeat_zero_short(chunk));
             run -= chunk;
         } else {
@@ -795,7 +802,8 @@ fn emit_nonzero_run(val: u8, mut run: usize, prev_code_len: u8, out: &mut Vec<Cl
         run -= 1;
     }
     while run >= 3 {
-        let chunk = run.min(6);
+        // Avoid a 2-literal tail (`run == 8` -> `5 + 3` uses 2 RLE16 tokens instead of 3).
+        let chunk = if run == 8 { 5 } else { run.min(6) };
         out.push(ClToken::repeat_prev(chunk));
         run -= chunk;
     }
@@ -898,7 +906,7 @@ fn finalize_plan(
     }
 }
 
-fn write_normal_tree_plan(w: &mut BitWriter, plan: &NormalTreePlan) {
+fn write_normal_tree_plan(w: &mut BitWriter<'_>, plan: &NormalTreePlan) {
     // Normal prefix code flag = 0
     w.write_bit(false);
     w.write_bits((plan.num_code_lengths - 4) as u64, 4);
@@ -957,10 +965,11 @@ mod tests {
         };
 
         // 1. Verify exact `header_bits()` boundary against the real production decoder.
-        let mut w = BitWriter::new();
+        let mut header_bytes = Vec::new();
+        let mut w = BitWriter::new(&mut header_bytes, 0);
         tree.write_header(&mut w);
         w.write_bits(u64::from(SENTINEL), 8);
-        let header_bytes = w.finish();
+        w.finish();
         let (_, mut r_hdr) =
             LosslessDecoder::decode_huffman_code_for_test(&header_bytes, freqs.len() as u16)
                 .expect("production decoder rejected header");
@@ -981,14 +990,15 @@ mod tests {
         );
 
         // 2. Encode every active symbol and decode back via the real production decoder.
-        let mut w = BitWriter::new();
+        let mut stream = Vec::new();
+        let mut w = BitWriter::new(&mut stream, 0);
         tree.write_header(&mut w);
         for &sym in &expected_syms {
             let (code, len) = tree.encode(sym);
             w.write_bits(u64::from(code), len);
         }
         w.write_bits(u64::from(SENTINEL), 8);
-        let stream = w.finish();
+        w.finish();
 
         let (dec_tree, mut r) =
             LosslessDecoder::decode_huffman_code_for_test(&stream, freqs.len() as u16)
@@ -1019,13 +1029,14 @@ mod tests {
             .filter_map(|(s, &l)| (l > 0).then_some(s))
             .collect();
 
-        let mut w = BitWriter::new();
+        let mut bytes = Vec::new();
+        let mut w = BitWriter::new(&mut bytes, 0);
         write_normal_tree_plan(&mut w, &plan);
         for &sym in &active {
             w.write_bits(u64::from(codes[sym]), custom_lengths[sym]);
         }
         w.write_bits(u64::from(SENTINEL), 8);
-        let bytes = w.finish();
+        w.finish();
 
         let (dec_tree, mut r) =
             LosslessDecoder::decode_huffman_code_for_test(&bytes, custom_lengths.len() as u16)
@@ -1037,10 +1048,11 @@ mod tests {
         assert_eq!(r.read_bits::<u8>(8).unwrap(), SENTINEL);
 
         // Also check exact header_bits() independently.
-        let mut w = BitWriter::new();
+        let mut hdr = Vec::new();
+        let mut w = BitWriter::new(&mut hdr, 0);
         write_normal_tree_plan(&mut w, &plan);
         w.write_bits(u64::from(SENTINEL), 8);
-        let hdr = w.finish();
+        w.finish();
         let mut r_skip = BitReader::new(Cursor::new(hdr.as_slice()));
         let mut rem = plan.header_bits as usize;
         while rem > 0 {
@@ -1292,7 +1304,8 @@ mod tests {
 
     #[test]
     fn synthetic_vp8l_single_symbol_ge_256_decodes_in_both_decoders() {
-        let mut w = BitWriter::new();
+        let mut vp8l = Vec::new();
+        let mut w = BitWriter::new(&mut vp8l, 0);
         // VP8L header: 8x1, alpha=1, version=0
         w.write_bits(0x2f, 8);
         w.write_bits(7, 14); // width - 1 = 7
@@ -1353,7 +1366,7 @@ mod tests {
         w.write_bits(u64::from(gc1), gl1);
         w.write_bits(u64::from(gc2), gl2);
 
-        let vp8l = w.finish();
+        w.finish();
 
         // Wrap in simple RIFF WEBP container
         let padded_len = vp8l.len() + (vp8l.len() % 2);

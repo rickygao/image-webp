@@ -4,12 +4,13 @@ use crate::lossless::encoder::cost::{slog2_table, x_log2_x_u64, SLOG2_TABLE_SIZE
 use crate::lossless::encoder::lz77::{argb_alpha, argb_blue, argb_green, argb_red, pack_argb};
 use crate::lossless::encoder::ImageView;
 
-use super::{sub_pixels, subsample_size, ChannelFlags, ChannelHistograms, TileRect};
+use super::{sub_pixels, subsample_size, ChannelHistograms, TileRect, WorkingChannels};
 
 #[cfg(test)]
 pub(crate) const NUM_PREDICTOR_MODES: u8 = 14;
 
 const NEIGHBOR_MODE_BONUS_BITS: f64 = 2.0;
+const MAX_PRED_TILE_SIZE: usize = 64;
 
 pub(crate) struct PredictorPlan {
     pub(crate) size_bits: u8,
@@ -160,11 +161,12 @@ impl SparseHist {
 const FAST_PREDICTOR_MODES: [u8; 6] = [0, 1, 2, 7, 11, 12];
 
 /// Selects per-tile Predictor modes (`0..=13`) minimizing combined channel entropy.
-/// When `exact` is `false` and `channels.is_alpha` is `true`, RGB residuals of `alpha == 0` pixels
-/// are treated as `0` (matching [`smooth_transparent_for_predictor`]).
+/// When `exact` is `false` and `channels.has_alpha` is `true`, smoothed transparent pixels are
+/// propagated causally across rows and tile boundaries so mode selection and residual histograms
+/// match [`smooth_transparent_for_predictor`] + [`apply_predictor_in_place`].
 pub(crate) fn select_predictor_modes(
     view: ImageView<'_>,
-    channels: ChannelFlags,
+    channels: WorkingChannels,
     fast_mode: bool,
     exact: bool,
 ) -> PredictorPlan {
@@ -173,7 +175,10 @@ pub(crate) fn select_predictor_modes(
         width,
         height,
     } = view;
-    let ChannelFlags { is_color, is_alpha } = channels;
+    let WorkingChannels {
+        has_chroma,
+        has_alpha,
+    } = channels;
 
     let base_bits = choose_predictor_size_bits(width, height);
     let size_bits = if fast_mode {
@@ -182,28 +187,54 @@ pub(crate) fn select_predictor_modes(
         base_bits
     };
     let tile_size = 1usize << size_bits;
+    debug_assert!(tile_size <= MAX_PRED_TILE_SIZE);
     let block_width = subsample_size(width, size_bits);
     let block_height = subsample_size(height, size_bits);
 
     let mut modes = vec![0u32; block_width * block_height];
     let mut residual_hists = ChannelHistograms::default();
-    let zero_transparent_rgb = is_alpha && !exact;
+    let smooth_transparent = has_alpha && !exact;
 
-    let mut add_border_residual = |orig: u32, pred: u32| {
-        let mut res = sub_pixels(orig, pred);
-        if zero_transparent_rgb && argb_alpha(orig) == 0 {
-            res &= 0xff00_0000;
+    // Rolling band rows for causal transparent smoothing (`2 * width` pixels, allocated only when
+    // `smooth_transparent` is active).
+    let mut prev_band_row = if smooth_transparent {
+        let mut row0 = vec![0u32; width];
+        row0[0] = if argb_alpha(argb[0]) == 0 { 0 } else { argb[0] };
+        residual_hists.add_pixel(sub_pixels(row0[0], 0xff00_0000), has_chroma, has_alpha);
+        for x in 1..width {
+            let p = if argb_alpha(argb[x]) == 0 {
+                row0[x - 1] & 0x00ff_ffff
+            } else {
+                argb[x]
+            };
+            row0[x] = p;
+            residual_hists.add_pixel(sub_pixels(p, row0[x - 1]), has_chroma, has_alpha);
         }
-        residual_hists.add_pixel(res, is_color, is_alpha);
+        row0
+    } else {
+        residual_hists.add_pixel(sub_pixels(argb[0], 0xff00_0000), has_chroma, has_alpha);
+        for x in 1..width {
+            residual_hists.add_pixel(sub_pixels(argb[x], argb[x - 1]), has_chroma, has_alpha);
+        }
+        for y in 1..height {
+            let idx = y * width;
+            residual_hists.add_pixel(
+                sub_pixels(argb[idx], argb[idx - width]),
+                has_chroma,
+                has_alpha,
+            );
+        }
+        Vec::new()
     };
-    add_border_residual(argb[0], 0xff00_0000);
-    for x in 1..width {
-        add_border_residual(argb[x], argb[x - 1]);
-    }
-    for y in 1..height {
-        let idx = y * width;
-        add_border_residual(argb[idx], argb[idx - width]);
-    }
+    let mut next_band_row = if smooth_transparent {
+        vec![0u32; width]
+    } else {
+        Vec::new()
+    };
+    let mut band_col0 = [0u32; MAX_PRED_TILE_SIZE];
+    let mut left_col = [0u32; MAX_PRED_TILE_SIZE];
+    let mut right_col_pair = [[0u32; MAX_PRED_TILE_SIZE]; 2];
+    let mut bottom_row_pair = [[0u32; MAX_PRED_TILE_SIZE]; 2];
 
     let table = slog2_table();
     let mut hist_pair = [
@@ -233,6 +264,24 @@ pub(crate) fn select_predictor_modes(
     for ty in 0..block_height {
         let y_start = (ty * tile_size).max(1);
         let y_end = ((ty + 1) * tile_size).min(height);
+        let band_h = y_end.saturating_sub(y_start);
+
+        if smooth_transparent && band_h > 0 {
+            let mut top_col0 = prev_band_row[0];
+            for (dy, y) in (y_start..y_end).enumerate() {
+                let orig = argb[y * width];
+                let smoothed = if argb_alpha(orig) == 0 {
+                    top_col0 & 0x00ff_ffff
+                } else {
+                    orig
+                };
+                band_col0[dy] = smoothed;
+                residual_hists.add_pixel(sub_pixels(smoothed, top_col0), has_chroma, has_alpha);
+                top_col0 = smoothed;
+            }
+            next_band_row[0] = top_col0;
+            left_col[..band_h].copy_from_slice(&band_col0[..band_h]);
+        }
 
         for tx in 0..block_width {
             let tile = TileRect {
@@ -256,22 +305,37 @@ pub(crate) fn select_predictor_modes(
                 view,
                 tile,
                 channels,
-                zero_transparent_rgb,
             };
             let mut best_mode = 0u8;
             let mut best_gain = f64::NEG_INFINITY;
 
             for &mode in candidate_modes {
                 let tile_hists = &mut hist_pair[cur_slot];
-                dispatch_score_tile_mode(mode, tile_ctx, tile_hists);
+                if smooth_transparent {
+                    let smooth_ctx = SmoothTileBoundary {
+                        top_row: &prev_band_row,
+                        left_col: &left_col,
+                        band_col0: &band_col0,
+                    };
+                    dispatch_score_tile_mode_smoothed(
+                        mode,
+                        tile_ctx,
+                        smooth_ctx,
+                        tile_hists,
+                        &mut right_col_pair[cur_slot],
+                        &mut bottom_row_pair[cur_slot],
+                    );
+                } else {
+                    dispatch_score_tile_mode(mode, tile_ctx, tile_hists);
+                }
 
                 let mut gain =
                     tile_hists[0].combined_entropy_gain(&residual_hists.channels[0], table);
-                if is_color {
+                if has_chroma {
                     gain += tile_hists[1].combined_entropy_gain(&residual_hists.channels[1], table);
                     gain += tile_hists[2].combined_entropy_gain(&residual_hists.channels[2], table);
                 }
-                if is_alpha {
+                if has_alpha {
                     gain += tile_hists[3].combined_entropy_gain(&residual_hists.channels[3], table);
                 }
                 if left_mode == Some(mode) || top_mode == Some(mode) {
@@ -290,15 +354,26 @@ pub(crate) fn select_predictor_modes(
 
             modes[ty * block_width + tx] = pack_argb(255, 0, best_mode, 0);
 
+            if smooth_transparent {
+                let tile_w = tile.x_end - tile.x_start;
+                left_col[..band_h].copy_from_slice(&right_col_pair[best_slot][..band_h]);
+                next_band_row[tile.x_start..tile.x_end]
+                    .copy_from_slice(&bottom_row_pair[best_slot][..tile_w]);
+            }
+
             let best_hists = &mut hist_pair[best_slot];
             best_hists[0].commit_into(&mut residual_hists.channels[0]);
-            if is_color {
+            if has_chroma {
                 best_hists[1].commit_into(&mut residual_hists.channels[1]);
                 best_hists[2].commit_into(&mut residual_hists.channels[2]);
             }
-            if is_alpha {
+            if has_alpha {
                 best_hists[3].commit_into(&mut residual_hists.channels[3]);
             }
+        }
+
+        if smooth_transparent && band_h > 0 {
+            std::mem::swap(&mut prev_band_row, &mut next_band_row);
         }
     }
 
@@ -509,8 +584,14 @@ fn dispatch_apply_row_span_in_place(
 struct TileScoreCtx<'a> {
     view: ImageView<'a>,
     tile: TileRect,
-    channels: ChannelFlags,
-    zero_transparent_rgb: bool,
+    channels: WorkingChannels,
+}
+
+#[derive(Copy, Clone)]
+struct SmoothTileBoundary<'a> {
+    top_row: &'a [u32],
+    left_col: &'a [u32; MAX_PRED_TILE_SIZE],
+    band_col0: &'a [u32; MAX_PRED_TILE_SIZE],
 }
 
 fn dispatch_score_tile_mode(mode: u8, ctx: TileScoreCtx<'_>, hists: &mut [SparseHist; 4]) {
@@ -518,6 +599,31 @@ fn dispatch_score_tile_mode(mode: u8, ctx: TileScoreCtx<'_>, hists: &mut [Sparse
         ($($m:literal),+) => {
             match mode {
                 $($m => score_tile_mode::<$m>(ctx, hists),)+
+                _ => unreachable!(),
+            }
+        };
+    }
+    dispatch!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13);
+}
+
+fn dispatch_score_tile_mode_smoothed(
+    mode: u8,
+    ctx: TileScoreCtx<'_>,
+    boundary: SmoothTileBoundary<'_>,
+    hists: &mut [SparseHist; 4],
+    out_right_col: &mut [u32; MAX_PRED_TILE_SIZE],
+    out_bottom_row: &mut [u32; MAX_PRED_TILE_SIZE],
+) {
+    macro_rules! dispatch {
+        ($($m:literal),+) => {
+            match mode {
+                $($m => score_tile_mode_smoothed::<$m>(
+                    ctx,
+                    boundary,
+                    hists,
+                    out_right_col,
+                    out_bottom_row,
+                ),)+
                 _ => unreachable!(),
             }
         };
@@ -533,7 +639,10 @@ fn score_tile_mode<const MODE: u8>(ctx: TileScoreCtx<'_>, hists: &mut [SparseHis
         y_start,
         y_end,
     } = ctx.tile;
-    let ChannelFlags { is_color, is_alpha } = ctx.channels;
+    let WorkingChannels {
+        has_chroma,
+        has_alpha,
+    } = ctx.channels;
 
     for y in y_start..y_end {
         let row_off = y * width;
@@ -546,21 +655,92 @@ fn score_tile_mode<const MODE: u8>(ctx: TileScoreCtx<'_>, hists: &mut [SparseHis
             // At x == width - 1, `idx - width + 1 == row_off`, matching RFC 9649 & decoder.
             let tr = argb[idx - width + 1];
             let pred = predict_pixel(MODE, l, t, tl, tr);
-            let mut res = sub_pixels(orig, pred);
-            if ctx.zero_transparent_rgb && argb_alpha(orig) == 0 {
-                res &= 0xff00_0000;
-            }
+            let res = sub_pixels(orig, pred);
 
             hists[0].add(argb_green(res));
-            if is_color {
+            if has_chroma {
                 hists[1].add(argb_red(res));
                 hists[2].add(argb_blue(res));
             }
-            if is_alpha {
+            if has_alpha {
                 hists[3].add(argb_alpha(res));
             }
         }
     }
+}
+
+fn score_tile_mode_smoothed<const MODE: u8>(
+    ctx: TileScoreCtx<'_>,
+    boundary: SmoothTileBoundary<'_>,
+    hists: &mut [SparseHist; 4],
+    out_right_col: &mut [u32; MAX_PRED_TILE_SIZE],
+    out_bottom_row: &mut [u32; MAX_PRED_TILE_SIZE],
+) {
+    let ImageView { argb, width, .. } = ctx.view;
+    let TileRect {
+        x_start,
+        x_end,
+        y_start,
+        y_end,
+    } = ctx.tile;
+    let WorkingChannels {
+        has_chroma,
+        has_alpha,
+    } = ctx.channels;
+    let tile_w = x_end - x_start;
+
+    let mut prev_row = [0u32; MAX_PRED_TILE_SIZE];
+    let mut cur_row = [0u32; MAX_PRED_TILE_SIZE];
+    prev_row[..tile_w].copy_from_slice(&boundary.top_row[x_start..x_end]);
+    let mut tl_left_boundary = boundary.top_row[x_start - 1];
+
+    for (dy, y) in (y_start..y_end).enumerate() {
+        let row_off = y * width;
+        let mut cur_left = boundary.left_col[dy];
+        let mut cur_tl = tl_left_boundary;
+
+        for dx in 0..tile_w {
+            let x = x_start + dx;
+            let orig = argb[row_off + x];
+            let t = prev_row[dx];
+            let tr = if dx + 1 < tile_w {
+                prev_row[dx + 1]
+            } else if x + 1 == width {
+                boundary.band_col0[dy]
+            } else if dy == 0 {
+                boundary.top_row[x + 1]
+            } else {
+                argb[(y - 1) * width + x + 1]
+            };
+
+            let pred = predict_pixel(MODE, cur_left, t, cur_tl, tr);
+            let smoothed = if argb_alpha(orig) == 0 {
+                pred & 0x00ff_ffff
+            } else {
+                orig
+            };
+            let res = sub_pixels(smoothed, pred);
+
+            hists[0].add(argb_green(res));
+            if has_chroma {
+                hists[1].add(argb_red(res));
+                hists[2].add(argb_blue(res));
+            }
+            if has_alpha {
+                hists[3].add(argb_alpha(res));
+            }
+
+            cur_row[dx] = smoothed;
+            cur_left = smoothed;
+            cur_tl = t;
+        }
+
+        out_right_col[dy] = cur_row[tile_w - 1];
+        tl_left_boundary = boundary.left_col[dy];
+        std::mem::swap(&mut prev_row, &mut cur_row);
+    }
+
+    out_bottom_row[..tile_w].copy_from_slice(&prev_row[..tile_w]);
 }
 
 #[cfg(test)]
@@ -685,9 +865,9 @@ mod tests {
             // 2. Test mixed multi-tile selected modes and verify residual_hists + A=255 carrier.
             let plan = select_predictor_modes(
                 ImageView::new(&orig, width, height),
-                ChannelFlags {
-                    is_color: true,
-                    is_alpha: true,
+                WorkingChannels {
+                    has_chroma: true,
+                    has_alpha: true,
                 },
                 false,
                 true,

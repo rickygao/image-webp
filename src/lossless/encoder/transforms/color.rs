@@ -85,7 +85,8 @@ pub(crate) fn select_cross_color_multipliers(
     // whereas a constant non-zero channel can still supply useful per-tile offsets.
     let g_zero = baseline_hists.is_all_zero(0);
     let r_zero = baseline_hists.is_all_zero(1);
-    if g_zero && r_zero {
+    let b_zero = baseline_hists.is_all_zero(2);
+    if g_zero && (r_zero || b_zero) {
         return None;
     }
     let baseline_bits = baseline_rb_bits as f64;
@@ -119,9 +120,23 @@ pub(crate) fn select_cross_color_multipliers(
             let left_m = (tx > 0).then(|| data[ty * block_width + tx - 1]);
             let top_m = (ty > 0).then(|| data[(ty - 1) * block_width + tx]);
 
-            let (g2r_ols, g2b_ols, r2b_ols) = estimate_tile_multipliers_ols(view, tile);
+            let TileOlsEstimate {
+                g2r: g2r_ols,
+                g2b: g2b_ols,
+                r2b: r2b_ols,
+                green_all_zero: tile_g_zero,
+                red_all_zero: tile_r_zero,
+            } = estimate_tile_multipliers_ols(view, tile);
 
             let g2r = if g_zero {
+                0
+            } else if tile_g_zero {
+                for y in tile.y_start..tile.y_end {
+                    let row = &argb[y * width + tile.x_start..y * width + tile.x_end];
+                    for &p in row {
+                        accum_r[usize::from(argb_red(p))] += 1;
+                    }
+                }
                 0
             } else {
                 let red_ctx = RedTileCtx {
@@ -139,26 +154,43 @@ pub(crate) fn select_cross_color_multipliers(
                 m
             };
 
-            let blue_ctx = BlueTileCtx {
-                view,
-                tile,
-                accum_b: &accum_b,
-                neighbors: NeighborMultipliers {
-                    left: left_m.map(|p| (argb_green(p) as i8, argb_red(p) as i8)),
-                    top: top_m.map(|p| (argb_green(p) as i8, argb_red(p) as i8)),
-                },
-                table,
+            let (g2b, r2b) = if b_zero {
+                (0, 0)
+            } else {
+                let search_g = !g_zero && !tile_g_zero;
+                let search_r = !r_zero && !tile_r_zero;
+                if !search_g && !search_r {
+                    for y in tile.y_start..tile.y_end {
+                        let row = &argb[y * width + tile.x_start..y * width + tile.x_end];
+                        for &p in row {
+                            accum_b[usize::from(argb_blue(p))] += 1;
+                        }
+                    }
+                    (0, 0)
+                } else {
+                    let blue_ctx = BlueTileCtx {
+                        view,
+                        tile,
+                        accum_b: &accum_b,
+                        neighbors: NeighborMultipliers {
+                            left: left_m.map(|p| (argb_green(p) as i8, argb_red(p) as i8)),
+                            top: top_m.map(|p| (argb_green(p) as i8, argb_red(p) as i8)),
+                        },
+                        table,
+                    };
+                    let pair = blue_ctx.search(
+                        (
+                            if search_g { g2b_ols } else { 0 },
+                            if search_r { r2b_ols } else { 0 },
+                        ),
+                        (search_g, search_r),
+                        &mut best_hist,
+                        &mut cand_hist,
+                    );
+                    best_hist.commit_into(&mut accum_b);
+                    pair
+                }
             };
-            let (g2b, r2b) = blue_ctx.search(
-                (
-                    if g_zero { 0 } else { g2b_ols },
-                    if r_zero { 0 } else { r2b_ols },
-                ),
-                (!g_zero, !r_zero),
-                &mut best_hist,
-                &mut cand_hist,
-            );
-            best_hist.commit_into(&mut accum_b);
 
             if g2r != 0 || g2b != 0 || r2b != 0 {
                 any_nonzero = true;
@@ -177,7 +209,12 @@ pub(crate) fn select_cross_color_multipliers(
     } else {
         HuffmanCode::build(&accum_r).total_bits(&accum_r)
     };
-    let transformed_bits = (r_bits + HuffmanCode::build(&accum_b).total_bits(&accum_b)) as f64;
+    let b_bits = if b_zero {
+        HuffmanCode::build(&baseline_hists.channels[2]).total_bits(&baseline_hists.channels[2])
+    } else {
+        HuffmanCode::build(&accum_b).total_bits(&accum_b)
+    };
+    let transformed_bits = (r_bits + b_bits) as f64;
     let subimage_cost = estimate_color_subimage_bits(&data);
     if transformed_bits + subimage_cost >= baseline_bits {
         return None;
@@ -241,7 +278,15 @@ fn estimate_color_subimage_bits(data: &[u32]) -> f64 {
         + population_cost(&b_hist)
 }
 
-fn estimate_tile_multipliers_ols(view: ImageView<'_>, tile: TileRect) -> (i8, i8, i8) {
+struct TileOlsEstimate {
+    g2r: i8,
+    g2b: i8,
+    r2b: i8,
+    green_all_zero: bool,
+    red_all_zero: bool,
+}
+
+fn estimate_tile_multipliers_ols(view: ImageView<'_>, tile: TileRect) -> TileOlsEstimate {
     let mut sum_gg = 0i64;
     let mut sum_rr = 0i64;
     let mut sum_gr = 0i64;
@@ -286,7 +331,13 @@ fn estimate_tile_multipliers_ols(view: ImageView<'_>, tile: TileRect) -> (i8, i8
         (0, 0)
     };
 
-    (g2r, g2b, r2b)
+    TileOlsEstimate {
+        g2r,
+        g2b,
+        r2b,
+        green_all_zero: sum_gg == 0,
+        red_all_zero: sum_rr == 0,
+    }
 }
 
 struct RedTileCtx<'a> {
@@ -321,9 +372,15 @@ impl RedTileCtx<'_> {
         let mut best_m = 0i8;
         let mut best_gain = self.score(0, best_hist);
 
-        for hint in [Some(ols_g2r), self.neighbors.left, self.neighbors.top]
-            .into_iter()
-            .flatten()
+        for hint in [
+            Some(ols_g2r),
+            Some(32),
+            Some(-32),
+            self.neighbors.left,
+            self.neighbors.top,
+        ]
+        .into_iter()
+        .flatten()
         {
             if hint != best_m {
                 let g = self.score(hint, cand_hist);
@@ -412,6 +469,10 @@ impl BlueTileCtx<'_> {
             Some(mask_pair(ols_pair)),
             search_g.then_some((ols_pair.0, 0)),
             search_r.then_some((0, ols_pair.1)),
+            search_g.then_some((32, 0)),
+            search_g.then_some((-32, 0)),
+            search_r.then_some((0, 32)),
+            search_r.then_some((0, -32)),
             self.neighbors.left.map(mask_pair),
             self.neighbors.top.map(mask_pair),
         ];
@@ -618,5 +679,53 @@ mod tests {
             &argb_to_rgba(&plan.data),
         );
         assert_eq!(decoded, argb_to_rgba(&orig));
+    }
+
+    #[test]
+    fn cross_color_recovers_unit_slope_plus_minus_32_despite_ols_outliers() {
+        let width = 64usize;
+        let height = 64usize;
+        for &target_g2r in &[32i8, -32i8] {
+            let mut orig = Vec::with_capacity(width * height);
+            for i in 0..width * height {
+                let g = (((i * 19 + 5) & 0x3f) as i8).wrapping_sub(32);
+                // Inject ~10% extreme opposite-sign outliers so OLS drifts > 15 away from +-32,
+                // verifying explicit +-32 seeds still recover the exact unit-slope multiplier.
+                let r = if i % 10 == 0 {
+                    if g >= 0 {
+                        -120i8 as u8
+                    } else {
+                        120u8
+                    }
+                } else if target_g2r == 32 {
+                    g as u8
+                } else {
+                    (g as u8).wrapping_neg()
+                };
+                orig.push(pack_argb(255, r, g as u8, 0));
+            }
+            let hists = ChannelHistograms::from_argb(&orig, true, false);
+            let plan = select_cross_color_multipliers(ImageView::new(&orig, width, height), &hists)
+                .expect("unit-slope +-32 relation must trigger cross-color");
+            assert!(
+                plan.data.iter().all(|&p| argb_blue(p) as i8 == target_g2r),
+                "expected g2r={target_g2r} on all tiles, got {:?}",
+                plan.data
+                    .iter()
+                    .map(|&p| argb_blue(p) as i8)
+                    .collect::<Vec<_>>()
+            );
+
+            let mut work = orig.clone();
+            apply_cross_color_in_place(&mut work, width, height, plan.size_bits, &plan.data);
+            let mut decoded = argb_to_rgba(&work);
+            decode_color_transform(
+                &mut decoded,
+                width as u16,
+                plan.size_bits,
+                &argb_to_rgba(&plan.data),
+            );
+            assert_eq!(decoded, argb_to_rgba(&orig));
+        }
     }
 }

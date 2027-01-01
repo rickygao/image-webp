@@ -1,4 +1,3 @@
-use std::io::Write;
 use std::num::NonZeroU8;
 
 use crate::{ColorType, EncodingError};
@@ -25,7 +24,7 @@ use lz77::{
 use stream_plan::{
     stream_tokens_with_cache, BestStreamPlan, EmittedToken, EntropyCoding, HuffmanTreeGroup,
 };
-use transforms::{select_best_transform_plan, write_transforms, FramePixels};
+use transforms::{select_best_transform_plan, write_transforms};
 
 #[derive(Copy, Clone)]
 pub(crate) struct ImageView<'a> {
@@ -152,7 +151,7 @@ impl Default for EncoderParams {
 
 #[cfg(test)]
 pub(crate) fn encode_image_stream(
-    w: &mut BitWriter,
+    w: &mut BitWriter<'_>,
     argb: &[u32],
     width: usize,
     height: usize,
@@ -165,7 +164,7 @@ pub(crate) fn encode_image_stream(
 }
 
 fn write_emitted_token(
-    w: &mut BitWriter,
+    w: &mut BitWriter<'_>,
     group: &HuffmanTreeGroup,
     width: usize,
     tok: EmittedToken,
@@ -208,7 +207,7 @@ fn write_emitted_token(
 }
 
 pub(crate) fn write_image_stream_plan(
-    w: &mut BitWriter,
+    w: &mut BitWriter<'_>,
     argb: &[u32],
     plan: &BestStreamPlan,
     width: usize,
@@ -296,7 +295,7 @@ pub(crate) fn write_image_stream_plan(
     }
 }
 
-fn write_vp8l_header(w: &mut BitWriter, width: u32, height: u32, is_alpha: bool) {
+fn write_vp8l_header(w: &mut BitWriter<'_>, width: u32, height: u32, is_alpha: bool) {
     w.write_bits(0x2f, 8);
     w.write_bits(u64::from(width) - 1, 14);
     w.write_bits(u64::from(height) - 1, 14);
@@ -350,8 +349,8 @@ fn detect_uniform_pixel(data: &[u8], color: ColorType, exact: bool) -> Option<u3
 /// # Panics
 ///
 /// Panics if the image data is not of the indicated dimensions.
-pub(crate) fn encode_frame_lossless<W: Write>(
-    writer: W,
+pub(crate) fn encode_frame_lossless(
+    out: &mut Vec<u8>,
     data: &[u8],
     width: u32,
     height: u32,
@@ -360,7 +359,7 @@ pub(crate) fn encode_frame_lossless<W: Write>(
     implicit_dimensions: bool,
 ) -> Result<(), EncodingError> {
     encode_frame_lossless_with_config(
-        writer,
+        out,
         data,
         width,
         height,
@@ -370,8 +369,8 @@ pub(crate) fn encode_frame_lossless<W: Write>(
     )
 }
 
-pub(crate) fn encode_frame_lossless_with_config<W: Write>(
-    mut writer: W,
+pub(crate) fn encode_frame_lossless_with_config(
+    out: &mut Vec<u8>,
     data: &[u8],
     width: u32,
     height: u32,
@@ -400,21 +399,17 @@ pub(crate) fn encode_frame_lossless_with_config<W: Write>(
     if let Some(uniform_argb) = detect_uniform_pixel(data, color, config.exact) {
         let uniform_plan = BestStreamPlan::uniform(uniform_argb, true);
         let total_bytes = header_bytes + (1 + uniform_plan.exact_stream_bits).div_ceil(8) as usize;
-        let mut w = BitWriter::with_capacity(total_bytes);
+        let final_len = out.len() + total_bytes;
+        // Reserve one extra byte for RIFF even-length padding when the chunk length is odd.
+        out.reserve_exact(total_bytes + (final_len & 1));
+        let mut w = BitWriter::new(out, total_bytes);
         if !implicit_dimensions {
             write_vp8l_header(&mut w, width, height, is_alpha);
         }
         write_transforms(&mut w, &[]);
-        write_image_stream_plan(
-            &mut w,
-            FramePixels::Uniform.as_slice(),
-            &uniform_plan,
-            width as usize,
-            true,
-        );
-        let bytes = w.finish();
-        debug_assert_eq!(bytes.len(), total_bytes);
-        writer.write_all(&bytes)?;
+        write_image_stream_plan(&mut w, &[], &uniform_plan, width as usize, true);
+        w.finish();
+        debug_assert_eq!(out.len(), final_len);
         return Ok(());
     }
 
@@ -436,21 +431,16 @@ pub(crate) fn encode_frame_lossless_with_config<W: Write>(
 
     let plan = select_best_transform_plan(pixels, width as usize, height as usize, color, config);
     let total_bytes = header_bytes + plan.total_bits.div_ceil(8) as usize;
-    let mut w = BitWriter::with_capacity(total_bytes);
+    let final_len = out.len() + total_bytes;
+    out.reserve_exact(total_bytes + (final_len & 1));
+    let mut w = BitWriter::new(out, total_bytes);
     if !implicit_dimensions {
         write_vp8l_header(&mut w, width, height, is_alpha);
     }
     write_transforms(&mut w, &plan.transforms);
-    write_image_stream_plan(
-        &mut w,
-        plan.pixels.as_slice(),
-        &plan.main_plan,
-        plan.width,
-        true,
-    );
-    let bytes = w.finish();
-    debug_assert_eq!(bytes.len(), total_bytes);
-    writer.write_all(&bytes)?;
+    write_image_stream_plan(&mut w, &plan.pixels, &plan.main_plan, plan.width, true);
+    w.finish();
+    debug_assert_eq!(out.len(), final_len);
     Ok(())
 }
 
@@ -538,11 +528,13 @@ mod tests {
         height: u32,
         plan: &BestStreamPlan,
     ) -> Vec<u8> {
-        let mut w = BitWriter::new();
+        let mut vp8l = Vec::new();
+        let mut w = BitWriter::new(&mut vp8l, 0);
         write_vp8l_header(&mut w, width, height, true);
         w.write_bit(false); // no transforms
         write_image_stream_plan(&mut w, argb, plan, width as usize, true);
-        wrap_vp8l_in_riff(&w.finish())
+        w.finish();
+        wrap_vp8l_in_riff(&vp8l)
     }
 
     fn make_zero_leading_test_argb(width: usize, height: usize) -> Vec<u32> {
@@ -815,7 +807,8 @@ mod tests {
             }
         }
 
-        let mut w = BitWriter::new();
+        let mut vp8l = Vec::new();
+        let mut w = BitWriter::new(&mut vp8l, 0);
         write_vp8l_header(&mut w, width as u32, height as u32, true);
 
         // Transform present (1), type = 0 (predictor, 2 bits), size_bits - 2 = 0 (3 bits)
@@ -828,7 +821,8 @@ mod tests {
         w.write_bit(false);
         // Main ARGB image stream
         encode_image_stream(&mut w, &residuals, width, height, true, 4);
-        let webp = wrap_vp8l_in_riff(&w.finish());
+        w.finish();
+        let webp = wrap_vp8l_in_riff(&vp8l);
         assert_dual_decode_rgba(&webp, width as u32, height as u32, &expected_argb);
     }
 

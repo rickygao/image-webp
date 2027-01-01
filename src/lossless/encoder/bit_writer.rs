@@ -1,20 +1,16 @@
 //! LSB-first bitstream writer for VP8L lossless encoding.
 
-pub(crate) struct BitWriter {
-    out: Vec<u8>,
+pub(crate) struct BitWriter<'a> {
+    out: &'a mut Vec<u8>,
     buffer: u64,
     nbits: u8,
 }
 
-impl BitWriter {
-    #[cfg(test)]
-    pub(crate) fn new() -> Self {
-        Self::with_capacity(0)
-    }
-
-    pub(crate) fn with_capacity(bytes: usize) -> Self {
+impl<'a> BitWriter<'a> {
+    pub(crate) fn new(out: &'a mut Vec<u8>, additional_bytes: usize) -> Self {
+        out.reserve_exact(additional_bytes);
         Self {
-            out: Vec::with_capacity(bytes),
+            out,
             buffer: 0,
             nbits: 0,
         }
@@ -40,13 +36,12 @@ impl BitWriter {
         debug_assert!(self.nbits < 64);
     }
 
-    pub(crate) fn finish(mut self) -> Vec<u8> {
+    pub(crate) fn finish(self) {
         if self.nbits > 0 {
             let num_bytes = usize::from(self.nbits.div_ceil(8));
             let bytes = self.buffer.to_le_bytes();
             self.out.extend_from_slice(&bytes[..num_bytes]);
         }
-        self.out
     }
 }
 
@@ -73,11 +68,12 @@ mod tests {
             (0b11, 2),
         ];
 
-        let mut w = BitWriter::with_capacity(14);
+        let mut bytes = Vec::new();
+        let mut w = BitWriter::new(&mut bytes, 14);
         for &(val, nbits) in cases {
             w.write_bits(val, nbits);
         }
-        let bytes = w.finish();
+        w.finish();
         assert_eq!(bytes.len(), 14);
 
         let mut r = BitReader::new(Cursor::new(bytes));
@@ -92,12 +88,13 @@ mod tests {
 
     #[test]
     fn write_64_bits_aligned_and_unaligned() {
-        let mut w = BitWriter::new();
+        let mut bytes = Vec::new();
+        let mut w = BitWriter::new(&mut bytes, 0);
         w.write_bits(0x0123_4567_89ab_cdef, 64);
         w.write_bits(0b101, 3);
         w.write_bits(0xfedc_ba98_7654_3210, 64);
         w.write_bits(0b1111_1, 5);
-        let bytes = w.finish();
+        w.finish();
 
         assert_eq!(bytes.len(), 17);
         let mut r = BitReader::new(Cursor::new(bytes));
@@ -113,19 +110,22 @@ mod tests {
 
     #[test]
     fn finish_pads_partial_byte_with_zeros() {
-        let mut w = BitWriter::new();
+        let mut bytes = Vec::new();
+        let mut w = BitWriter::new(&mut bytes, 0);
         w.write_bits(0b101, 3);
-        assert_eq!(w.finish(), vec![0b0000_0101]);
+        w.finish();
+        assert_eq!(bytes, vec![0b0000_0101]);
     }
 
     #[test]
     fn write_63_bits_then_64_bits() {
-        let mut w = BitWriter::new();
+        let mut bytes = Vec::new();
+        let mut w = BitWriter::new(&mut bytes, 0);
         let v1 = (1u64 << 63) - 1;
         let v2 = 0xa5a5_5a5a_f0f0_0f0fu64;
         w.write_bits(v1, 63);
         w.write_bits(v2, 64);
-        let bytes = w.finish();
+        w.finish();
 
         assert_eq!(bytes.len(), 16);
         let mut r = BitReader::new(Cursor::new(bytes));

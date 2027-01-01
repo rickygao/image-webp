@@ -835,39 +835,71 @@ fn roundtrip_lossy_alpha_chunk_dual_decoder() {
         assert_eq!(lw_alpha, expected_alpha, "libwebp ALPH mismatch on {label}");
     }
 
-    // Verify ALPH respects `lossless_preset` while staying bit-exact across Fastest vs Best.
-    let mut fastest_lossy = EncoderParams::lossless(LosslessPreset::Fastest);
-    fastest_lossy.use_lossy = true;
-    let mut best_lossy = EncoderParams::lossless(LosslessPreset::Best);
-    best_lossy.use_lossy = true;
+    // Verify ALPH chunk payload matches a standalone L8 lossless encode (minus 5-byte VP8L header)
+    // across Fastest, Balanced, and Best while keeping exact alpha roundtrips in both decoders.
+    fn extract_riff_chunk<'a>(webp: &'a [u8], fourcc: &[u8; 4]) -> &'a [u8] {
+        assert_eq!(&webp[0..4], b"RIFF");
+        assert_eq!(&webp[8..12], b"WEBP");
+        let mut off = 12usize;
+        while off + 8 <= webp.len() {
+            let tag = &webp[off..off + 4];
+            let len = u32::from_le_bytes(webp[off + 4..off + 8].try_into().unwrap()) as usize;
+            let payload = &webp[off + 8..off + 8 + len];
+            if tag == fourcc {
+                return payload;
+            }
+            off += 8 + len + (len & 1);
+        }
+        panic!("chunk {fourcc:?} not found");
+    }
 
-    let mut out_fast = Vec::new();
-    let mut enc_fast = WebPEncoder::new(&mut out_fast);
-    enc_fast.set_params(fastest_lossy);
-    enc_fast
-        .encode(&rgba, width, height, ColorType::Rgba8)
-        .unwrap();
+    let mut alph_sizes = Vec::new();
+    for preset in [
+        LosslessPreset::Fastest,
+        LosslessPreset::Balanced,
+        LosslessPreset::Best,
+    ] {
+        let mut lossy_params = EncoderParams::lossless(preset);
+        lossy_params.use_lossy = true;
+        lossy_params.exact = false; // ALPH must still force exact = true
 
-    let mut out_best = Vec::new();
-    let mut enc_best = WebPEncoder::new(&mut out_best);
-    enc_best.set_params(best_lossy);
-    enc_best
-        .encode(&rgba, width, height, ColorType::Rgba8)
-        .unwrap();
+        let mut lossy_out = Vec::new();
+        let mut enc_lossy = WebPEncoder::new(&mut lossy_out);
+        enc_lossy.set_params(lossy_params);
+        enc_lossy
+            .encode(&rgba, width, height, ColorType::Rgba8)
+            .unwrap();
 
-    assert!(
-        out_best.len() <= out_fast.len(),
-        "Best ALPH ({} B) must not be larger than Fastest ALPH ({} B)",
-        out_best.len(),
-        out_fast.len()
-    );
-    for out in [&out_fast, &out_best] {
-        let lw = webp::Decoder::new(out)
+        let alph_chunk = extract_riff_chunk(&lossy_out, b"ALPH");
+        assert_eq!(alph_chunk[0], 0x01, "expected lossless ALPH header byte");
+        let alph_vp8l_body = &alph_chunk[1..];
+        alph_sizes.push(alph_vp8l_body.len());
+
+        let mut standalone_out = Vec::new();
+        let mut enc_l8 = WebPEncoder::new(&mut standalone_out);
+        enc_l8.set_params(EncoderParams::lossless(preset));
+        enc_l8
+            .encode(&expected_alpha, width, height, ColorType::L8)
+            .unwrap();
+        let standalone_vp8l = extract_riff_chunk(&standalone_out, b"VP8L");
+        assert_eq!(
+            alph_vp8l_body,
+            &standalone_vp8l[5..],
+            "ALPH payload must match standalone L8 VP8L stream (minus 5-byte header) for {preset:?}"
+        );
+
+        let lw = webp::Decoder::new(&lossy_out)
             .decode()
             .expect("libwebp decode failed on ALPH preset");
         let lw_alpha: Vec<u8> = lw.chunks_exact(4).map(|p| p[3]).collect();
         assert_eq!(lw_alpha, expected_alpha);
     }
+    assert!(
+        alph_sizes[2] <= alph_sizes[0],
+        "Best ALPH ({} B) must not be larger than Fastest ALPH ({} B)",
+        alph_sizes[2],
+        alph_sizes[0]
+    );
 }
 
 fn libwebp_lossless_config(z_level: u8, exact: bool) -> webp::WebPConfig {

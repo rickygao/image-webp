@@ -7,8 +7,8 @@ use super::cost::{extra_bits_cost, population_cost, prefix_encode};
 use super::huffman::HuffmanCode;
 use super::lz77::{
     argb_alpha, argb_blue, argb_green, argb_red, distance_to_plane_code, find_box_lz77_refs_into,
-    find_lz77_refs_into, BackwardRefs, RefToken, SlidingHashChain, TokenSource,
-    MAX_SPECULATIVE_TOKENS, NUM_DISTANCE_CODES, NUM_GREEN_AND_LENGTH_CODES,
+    find_lz77_refs_into, is_cacheable_single_copy, BackwardRefs, RefToken, SlidingHashChain,
+    TokenSource, MAX_SPECULATIVE_TOKENS, NUM_DISTANCE_CODES, NUM_GREEN_AND_LENGTH_CODES,
 };
 use super::meta_huffman::{build_meta_huffman_plan, MetaHuffmanPlan};
 use super::optimal_dp::{optimal_dp_parse_into, CostModel, DpConfig};
@@ -47,7 +47,7 @@ impl HuffmanTreeGroup {
             && self.alpha.is_single_literal()
     }
 
-    pub(crate) fn write_headers(&self, w: &mut BitWriter) {
+    pub(crate) fn write_headers(&self, w: &mut BitWriter<'_>) {
         self.green.write_header(w);
         self.red.write_header(w);
         self.blue.write_header(w);
@@ -87,6 +87,20 @@ impl HistogramSet {
         self.blue = src.blue;
         self.alpha = src.alpha;
         self.dist = src.dist;
+    }
+
+    pub(crate) fn add_from(&mut self, other: &HistogramSet, green_used: usize) {
+        for i in 0..green_used {
+            self.green[i] += other.green[i];
+        }
+        for i in 0..256 {
+            self.red[i] += other.red[i];
+            self.blue[i] += other.blue[i];
+            self.alpha[i] += other.alpha[i];
+        }
+        for i in 0..NUM_DISTANCE_CODES {
+            self.dist[i] += other.dist[i];
+        }
     }
 
     pub(crate) fn add_literal(&mut self, argb: u32) {
@@ -204,7 +218,7 @@ pub(crate) fn stream_tokens_with_cache(
         RefToken::Copy { len: 1, dist } => {
             let pixel = argb[pos];
             let pc = distance_to_plane_code(width, dist as usize);
-            if pc > 4 {
+            if is_cacheable_single_copy(pc) {
                 if let Some(idx) = cache.lookup_or_insert(pixel) {
                     emit(EmittedToken::CacheIdx(idx));
                     pos += 1;
@@ -268,7 +282,7 @@ impl<'a> CacheProbeState<'a> {
             |tok| match tok {
                 EmittedToken::Copy { len, .. } if len >= 2 => {}
                 EmittedToken::Copy { len: 1, dist }
-                    if distance_to_plane_code(width, dist as usize) <= 4 => {}
+                    if !is_cacheable_single_copy(distance_to_plane_code(width, dist as usize)) => {}
                 EmittedToken::CacheIdx(idx) => {
                     hits += 1;
                     hist.green[NUM_GREEN_AND_LENGTH_CODES + usize::from(idx)] += 1;
@@ -312,6 +326,14 @@ pub(crate) fn choose_best_color_cache(
     max_cache_bits: u8,
 ) -> (u8, HuffmanTreeGroup, u64) {
     let max_bits = max_cache_bits.min(MAX_COLOR_CACHE_BITS);
+    if max_bits == 0 {
+        let mut base_hist = HistogramSet::new(0);
+        stream_tokens_with_cache(argb, tokens, 0, width, None, |tok| {
+            base_hist.add_emitted(tok, width);
+        });
+        let (trees, exact_bits) = base_hist.build_trees_with_exact_cost(0);
+        return (0, trees, exact_bits);
+    }
 
     let mut base_hist = HistogramSet::new(0);
     let mut long_copy_hist = HistogramSet::new(0);
@@ -330,10 +352,10 @@ pub(crate) fn choose_best_color_cache(
         RefToken::Copy { len: 1, dist } => {
             let emitted = EmittedToken::Copy { len: 1, dist };
             base_hist.add_emitted(emitted, width);
-            if distance_to_plane_code(width, dist as usize) <= 4 {
-                long_copy_hist.add_emitted(emitted, width);
-            } else {
+            if is_cacheable_single_copy(distance_to_plane_code(width, dist as usize)) {
                 single_pixel_tokens += 1;
+            } else {
+                long_copy_hist.add_emitted(emitted, width);
             }
             pos += 1;
         }
@@ -349,7 +371,7 @@ pub(crate) fn choose_best_color_cache(
     let (mut best_trees, mut best_exact_bits) = base_hist.build_trees_with_exact_cost(0);
     let mut best_bits = 0u8;
 
-    if max_bits == 0 || single_pixel_tokens < 4 {
+    if single_pixel_tokens < 4 {
         return (0, best_trees, best_exact_bits);
     }
 
@@ -679,6 +701,8 @@ pub(crate) fn select_greedy_stream_plan(
         && argb.len() >= 4
         && find_box_lz77_refs_into(argb, width, hard_token_cap, &mut scratch_refs)
         && !best_tokens.eq_refs(argb, &scratch_refs)
+        && (matches!(best_tokens, TokenSource::Rle)
+            || !TokenSource::Rle.eq_refs(argb, &scratch_refs))
     {
         let cand_tokens = TokenSource::Explicit(std::mem::take(&mut scratch_refs));
         let (cb, trees, bits) =

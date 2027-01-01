@@ -11,8 +11,8 @@ pub(crate) const NUM_DISTANCE_CODES: usize = 40;
 pub(crate) const NUM_GREEN_AND_LENGTH_CODES: usize = 256 + 24;
 pub(crate) const DEFAULT_WINDOW_BITS: u32 = 20;
 
-const HASH_BITS: u32 = 16;
-const HASH_SIZE: usize = 1 << HASH_BITS;
+const MIN_HASH_BITS: u32 = 8;
+const MAX_HASH_BITS: u32 = 16;
 const HASH_SENTINEL: u32 = u32::MAX;
 
 #[cfg(test)]
@@ -310,10 +310,17 @@ impl TokenSource {
     }
 }
 
+/// RFC 9649 1-pixel copies with `plane_code <= 4` carry 0 extra distance bits and stay copies
+/// even when the pixel is in the color cache; wider 1-pixel copies yield to color-cache hits.
+pub(crate) const fn is_cacheable_single_copy(plane_code: u32) -> bool {
+    plane_code > 4
+}
+
 /// Window-bounded 2-pixel multiplicative hash chain (`prev` capped at `1 << 20` entries).
 pub(crate) struct SlidingHashChain {
     head: Vec<u32>,
     prev: Vec<u32>,
+    hash_shift: u32,
     ring_mask: usize,
     max_window: usize,
     inserted_up_to: usize,
@@ -325,9 +332,14 @@ pub(crate) struct DpChainQuery<'a> {
     pub(crate) max_len: usize,
     pub(crate) width: usize,
     pub(crate) max_chain: usize,
+    pub(crate) direct_dists: &'a [usize],
     pub(crate) best_len: usize,
+    pub(crate) min_dc_len: usize,
+    pub(crate) min_dc: f32,
+    pub(crate) min_2d_dc: f32,
     pub(crate) far_len: usize,
     pub(crate) far_dist_cost: f32,
+    pub(crate) plane_code_2d_cost: &'a [f32; 121],
     pub(crate) dist_sym_cost: &'a [f32; NUM_DISTANCE_CODES],
     pub(crate) min_dist_cost_from_sym: &'a [f32; NUM_DISTANCE_CODES],
 }
@@ -348,9 +360,15 @@ impl SlidingHashChain {
             // live in-window `prev` entry.
             MAX_WINDOW_SIZE.min(ring_len - 4)
         };
+        let hash_bits = if argb_len <= 1 {
+            MIN_HASH_BITS
+        } else {
+            (argb_len.next_power_of_two().ilog2() + 1).clamp(MIN_HASH_BITS, MAX_HASH_BITS)
+        };
         Self {
-            head: vec![HASH_SENTINEL; HASH_SIZE],
+            head: vec![HASH_SENTINEL; 1usize << hash_bits],
             prev: vec![HASH_SENTINEL; ring_len],
+            hash_shift: 32 - hash_bits,
             ring_mask: ring_len - 1,
             max_window,
             inserted_up_to: 0,
@@ -358,14 +376,17 @@ impl SlidingHashChain {
     }
 
     pub(crate) fn reset(&mut self) {
-        self.head.fill(HASH_SENTINEL);
-        self.inserted_up_to = 0;
+        if self.inserted_up_to > 0 {
+            self.head.fill(HASH_SENTINEL);
+            self.inserted_up_to = 0;
+        }
     }
 
     pub(crate) fn advance_to(&mut self, argb: &[u32], limit: usize) {
         let n = argb.len();
         let target = limit.min(n.saturating_sub(1));
         let ring_mask = self.ring_mask;
+        let hash_shift = self.hash_shift;
 
         while self.inserted_up_to < target {
             let i = self.inserted_up_to;
@@ -377,7 +398,7 @@ impl SlidingHashChain {
             if i >= 1 && p0 == p1 && p0 == argb[i - 1] && i + 2 < n && p0 == argb[i + 2] {
                 continue;
             }
-            let h = hash_pair(p0, p1);
+            let h = hash_pair(p0, p1, hash_shift);
             self.prev[i & ring_mask] = self.head[h];
             self.head[h] = i as u32;
         }
@@ -447,7 +468,7 @@ impl SlidingHashChain {
         if max_len >= 2 {
             let p0 = argb[pos];
             let p1 = argb[pos + 1];
-            let h = hash_pair(p0, p1);
+            let h = hash_pair(p0, p1, self.hash_shift);
             let mut cur = self.head[h];
             let mut steps = 0usize;
             let mut chain_budget = max_chain;
@@ -525,11 +546,10 @@ impl SlidingHashChain {
         }
     }
 
-    /// Enumerates hash-chain `(match_len, dist)` candidates at `query.pos` for TraceBack Optimal DP
-    /// (`self.inserted_up_to <= query.pos`), using real group distance costs (`dist_sym_cost` and
-    /// suffix-min `min_dist_cost_from_sym`) so pruning never drops a farther distance with a
-    /// cheaper Huffman code.
-    pub(crate) fn for_each_dp_chain_match<F: FnMut(usize, usize)>(
+    /// Enumerates hash-chain `(match_len, dist, dist_cost)` candidates at `query.pos` for
+    /// TraceBack Optimal DP (`self.inserted_up_to <= query.pos`), skipping `direct_dists` and
+    /// applying Pareto-exact endpoint rejection for both near and far matches.
+    pub(crate) fn for_each_dp_chain_match<F: FnMut(usize, usize, f32)>(
         &self,
         argb: &[u32],
         query: DpChainQuery<'_>,
@@ -541,9 +561,14 @@ impl SlidingHashChain {
             max_len,
             width,
             max_chain,
+            direct_dists,
             best_len,
+            mut min_dc_len,
+            mut min_dc,
+            min_2d_dc,
             far_len,
             far_dist_cost,
+            plane_code_2d_cost,
             dist_sym_cost,
             min_dist_cost_from_sym,
         } = query;
@@ -561,11 +586,13 @@ impl SlidingHashChain {
 
         let mut best_far_len = far_len.max(1);
         let mut best_far_dc = far_dist_cost;
+        let mut best_near_len = min_dc_len;
+        let mut best_near_dc = min_dc;
         let mut best_overall_len = best_len;
 
         let p0 = argb[pos];
         let p1 = argb[pos + 1];
-        let h = hash_pair(p0, p1);
+        let h = hash_pair(p0, p1, self.hash_shift);
         let mut cur = self.head[h];
         let mut steps = 0usize;
         let mut chain_budget = max_chain;
@@ -589,7 +616,7 @@ impl SlidingHashChain {
             steps += 1;
             cur = self.prev[cand & ring_mask];
 
-            if argb[cand] != p0 || argb[cand + 1] != p1 {
+            if direct_dists.contains(&dist) || argb[cand] != p0 || argb[cand + 1] != p1 {
                 continue;
             }
 
@@ -599,55 +626,97 @@ impl SlidingHashChain {
                 let sym_idx = usize::from(sym);
                 let dc = dist_sym_cost[sym_idx];
 
+                let mut dom_len = 0usize;
                 if dc >= best_far_dc {
-                    if best_far_len >= max_len {
-                        if min_dist_cost_from_sym[sym_idx] >= best_far_dc {
-                            break;
-                        }
-                        continue;
-                    }
-                    if argb[cand + best_far_len] != argb[pos + best_far_len] {
-                        continue;
-                    }
-                    let len = extent_cache.match_len_from_2(argb, cand, pos, max_len);
-                    if len > best_far_len {
-                        best_far_len = len;
-                        best_far_dc = dc;
-                        if len > best_overall_len {
-                            best_overall_len = len;
-                        }
-                        emit(len, dist);
-                        if (len >= GOOD_ENOUGH_MATCH_LEN || len == max_len)
-                            && min_dist_cost_from_sym[sym_idx] >= best_far_dc
-                        {
-                            break;
-                        }
-                        if best_overall_len >= 24 {
-                            chain_budget = chain_budget.min((max_chain / 2).max(8));
-                        }
-                    }
-                } else {
-                    let len = extent_cache.match_len_from_2(argb, cand, pos, max_len);
-                    if len >= best_far_len {
-                        best_far_len = len;
-                        best_far_dc = dc;
-                    }
-                    if len > best_overall_len {
-                        best_overall_len = len;
-                    }
-                    emit(len, dist);
-                    if (len >= GOOD_ENOUGH_MATCH_LEN || len == max_len)
-                        && min_dist_cost_from_sym[sym_idx] >= best_far_dc
-                    {
+                    dom_len = dom_len.max(best_far_len);
+                }
+                if dc >= min_dc {
+                    dom_len = dom_len.max(min_dc_len);
+                }
+                if dom_len >= max_len {
+                    if dc >= best_far_dc && min_dist_cost_from_sym[sym_idx] >= best_far_dc {
                         break;
                     }
+                    continue;
                 }
-            } else {
+                if dom_len >= 2 && argb[cand + dom_len] != argb[pos + dom_len] {
+                    continue;
+                }
+
                 let len = extent_cache.match_len_from_2(argb, cand, pos, max_len);
+                if len <= dom_len {
+                    continue;
+                }
+                if len > best_far_len || (len == best_far_len && dc < best_far_dc) {
+                    best_far_len = len;
+                    best_far_dc = dc;
+                }
+                if dc < min_dc || (dc == min_dc && len > min_dc_len) {
+                    min_dc = dc;
+                    min_dc_len = len;
+                }
                 if len > best_overall_len {
                     best_overall_len = len;
                 }
-                emit(len, dist);
+                emit(len, dist, dc);
+                if (len >= GOOD_ENOUGH_MATCH_LEN || len == max_len)
+                    && min_dist_cost_from_sym[sym_idx] >= best_far_dc
+                {
+                    break;
+                }
+                if best_overall_len >= 24 {
+                    chain_budget = chain_budget.min((max_chain / 2).max(8));
+                }
+            } else {
+                // Fast pre-division reject: when an already-seen match has `min_dc <= min_2d_dc`,
+                // no 2D offset can beat its distance cost, so any surviving match must exceed
+                // `min_dc_len` in length.
+                if min_dc <= min_2d_dc {
+                    if min_dc_len >= max_len {
+                        continue;
+                    }
+                    if min_dc_len >= 2 && argb[cand + min_dc_len] != argb[pos + min_dc_len] {
+                        continue;
+                    }
+                }
+                let pc = distance_to_plane_code(width, dist);
+                let dc = if pc <= 120 {
+                    plane_code_2d_cost[pc as usize]
+                } else {
+                    let (sym, _, _) = super::cost::prefix_encode(pc);
+                    dist_sym_cost[usize::from(sym)]
+                };
+
+                let mut dom_len = 0usize;
+                if dc >= min_dc {
+                    dom_len = dom_len.max(min_dc_len);
+                }
+                if dc >= best_near_dc {
+                    dom_len = dom_len.max(best_near_len);
+                }
+                if dom_len >= max_len {
+                    continue;
+                }
+                if dom_len >= 2 && argb[cand + dom_len] != argb[pos + dom_len] {
+                    continue;
+                }
+
+                let len = extent_cache.match_len_from_2(argb, cand, pos, max_len);
+                if len <= dom_len {
+                    continue;
+                }
+                if dc < min_dc || (dc == min_dc && len > min_dc_len) {
+                    min_dc = dc;
+                    min_dc_len = len;
+                }
+                if len > best_near_len || (len == best_near_len && dc < best_near_dc) {
+                    best_near_len = len;
+                    best_near_dc = dc;
+                }
+                if len > best_overall_len {
+                    best_overall_len = len;
+                }
+                emit(len, dist, dc);
                 if len >= GOOD_ENOUGH_MATCH_LEN || len == max_len {
                     break;
                 }
@@ -720,11 +789,13 @@ pub(crate) fn extend_match_end(
     end - pos
 }
 
-const fn hash_pair(p0: u32, p1: u32) -> usize {
-    let h = p0
-        .wrapping_mul(0x9e37_79b1)
-        .wrapping_add(p1.wrapping_mul(0x85eb_ca77));
-    ((h ^ (h >> 16)) >> (32 - HASH_BITS)) as usize
+/// Mixes two packed ARGB pixels so variation in any single channel (including high-byte alpha)
+/// avalanches cleanly across all `32 - hash_shift` output bits.
+const fn hash_pair(p0: u32, p1: u32, hash_shift: u32) -> usize {
+    let mut h = p0.wrapping_mul(0x9e37_79b1) ^ p1.rotate_left(16).wrapping_mul(0x85eb_ca77);
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x27d4_eb2d);
+    (h >> hash_shift) as usize
 }
 
 fn match_len(argb: &[u32], a: usize, b: usize, max_len: usize) -> usize {
@@ -1139,5 +1210,67 @@ mod tests {
         run_chain.advance_to(&run_argb, query_pos);
         let m = run_chain.find_best_match(&run_argb, query_pos, 64, STANDARD_MAX_CHAIN);
         assert_eq!(m, Some((5, (query_pos - 4998) as u32)));
+    }
+
+    #[test]
+    fn hash_pair_disperses_single_channels_and_finds_periodic_alpha_only_matches() {
+        // Every single-channel 2-pixel space (A-only, R-only, G-only, B-only) must disperse across
+        // well over half of the 65,536 16-bit buckets (ideal 1 - 1/e ~= 41,426).
+        for shift in [0u32, 8, 16, 24] {
+            let mut seen = vec![false; 1 << 16];
+            let mut distinct = 0usize;
+            for a in 0..=255u32 {
+                for b in 0..=255u32 {
+                    let p0 = 0x0012_3456 & !(0xffu32 << shift) | (a << shift);
+                    let p1 = 0x0012_3456 & !(0xffu32 << shift) | (b << shift);
+                    let bucket = hash_pair(p0, p1, 16);
+                    if !seen[bucket] {
+                        seen[bucket] = true;
+                        distinct += 1;
+                    }
+                }
+            }
+            assert!(
+                distinct > 35_000,
+                "single-channel shift={shift} collapsed to only {distinct}/65536 buckets"
+            );
+        }
+
+        // Small streams allocate compact head tables; large streams scale up to 65,536 buckets.
+        assert_eq!(SlidingHashChain::new(64).head.len(), 1 << MIN_HASH_BITS);
+        assert_eq!(SlidingHashChain::new(65_536).head.len(), 1 << MAX_HASH_BITS);
+
+        // Periodic constant-RGB, varying-alpha stream with period 64 (beyond direct 2D offsets).
+        let period = 64usize;
+        let width = 128usize;
+        let argb: Vec<u32> = (0..1024usize)
+            .map(|i| {
+                let a = ((i % period).wrapping_mul(37).wrapping_add(11) & 0xff) as u8;
+                pack_argb(a, 120, 120, 120)
+            })
+            .collect();
+        let mut chain = SlidingHashChain::new(argb.len());
+        let mut refs = BackwardRefs::default();
+        assert!(find_lz77_refs_into(
+            &argb,
+            width,
+            &mut chain,
+            STANDARD_MAX_CHAIN,
+            MAX_SPECULATIVE_TOKENS,
+            &mut refs,
+        ));
+        assert_eq!(decode_refs_raw(&argb, &refs), argb);
+        let copied_pixels: usize = refs
+            .tokens
+            .iter()
+            .filter_map(|t| match *t {
+                RefToken::Copy { len, dist } if dist == period as u32 => Some(usize::from(len)),
+                _ => None,
+            })
+            .sum();
+        assert!(
+            copied_pixels >= 800,
+            "expected periodic alpha-only LZ77 copies at dist={period}, got only {copied_pixels} px"
+        );
     }
 }
