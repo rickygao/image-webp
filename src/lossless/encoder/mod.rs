@@ -364,7 +364,7 @@ mod tests {
     use super::color_cache::MAX_COLOR_CACHE_BITS;
     use super::lz77::{
         find_lz77_refs_into, find_rle_refs_into, BackwardRefs, RefToken, SlidingHashChain,
-        TokenSource, BOX_MAX_CHAIN, STANDARD_MAX_CHAIN,
+        TokenSource, BOX_MAX_CHAIN, MAX_SPECULATIVE_LZ77_TOKENS, STANDARD_MAX_CHAIN,
     };
     use super::stream_plan::{select_best_stream_plan, HistogramSet};
     use super::*;
@@ -502,15 +502,16 @@ mod tests {
         let argb = make_zero_leading_test_argb(width, height);
         let mut chain = SlidingHashChain::new(argb.len());
         let mut base_refs = BackwardRefs::default();
-        find_lz77_refs_into(
+        assert!(find_lz77_refs_into(
             &argb,
             width,
             &mut chain,
             true,
             STANDARD_MAX_CHAIN,
             false,
+            MAX_SPECULATIVE_LZ77_TOKENS,
             &mut base_refs,
-        );
+        ));
 
         for cache_bits in 1..=MAX_COLOR_CACHE_BITS {
             // Confirm pixel 0 (0x0000_0000) is NEVER emitted as a cache lookup.
@@ -549,25 +550,27 @@ mod tests {
         let mut rle = BackwardRefs::default();
         find_rle_refs_into(&argb, &mut rle);
         let mut lz77 = BackwardRefs::default();
-        find_lz77_refs_into(
+        assert!(find_lz77_refs_into(
             &argb,
             width,
             &mut chain,
             true,
             STANDARD_MAX_CHAIN,
             false,
+            MAX_SPECULATIVE_LZ77_TOKENS,
             &mut lz77,
-        );
+        ));
         let mut box_refs = BackwardRefs::default();
-        find_lz77_refs_into(
+        assert!(find_lz77_refs_into(
             &argb,
             width,
             &mut chain,
             true,
             BOX_MAX_CHAIN,
             true,
+            MAX_SPECULATIVE_LZ77_TOKENS,
             &mut box_refs,
-        );
+        ));
 
         for refs in [&rle, &lz77, &box_refs] {
             for cache_bits in [0u8, 6u8] {

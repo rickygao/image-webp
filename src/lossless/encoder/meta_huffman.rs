@@ -434,6 +434,7 @@ pub(crate) fn build_meta_huffman_plan(
     width: usize,
     height: usize,
     cache_bits: u8,
+    max_subimage_cache_bits: u8,
     single_exact_bits: u64,
     explicit_bits: Option<u8>,
     max_tiles: usize,
@@ -581,7 +582,7 @@ pub(crate) fn build_meta_huffman_plan(
     let entropy_image_plan = select_subimage_stream_plan(
         &entropy_image_data,
         block_width,
-        ENTROPY_SUBIMAGE_CACHE_BITS,
+        ENTROPY_SUBIMAGE_CACHE_BITS.min(max_subimage_cache_bits),
     );
 
     let cache_header_bits = 1 + if cache_bits > 0 { 4 } else { 0 };

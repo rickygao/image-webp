@@ -834,6 +834,40 @@ fn roundtrip_lossy_alpha_chunk_dual_decoder() {
         let lw_alpha: Vec<u8> = libwebp_img.chunks_exact(4).map(|p| p[3]).collect();
         assert_eq!(lw_alpha, expected_alpha, "libwebp ALPH mismatch on {label}");
     }
+
+    // Verify ALPH respects `lossless_preset` while staying bit-exact across Fastest vs Best.
+    let mut fastest_lossy = EncoderParams::lossless(LosslessPreset::Fastest);
+    fastest_lossy.use_lossy = true;
+    let mut best_lossy = EncoderParams::lossless(LosslessPreset::Best);
+    best_lossy.use_lossy = true;
+
+    let mut out_fast = Vec::new();
+    let mut enc_fast = WebPEncoder::new(&mut out_fast);
+    enc_fast.set_params(fastest_lossy);
+    enc_fast
+        .encode(&rgba, width, height, ColorType::Rgba8)
+        .unwrap();
+
+    let mut out_best = Vec::new();
+    let mut enc_best = WebPEncoder::new(&mut out_best);
+    enc_best.set_params(best_lossy);
+    enc_best
+        .encode(&rgba, width, height, ColorType::Rgba8)
+        .unwrap();
+
+    assert!(
+        out_best.len() <= out_fast.len(),
+        "Best ALPH ({} B) must not be larger than Fastest ALPH ({} B)",
+        out_best.len(),
+        out_fast.len()
+    );
+    for out in [&out_fast, &out_best] {
+        let lw = webp::Decoder::new(out)
+            .decode()
+            .expect("libwebp decode failed on ALPH preset");
+        let lw_alpha: Vec<u8> = lw.chunks_exact(4).map(|p| p[3]).collect();
+        assert_eq!(lw_alpha, expected_alpha);
+    }
 }
 
 fn libwebp_lossless_config(z_level: u8, exact: bool) -> webp::WebPConfig {
@@ -969,9 +1003,7 @@ impl ClassStats {
     }
 }
 
-#[test]
-#[ignore = "run in release mode: cargo test --release --test encode_lossless benchmark_lossless_vs_libwebp -- --ignored --nocapture"]
-fn benchmark_lossless_vs_libwebp() {
+fn benchmark_corpus() -> Vec<TestImage> {
     let ref_entries = [
         ("gallery1/1.png", ImageClass::Photo),
         ("gallery1/2.png", ImageClass::Photo),
@@ -1013,6 +1045,13 @@ fn benchmark_lossless_vs_libwebp() {
         .collect();
     corpus.extend(synthetic_images());
     corpus.extend(extended_benchmark_images());
+    corpus
+}
+
+#[test]
+#[ignore = "run in release mode: cargo test --release --test encode_lossless benchmark_lossless_vs_libwebp -- --ignored --nocapture"]
+fn benchmark_lossless_vs_libwebp() {
+    let corpus = benchmark_corpus();
 
     let skip_z9 = std::env::var("WEBP_BENCH_FAST").is_ok();
     let libwebp_configs = [
@@ -1298,47 +1337,7 @@ fn benchmark_lossless_vs_libwebp() {
 #[test]
 #[ignore = "run in release mode: cargo test --release --test encode_lossless benchmark_5tier_presets_vs_libwebp -- --ignored --nocapture"]
 fn benchmark_5tier_presets_vs_libwebp() {
-    let ref_entries = [
-        ("gallery1/1.png", ImageClass::Photo),
-        ("gallery1/2.png", ImageClass::Photo),
-        ("gallery1/3.png", ImageClass::Photo),
-        ("gallery1/4.png", ImageClass::Photo),
-        ("gallery1/5.png", ImageClass::Photo),
-        ("gallery2/1_webp_ll.png", ImageClass::Graphics),
-        ("gallery2/2_webp_ll.png", ImageClass::Graphics),
-        ("gallery2/3_webp_ll.png", ImageClass::Graphics),
-        ("gallery2/4_webp_ll.png", ImageClass::Graphics),
-        ("gallery2/5_webp_ll.png", ImageClass::Graphics),
-        ("gallery2/1_webp_a.png", ImageClass::Alpha),
-        ("gallery2/2_webp_a.png", ImageClass::Alpha),
-        ("gallery2/3_webp_a.png", ImageClass::Alpha),
-        ("gallery2/4_webp_a.png", ImageClass::Alpha),
-        ("gallery2/5_webp_a.png", ImageClass::Alpha),
-        ("regression/color_index.png", ImageClass::Graphics),
-        ("regression/dark.png", ImageClass::SyntheticEdge),
-        (
-            "regression/lossless_indexed_1bit_palette.png",
-            ImageClass::Graphics,
-        ),
-        (
-            "regression/lossless_indexed_2bit_palette.png",
-            ImageClass::Graphics,
-        ),
-        (
-            "regression/lossless_indexed_4bit_palette.png",
-            ImageClass::Graphics,
-        ),
-        ("regression/tiny.png", ImageClass::SyntheticEdge),
-        ("animated/dispose_background-6.png", ImageClass::Graphics),
-        ("animated/random_lossless-1.png", ImageClass::SyntheticEdge),
-    ];
-
-    let mut corpus: Vec<TestImage> = ref_entries
-        .iter()
-        .map(|&(p, class)| load_reference_png(p, class))
-        .collect();
-    corpus.extend(synthetic_images());
-    corpus.extend(extended_benchmark_images());
+    let corpus = benchmark_corpus();
 
     let mut high_nx = EncoderParams::lossless(LosslessPreset::High);
     high_nx.exact = false;
@@ -1482,22 +1481,27 @@ fn benchmark_5tier_presets_vs_libwebp() {
     print_strat_row("Phase1-36", &p1);
     print_strat_row("ALL-40", &all);
 
-    let (lw0_b, lw0_t) = sum_lw(&all, 0);
-    let (lw2_b, lw2_t) = sum_lw(&all, 1);
-    let (lw4_b, lw4_t) = sum_lw(&all, 2);
-    let (lw6_b, lw6_t) = sum_lw(&all, 3);
-    let (lw6nx_b, lw6nx_t) = sum_lw(&all, 5);
+    let (lw0_b, _) = sum_lw(&all, 0);
+    let (lw2_b, _) = sum_lw(&all, 1);
+    let (lw4_b, _) = sum_lw(&all, 2);
+    let (lw6_b, _) = sum_lw(&all, 3);
+    let (lw9_b, _) = sum_lw(&all, 4);
+    let (lw6nx_b, _) = sum_lw(&all, 5);
+    let (lw9nx_b, _) = sum_lw(&all, 6);
 
     println!("\nALL-40 5-Tier Pareto Ladder ({total_mp:.2} MP):");
     for (p, &(name, _)) in our_tiers.iter().enumerate() {
         let (b, ms) = sum_our(&all, p);
-        let ref_z6 = if name.ends_with("(nx)") {
-            lw6nx_b
+        let is_nx = name.ends_with("(nx)");
+        let ref_z6 = if is_nx { lw6nx_b } else { lw6_b };
+        let ref_z9 = if is_nx { lw9nx_b } else { lw9_b };
+        let z9_col = if ref_z9 > 0 {
+            format!(" z9={:.4}x", b as f64 / ref_z9 as f64)
         } else {
-            lw6_b
+            String::new()
         };
         println!(
-            "- {:<10}: {:>9} B | {:>7.1} ms ({:>5.1} MP/s) | vs z0={:.4}x z2={:.4}x z4={:.4}x z6={:.4}x",
+            "- {:<10}: {:>9} B | {:>7.1} ms ({:>5.1} MP/s) | vs z0={:.4}x z2={:.4}x z4={:.4}x z6={:.4}x{z9_col}",
             name,
             b,
             ms,
@@ -1508,16 +1512,14 @@ fn benchmark_5tier_presets_vs_libwebp() {
             b as f64 / ref_z6 as f64,
         );
     }
-    for (name, b, ms) in [
-        ("lw z0(ex)", lw0_b, lw0_t),
-        ("lw z2(ex)", lw2_b, lw2_t),
-        ("lw z4(ex)", lw4_b, lw4_t),
-        ("lw z6(ex)", lw6_b, lw6_t),
-        ("lw z6(nx)", lw6nx_b, lw6nx_t),
-    ] {
+    for (j, &(label, _, _)) in lw_tiers.iter().enumerate() {
+        let (b, ms) = sum_lw(&all, j);
+        if b == 0 {
+            continue;
+        }
         println!(
-            "- {:<10}: {:>9} B | {:>7.1} ms ({:>5.1} MP/s)",
-            name,
+            "- lw {:<7}: {:>9} B | {:>7.1} ms ({:>5.1} MP/s)",
+            label,
             b,
             ms,
             ClassStats::mp_per_sec(total_pixels, ms),

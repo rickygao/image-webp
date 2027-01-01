@@ -8,11 +8,11 @@ use super::cost::{extra_bits_cost, population_cost, prefix_encode};
 use super::huffman::HuffmanCode;
 use super::lz77::{
     argb_alpha, argb_blue, argb_green, argb_red, distance_to_plane_code, find_lz77_refs_into,
-    BackwardRefs, RefToken, SlidingHashChain, TokenSource, BOX_MAX_CHAIN, NUM_DISTANCE_CODES,
-    NUM_GREEN_AND_LENGTH_CODES,
+    BackwardRefs, RefToken, SlidingHashChain, TokenSource, BOX_MAX_CHAIN,
+    MAX_SPECULATIVE_LZ77_TOKENS, NUM_DISTANCE_CODES, NUM_GREEN_AND_LENGTH_CODES,
 };
 use super::meta_huffman::{build_meta_huffman_plan, MetaHuffmanPlan};
-use super::optimal_dp::{optimal_dp_parse_into, CachedDpMatches, CostModel};
+use super::optimal_dp::{optimal_dp_parse_into, CostModel};
 
 /// A concrete stream token yielded during histogram accumulation or bitstream emission.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -557,6 +557,7 @@ fn try_meta_huffman(
         width,
         height,
         single_cb,
+        config.max_cache_bits,
         win_bits,
         config.meta_huffman_bits,
         config.meta_huffman_max_tiles,
@@ -582,6 +583,7 @@ fn try_meta_huffman(
                 width,
                 height,
                 cb,
+                config.max_cache_bits,
                 win_bits,
                 config.meta_huffman_bits,
                 config.meta_huffman_max_tiles,
@@ -632,6 +634,7 @@ fn evaluate_tokens_at_fixed_cache(
             width,
             height,
             cache_bits,
+            config.max_cache_bits,
             single_exact_bits,
             config.meta_huffman_bits,
             config.meta_huffman_max_tiles,
@@ -730,17 +733,20 @@ pub(crate) fn select_greedy_stream_plan(
 
     if let Some(chain_ref) = chain.as_mut() {
         if config.lz77_chain_depth > 0 {
+            let hard_token_cap = argb.len().min(MAX_SPECULATIVE_LZ77_TOKENS);
+
             // Candidate 2: Standard lazy LZ77.
-            find_lz77_refs_into(
+            if find_lz77_refs_into(
                 argb,
                 width,
                 chain_ref,
                 use_distance_map,
                 config.lz77_chain_depth,
                 false,
+                hard_token_cap,
                 &mut scratch_refs,
-            );
-            if !best_tokens.eq_refs(argb, &scratch_refs) {
+            ) && !best_tokens.eq_refs(argb, &scratch_refs)
+            {
                 let cand_tokens = TokenSource::Explicit(std::mem::take(&mut scratch_refs));
                 let (cb, trees, bits) = choose_best_color_cache(
                     argb,
@@ -765,16 +771,17 @@ pub(crate) fn select_greedy_stream_plan(
             // Candidate 3: Box local-2D neighborhood mode (`plane_code <= 32`).
             if use_distance_map && config.use_box_lz77 && argb.len() >= 4 {
                 let box_chain = config.lz77_chain_depth.min(BOX_MAX_CHAIN);
-                find_lz77_refs_into(
+                if find_lz77_refs_into(
                     argb,
                     width,
                     chain_ref,
                     true,
                     box_chain,
                     true,
+                    hard_token_cap,
                     &mut scratch_refs,
-                );
-                if !best_tokens.eq_refs(argb, &scratch_refs) {
+                ) && !best_tokens.eq_refs(argb, &scratch_refs)
+                {
                     let cand_tokens = TokenSource::Explicit(std::mem::take(&mut scratch_refs));
                     let (cb, trees, bits) = choose_best_color_cache(
                         argb,
@@ -806,8 +813,110 @@ pub(crate) fn select_greedy_stream_plan(
     (plan, chain)
 }
 
-/// Stage 2: refines a greedy [`BestStreamPlan`] with optional Meta-Huffman spatial clustering and
-/// iterative TraceBack Optimal DP, reusing `chain` without reallocating or re-running greedy LZ77.
+/// Stage 2a: upgrades a single-group [`BestStreamPlan`] to Meta-Huffman spatial coding when
+/// profitable.
+pub(crate) fn apply_meta_huffman(
+    argb: &[u32],
+    width: usize,
+    height: usize,
+    is_argb_img: bool,
+    config: EncodeConfig,
+    mut plan: BestStreamPlan,
+) -> BestStreamPlan {
+    if matches!(plan.tokens, TokenSource::Uniform) || !is_argb_img || !config.use_meta_huffman {
+        return plan;
+    }
+    if let EntropyCoding::Single(trees) = plan.coding {
+        let (cb, coding, bits) = try_meta_huffman(
+            argb,
+            &plan.tokens,
+            width,
+            height,
+            plan.cache_bits,
+            trees,
+            plan.exact_stream_bits,
+            config,
+        );
+        plan.cache_bits = cb;
+        plan.coding = coding;
+        plan.exact_stream_bits = bits;
+    }
+    plan
+}
+
+/// Stage 2b: runs iterative TraceBack Optimal DP on an existing (already Meta-Huffman-evaluated)
+/// [`BestStreamPlan`], reusing `chain` without repeating an earlier Meta-Huffman pass.
+pub(crate) fn apply_optimal_dp(
+    argb: &[u32],
+    width: usize,
+    height: usize,
+    is_argb_img: bool,
+    config: EncodeConfig,
+    mut plan: BestStreamPlan,
+    mut chain: Option<SlidingHashChain>,
+) -> BestStreamPlan {
+    if matches!(plan.tokens, TokenSource::Uniform)
+        || config.dp_iterations == 0
+        || config.dp_chain_depth == 0
+        || argb.len() < 2
+    {
+        return plan;
+    }
+
+    let use_distance_map = is_argb_img;
+    let chain_ref = chain.get_or_insert_with(|| SlidingHashChain::new(argb.len()));
+    let mut scratch_refs = BackwardRefs::default();
+    let recheck_cache = config.dp_iterations > 1;
+    let use_box_dp = use_distance_map && plan.box_preferred;
+
+    for iter in 0..config.dp_iterations {
+        let cost_model = CostModel::from_coding(&plan.coding, plan.cache_bits);
+        optimal_dp_parse_into(
+            argb,
+            width,
+            use_distance_map,
+            use_box_dp,
+            plan.cache_bits,
+            &cost_model,
+            config.dp_chain_depth,
+            chain_ref,
+            &mut scratch_refs,
+        );
+        if plan.tokens.eq_refs(argb, &scratch_refs) {
+            break;
+        }
+        let cand_tokens = TokenSource::Explicit(std::mem::take(&mut scratch_refs));
+        let (new_cb, new_coding, new_bits) = if recheck_cache && iter == 0 {
+            evaluate_tokens_with_entropy(argb, &cand_tokens, width, height, is_argb_img, config)
+        } else {
+            evaluate_tokens_at_fixed_cache(
+                argb,
+                &cand_tokens,
+                width,
+                height,
+                is_argb_img,
+                plan.cache_bits,
+                config,
+            )
+        };
+        if new_bits < plan.exact_stream_bits {
+            plan.exact_stream_bits = new_bits;
+            plan.cache_bits = new_cb;
+            plan.coding = new_coding;
+            let prev = std::mem::replace(&mut plan.tokens, cand_tokens);
+            if let TokenSource::Explicit(refs) = prev {
+                scratch_refs = refs;
+            }
+        } else {
+            break;
+        }
+    }
+
+    plan
+}
+
+/// Stage 2: refines a greedy [`BestStreamPlan`] with Meta-Huffman spatial clustering followed by
+/// iterative TraceBack Optimal DP.
 pub(crate) fn refine_stream_plan(
     argb: &[u32],
     width: usize,
@@ -815,94 +924,10 @@ pub(crate) fn refine_stream_plan(
     is_argb_img: bool,
     config: EncodeConfig,
     initial: BestStreamPlan,
-    mut chain: Option<SlidingHashChain>,
+    chain: Option<SlidingHashChain>,
 ) -> BestStreamPlan {
-    if matches!(initial.tokens, TokenSource::Uniform) {
-        return initial;
-    }
-    let use_distance_map = is_argb_img;
-    let box_preferred = initial.box_preferred;
-    let mut best_tokens = initial.tokens;
-    let mut best_cache_bits = initial.cache_bits;
-    let mut exact_stream_bits = initial.exact_stream_bits;
-    let mut coding = match initial.coding {
-        EntropyCoding::Single(trees) if is_argb_img && config.use_meta_huffman => {
-            let (cb, c, bits) = try_meta_huffman(
-                argb,
-                &best_tokens,
-                width,
-                height,
-                best_cache_bits,
-                trees,
-                exact_stream_bits,
-                config,
-            );
-            best_cache_bits = cb;
-            exact_stream_bits = bits;
-            c
-        }
-        other => other,
-    };
-
-    if config.dp_iterations > 0 && config.dp_chain_depth > 0 && argb.len() >= 2 {
-        let chain_ref = chain.get_or_insert_with(|| SlidingHashChain::new(argb.len()));
-        let mut scratch_refs = BackwardRefs::default();
-        let recheck_cache = config.dp_iterations > 1;
-        let mut dp_cache: Option<CachedDpMatches> = None;
-        let use_box_dp = use_distance_map && box_preferred;
-
-        for iter in 0..config.dp_iterations {
-            let cost_model = CostModel::from_coding(&coding, best_cache_bits);
-            optimal_dp_parse_into(
-                argb,
-                width,
-                use_distance_map,
-                use_box_dp,
-                best_cache_bits,
-                &cost_model,
-                config.dp_chain_depth,
-                chain_ref,
-                recheck_cache.then_some(&mut dp_cache),
-                &mut scratch_refs,
-            );
-            if best_tokens.eq_refs(argb, &scratch_refs) {
-                break;
-            }
-            let cand_tokens = TokenSource::Explicit(std::mem::take(&mut scratch_refs));
-            let (new_cb, new_coding, new_bits) = if recheck_cache && iter == 0 {
-                evaluate_tokens_with_entropy(argb, &cand_tokens, width, height, is_argb_img, config)
-            } else {
-                evaluate_tokens_at_fixed_cache(
-                    argb,
-                    &cand_tokens,
-                    width,
-                    height,
-                    is_argb_img,
-                    best_cache_bits,
-                    config,
-                )
-            };
-            if new_bits < exact_stream_bits {
-                exact_stream_bits = new_bits;
-                best_cache_bits = new_cb;
-                coding = new_coding;
-                let prev = std::mem::replace(&mut best_tokens, cand_tokens);
-                if let TokenSource::Explicit(refs) = prev {
-                    scratch_refs = refs;
-                }
-            } else {
-                break;
-            }
-        }
-    }
-
-    BestStreamPlan {
-        tokens: best_tokens,
-        cache_bits: best_cache_bits,
-        coding,
-        box_preferred,
-        exact_stream_bits,
-    }
+    let with_meta = apply_meta_huffman(argb, width, height, is_argb_img, config, initial);
+    apply_optimal_dp(argb, width, height, is_argb_img, config, with_meta, chain)
 }
 
 /// Evaluates greedy RLE/LZ77/Box + Color Cache followed by Meta-Huffman and Optimal DP refinement.
@@ -1024,15 +1049,16 @@ mod tests {
 
         let mut chain = SlidingHashChain::new(argb.len());
         let mut lz77 = BackwardRefs::default();
-        find_lz77_refs_into(
+        assert!(find_lz77_refs_into(
             &argb,
             width,
             &mut chain,
             true,
             STANDARD_MAX_CHAIN,
             false,
+            MAX_SPECULATIVE_LZ77_TOKENS,
             &mut lz77,
-        );
+        ));
         let lz77_src = TokenSource::Explicit(lz77);
         assert_eq!(
             decode_stream_with_cache(&argb, &lz77_src, 0, width, true).0,
@@ -1040,15 +1066,16 @@ mod tests {
         );
 
         let mut box_refs = BackwardRefs::default();
-        find_lz77_refs_into(
+        assert!(find_lz77_refs_into(
             &argb,
             width,
             &mut chain,
             true,
             BOX_MAX_CHAIN,
             true,
+            MAX_SPECULATIVE_LZ77_TOKENS,
             &mut box_refs,
-        );
+        ));
         assert_eq!(
             decode_stream_with_cache(&argb, &TokenSource::Explicit(box_refs), 0, width, true).0,
             argb

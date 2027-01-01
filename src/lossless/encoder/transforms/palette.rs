@@ -45,10 +45,7 @@ const fn palette_hash(argb: u32) -> usize {
 
 /// Scans `argb` for unique colors, returning `None` immediately upon seeing more than
 /// `max_colors` unique colors (`max_colors <= 256`).
-///
-/// Uses a 4 KiB stack hash table so non-palette photos exit within ~`max_colors` pixels with zero
-/// heap allocations.
-fn collect_palette_counts(argb: &[u32], max_colors: usize) -> Option<Vec<(u32, u32)>> {
+pub(crate) fn extract_unique_colors(argb: &[u32], max_colors: usize) -> Option<Vec<(u32, u32)>> {
     debug_assert!((1..=MAX_PALETTE_SIZE).contains(&max_colors));
     if argb.is_empty() {
         return None;
@@ -91,10 +88,9 @@ fn argb_l1_distance(a: u32, b: u32) -> u32 {
         + u32::from(argb_blue(a).abs_diff(argb_blue(b)))
 }
 
-/// Orders the palette starting at the most frequent color (so index 0 aligns with background &
-/// trailing zero-padding bits in bit-packed rows) followed by a deterministic greedy nearest-
-/// neighbor L1 ARGB chain that minimizes delta-palette residuals and index jumps.
-fn order_palette(entries: &[(u32, u32)]) -> Vec<u32> {
+/// Orders palette entries via a greedy nearest-neighbor L1 ARGB chain starting from the most
+/// frequent color (minimizes delta-palette header bits).
+pub(crate) fn order_palette_color_delta(entries: &[(u32, u32)]) -> Vec<u32> {
     let n = entries.len();
     debug_assert!((1..=MAX_PALETTE_SIZE).contains(&n));
 
@@ -131,17 +127,9 @@ fn order_palette(entries: &[(u32, u32)]) -> Vec<u32> {
     ordered
 }
 
-/// Palette index ordering strategy for Color Indexing.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub(crate) enum PaletteOrder {
-    /// Greedy L1 ARGB nearest-neighbor chain (minimizes delta-palette header bits).
-    ColorDelta,
-    /// Greedy spatial co-occurrence chain placing frequently adjacent colors at nearby indices
-    /// (improves `ColorIndexing + Predictor` on 17..=256-color palettes).
-    SpatialCoOccurrence,
-}
-
-fn order_palette_cooccurrence(
+/// Orders palette entries by greedy spatial co-occurrence so frequently adjacent colors receive
+/// nearby indices (improving `ColorIndexing + Predictor` on 17..=256-color palettes).
+pub(crate) fn order_palette_cooccurrence(
     argb: &[u32],
     width: usize,
     height: usize,
@@ -255,38 +243,19 @@ fn order_palette_cooccurrence(
     ordered
 }
 
-/// Attempts the forward Color Indexing transform using [`PaletteOrder::ColorDelta`].
-pub(crate) fn try_apply_color_indexing(
+/// Materializes the Color Indexing index buffer and delta-encoded palette from a pre-ordered
+/// `palette` (`1..=256` unique colors).
+pub(crate) fn materialize_color_indexing(
     argb: &[u32],
     width: usize,
     height: usize,
-    max_colors: usize,
-) -> Option<ColorIndexingOutput> {
-    try_apply_color_indexing_with_order(argb, width, height, max_colors, PaletteOrder::ColorDelta)
-}
-
-/// Attempts the forward Color Indexing transform with an explicit [`PaletteOrder`],
-/// bailing out early if more than `max_colors` (`<= 256`) unique colors are encountered.
-pub(crate) fn try_apply_color_indexing_with_order(
-    argb: &[u32],
-    width: usize,
-    height: usize,
-    max_colors: usize,
-    order: PaletteOrder,
-) -> Option<ColorIndexingOutput> {
+    palette: Vec<u32>,
+) -> ColorIndexingOutput {
     debug_assert_eq!(width * height, argb.len());
-    let entries = collect_palette_counts(argb, max_colors)?;
-    let palette = match order {
-        PaletteOrder::ColorDelta => order_palette(&entries),
-        PaletteOrder::SpatialCoOccurrence => {
-            order_palette_cooccurrence(argb, width, height, &entries)
-        }
-    };
     let table_size = palette.len();
     let pack_bits = palette_pack_bits(table_size);
     let packed_width = subsample_size(width, pack_bits);
 
-    // Build fast stack lookup table `color -> index`.
     let mut lookup: [Option<(u32, u8)>; PALETTE_HASH_SIZE] = [None; PALETTE_HASH_SIZE];
     for (idx, &color) in palette.iter().enumerate() {
         let mut slot = palette_hash(color);
@@ -338,12 +307,24 @@ pub(crate) fn try_apply_color_indexing_with_order(
         delta_palette.push(sub_pixels(palette[i], palette[i - 1]));
     }
 
-    Some(ColorIndexingOutput {
+    ColorIndexingOutput {
         pack_bits,
         packed_width,
         delta_palette,
         pixels,
-    })
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn try_apply_color_indexing(
+    argb: &[u32],
+    width: usize,
+    height: usize,
+    max_colors: usize,
+) -> Option<ColorIndexingOutput> {
+    let entries = extract_unique_colors(argb, max_colors)?;
+    let palette = order_palette_color_delta(&entries);
+    Some(materialize_color_indexing(argb, width, height, palette))
 }
 
 #[cfg(test)]

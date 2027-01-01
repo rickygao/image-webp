@@ -9,8 +9,8 @@ use super::config::{CrunchMode, EncodeConfig, PredictorStrategy};
 use super::huffman::HuffmanCode;
 use super::lz77::{argb_alpha, argb_blue, argb_green, argb_red, pack_argb};
 use super::stream_plan::{
-    refine_stream_plan, select_greedy_stream_plan, select_stream_plan_with_config,
-    select_subimage_stream_plan, BestStreamPlan,
+    apply_optimal_dp, refine_stream_plan, select_greedy_stream_plan,
+    select_stream_plan_with_config, select_subimage_stream_plan, BestStreamPlan,
 };
 use super::write_image_stream_plan;
 
@@ -20,12 +20,12 @@ pub(crate) mod predictor;
 
 use color::{apply_cross_color_in_place, select_cross_color_multipliers};
 use palette::{
-    try_apply_color_indexing, try_apply_color_indexing_with_order, ColorIndexingOutput,
-    PaletteOrder, MAX_PALETTE_SIZE,
+    extract_unique_colors, materialize_color_indexing, order_palette_color_delta,
+    order_palette_cooccurrence, palette_pack_bits, ColorIndexingOutput, MAX_PALETTE_SIZE,
 };
 use predictor::{
     apply_fixed_avg2_predictor_in_place, apply_predictor_in_place, select_predictor_modes,
-    smooth_transparent_for_predictor,
+    smooth_transparent_for_predictor, undo_predictor_in_place,
 };
 
 const PREDICTOR_SUBIMAGE_CACHE_BITS: u8 = 0;
@@ -297,17 +297,21 @@ fn consider_candidate_reusing_buf(
     }
 }
 
-/// Compiles one [`ColorIndexingOutput`] (plain, plus unpacked Predictor when eligible).
+/// Compiles one [`ColorIndexingOutput`] (plain, plus in-place unpacked Predictor when eligible)
+/// using at most 1 palette pixel buffer (rolling back in place if Predictor does not beat plain).
 fn evaluate_palette_candidate(
-    pal: ColorIndexingOutput,
+    mut pal: ColorIndexingOutput,
     height: usize,
     config: EncodeConfig,
 ) -> (TransformedFramePlan, u8) {
     let pal_width = pal.packed_width;
     let pal_len = pal.delta_palette.len();
     let pal_pack_bits = pal.pack_bits;
-    let pal_sub =
-        CompiledSubImage::compile(pal.delta_palette, pal_len, PALETTE_SUBIMAGE_CACHE_BITS);
+    let pal_sub = CompiledSubImage::compile(
+        pal.delta_palette,
+        pal_len,
+        PALETTE_SUBIMAGE_CACHE_BITS.min(config.max_cache_bits),
+    );
 
     let main_plan = select_stream_plan_with_config(&pal.pixels, pal_width, height, true, config);
     let plain_bits = pal_sub.plan.exact_stream_bits + 11 + 1 + main_plan.exact_stream_bits;
@@ -318,7 +322,7 @@ fn evaluate_palette_candidate(
     );
     let fast_pred = config.predictor == PredictorStrategy::TiledFast;
 
-    let pred_candidate = if pal_pack_bits == 0 && allow_pred && pal.pixels.len() >= 256 {
+    if pal_pack_bits == 0 && allow_pred && pal.pixels.len() >= 256 {
         let orig_bits =
             ChannelHistograms::from_argb(&pal.pixels, false, false).exact_bits(false, false);
         let pred = select_predictor_modes(
@@ -334,16 +338,15 @@ fn evaluate_palette_candidate(
             CompiledSubImage::compile(pred.modes, pred.block_width, PREDICTOR_SUBIMAGE_CACHE_BITS);
         let pred_bits = pred.residual_hists.exact_bits(false, false);
         if pred_bits + pred_sub.plan.exact_stream_bits + 6 < orig_bits {
-            let mut pred_pixels = pal.pixels.clone();
             apply_predictor_in_place(
-                &mut pred_pixels,
+                &mut pal.pixels,
                 pal_width,
                 height,
                 pred.size_bits,
                 &pred_sub.data,
             );
             let pred_main =
-                select_stream_plan_with_config(&pred_pixels, pal_width, height, true, config);
+                select_stream_plan_with_config(&pal.pixels, pal_width, height, true, config);
             let pred_total_bits = pal_sub.plan.exact_stream_bits
                 + 11
                 + pred_sub.plan.exact_stream_bits
@@ -351,34 +354,33 @@ fn evaluate_palette_candidate(
                 + 1
                 + pred_main.exact_stream_bits;
             if pred_total_bits < plain_bits {
-                Some((pred.size_bits, pred_sub, pred_pixels, pred_main))
-            } else {
-                None
+                let transforms = vec![
+                    AppliedTransform::ColorIndexing { subimage: pal_sub },
+                    AppliedTransform::Predictor {
+                        size_bits: pred.size_bits,
+                        subimage: pred_sub,
+                    },
+                ];
+                return (
+                    TransformedFramePlan::from_parts(transforms, pal_width, pal.pixels, pred_main),
+                    pal_pack_bits,
+                );
             }
-        } else {
-            None
+            undo_predictor_in_place(
+                &mut pal.pixels,
+                pal_width,
+                height,
+                pred.size_bits,
+                &pred_sub.data,
+            );
         }
-    } else {
-        None
-    };
+    }
 
-    let plan = match pred_candidate {
-        Some((size_bits, pred_sub, residuals, pred_main)) => {
-            let transforms = vec![
-                AppliedTransform::ColorIndexing { subimage: pal_sub },
-                AppliedTransform::Predictor {
-                    size_bits,
-                    subimage: pred_sub,
-                },
-            ];
-            TransformedFramePlan::from_parts(transforms, pal_width, residuals, pred_main)
-        }
-        None => {
-            let transforms = vec![AppliedTransform::ColorIndexing { subimage: pal_sub }];
-            TransformedFramePlan::from_parts(transforms, pal_width, pal.pixels, main_plan)
-        }
-    };
-    (plan, pal_pack_bits)
+    let transforms = vec![AppliedTransform::ColorIndexing { subimage: pal_sub }];
+    (
+        TransformedFramePlan::from_parts(transforms, pal_width, pal.pixels, main_plan),
+        pal_pack_bits,
+    )
 }
 
 /// Evaluates the VP8L transform pipelines according to `config` and returns the exact bit-minimum
@@ -429,7 +431,8 @@ pub(crate) fn select_best_transform_plan(
         config
     };
 
-    // 1. Color Indexing candidacy: L8 allows <= 16 (bit-packed), others allow <= 256.
+    // 1. Color Indexing candidacy: extract unique colors once, deduplicate orderings before
+    // materialization, and keep peak full-res rasters <= 2.
     let mut best_plan: Option<TransformedFramePlan> = None;
     if config.use_color_indexing {
         let palette_limit = if color == ColorType::L8 {
@@ -437,21 +440,63 @@ pub(crate) fn select_best_transform_plan(
         } else {
             MAX_PALETTE_SIZE
         };
-        if let Some(pal) = try_apply_color_indexing(&raw_argb, width, height, palette_limit) {
-            let (mut pal_plan, pal_pack_bits) = evaluate_palette_candidate(pal, height, cand_cfg);
+        if let Some(entries) = extract_unique_colors(&raw_argb, palette_limit) {
+            let delta_palette = order_palette_color_delta(&entries);
+            let cooc_palette = if is_crunch && palette_pack_bits(entries.len()) == 0 {
+                let p = order_palette_cooccurrence(&raw_argb, width, height, &entries);
+                (p != delta_palette).then_some(p)
+            } else {
+                None
+            };
 
-            if is_crunch && pal_pack_bits == 0 {
-                if let Some(cooc_pal) = try_apply_color_indexing_with_order(
-                    &raw_argb,
-                    width,
-                    height,
-                    palette_limit,
-                    PaletteOrder::SpatialCoOccurrence,
-                ) {
-                    let (cooc_plan, _) = evaluate_palette_candidate(cooc_pal, height, cand_cfg);
-                    if cooc_plan.total_bits < pal_plan.total_bits {
-                        pal_plan = cooc_plan;
+            let delta_out = materialize_color_indexing(&raw_argb, width, height, delta_palette);
+            let (mut pal_plan, pal_pack_bits) =
+                evaluate_palette_candidate(delta_out, height, cand_cfg);
+
+            if let Some(cooc_pal) = cooc_palette {
+                // Drop `pal_plan.pixels` before materializing the rival palette ONLY if we compare
+                // via a lean metadata check, or swap directly when rival wins (both hold 1 raster
+                // when `pal_plan` is kept, keeping total <= 3 only if raw+delta+cooc all live;
+                // drop `pal_plan` first? No - keep only the winning palette by re-materializing
+                // delta only if delta wins: 0 extra concurrent rasters!).
+                let delta_bits = pal_plan.total_bits;
+                let delta_transforms = pal_plan.transforms;
+                let delta_width = pal_plan.width;
+                let delta_main = pal_plan.main_plan;
+                drop(pal_plan.pixels);
+
+                let cooc_out = materialize_color_indexing(&raw_argb, width, height, cooc_pal);
+                let (cooc_plan, _) = evaluate_palette_candidate(cooc_out, height, cand_cfg);
+                if cooc_plan.total_bits < delta_bits {
+                    pal_plan = cooc_plan;
+                } else {
+                    drop(cooc_plan);
+                    let mut restored = materialize_color_indexing(
+                        &raw_argb,
+                        width,
+                        height,
+                        order_palette_color_delta(&entries),
+                    );
+                    if let Some(AppliedTransform::Predictor {
+                        size_bits,
+                        subimage,
+                    }) = delta_transforms.get(1)
+                    {
+                        apply_predictor_in_place(
+                            &mut restored.pixels,
+                            delta_width,
+                            height,
+                            *size_bits,
+                            &subimage.data,
+                        );
                     }
+                    pal_plan = TransformedFramePlan {
+                        transforms: delta_transforms,
+                        width: delta_width,
+                        pixels: restored.pixels,
+                        main_plan: delta_main,
+                        total_bits: delta_bits,
+                    };
                 }
             }
 
@@ -630,8 +675,11 @@ pub(crate) fn select_best_transform_plan(
             }
 
             apply_cross_color_in_place(&mut spatial_pixels, width, height, cc.size_bits, &cc.data);
-            let cc_sub =
-                CompiledSubImage::compile(cc.data, cc.block_width, CROSS_COLOR_SUBIMAGE_CACHE_BITS);
+            let cc_sub = CompiledSubImage::compile(
+                cc.data,
+                cc.block_width,
+                CROSS_COLOR_SUBIMAGE_CACHE_BITS.min(config.max_cache_bits),
+            );
             spatial_transforms.push(AppliedTransform::CrossColor {
                 size_bits: cc.size_bits,
                 subimage: cc_sub,
@@ -650,7 +698,8 @@ pub(crate) fn select_best_transform_plan(
     };
 
     if defer_dp_to_winner {
-        let refined = refine_stream_plan(
+        // Run ONLY Optimal DP on the already Meta-Huffman-evaluated winner (never repeat Meta).
+        let refined = apply_optimal_dp(
             &winner.pixels,
             winner.width,
             height,
@@ -992,5 +1041,148 @@ mod tests {
             out.len()
         );
         assert_dual_decode(&out, width as u32, height as u32, &rgb, false);
+    }
+
+    #[test]
+    fn switches_enforce_transform_omission_meta_off_and_recursive_cache_cap() {
+        use std::num::NonZeroU8;
+
+        use crate::lossless::encoder::stream_plan::EntropyCoding;
+
+        let assert_recursive_cache_cap = |plan: &TransformedFramePlan, cap: u8| {
+            assert!(
+                plan.main_plan.cache_bits <= cap,
+                "main stream cache_bits {} exceeded cap {cap}",
+                plan.main_plan.cache_bits
+            );
+            if let EntropyCoding::Meta(ref meta) = plan.main_plan.coding {
+                assert!(
+                    meta.entropy_image_plan.cache_bits <= cap,
+                    "entropy subimage cache_bits {} exceeded cap {cap}",
+                    meta.entropy_image_plan.cache_bits
+                );
+            }
+            for t in &plan.transforms {
+                match t {
+                    AppliedTransform::SubtractGreen => {}
+                    AppliedTransform::Predictor { subimage, .. }
+                    | AppliedTransform::CrossColor { subimage, .. }
+                    | AppliedTransform::ColorIndexing { subimage } => {
+                        assert!(
+                            subimage.plan.cache_bits <= cap,
+                            "transform subimage cache_bits {} exceeded cap {cap}",
+                            subimage.plan.cache_bits
+                        );
+                    }
+                }
+            }
+        };
+
+        // 1. 57-pixel repeated La8 palette fixture: `max_color_cache_bits = None` must enforce 0
+        // cache bits across the main stream AND palette/entropy subimages; `Some(2)` bounds to <= 2.
+        let la_argb: Vec<u32> = (0..57usize)
+            .map(|i| {
+                let l = ((i % 19) * 13) as u8;
+                let a = if i % 3 == 0 { 128 } else { 255 };
+                pack_argb(a, l, l, l)
+            })
+            .collect();
+        let mut p_no_cache = EncoderParams::default();
+        p_no_cache.max_color_cache_bits = None;
+        let plan_no_cache = select_best_transform_plan(
+            la_argb.clone(),
+            57,
+            1,
+            ColorType::La8,
+            EncodeConfig::from_params(p_no_cache),
+        );
+        assert_recursive_cache_cap(&plan_no_cache, 0);
+
+        let mut p_cap2 = EncoderParams::default();
+        p_cap2.max_color_cache_bits = NonZeroU8::new(2);
+        let plan_cap2 = select_best_transform_plan(
+            la_argb,
+            57,
+            1,
+            ColorType::La8,
+            EncodeConfig::from_params(p_cap2),
+        );
+        assert_recursive_cache_cap(&plan_cap2, 2);
+
+        // 2. Correlated 64x64 RGB fixture: disabling each transform / Meta-Huffman omits it cleanly.
+        let mut state = 0x517c_c1b7_2722_0a95u64;
+        let mut rgb_argb = Vec::with_capacity(64 * 64);
+        for y in 0..64usize {
+            for x in 0..64usize {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let dg = ((state & 0x1f) as i32) - 16;
+                let g = ((x * 2 + y * 2) as i32 + dg).clamp(20, 235) as u8;
+                let r = ((i32::from(g) * 3 / 2).clamp(0, 255)) as u8;
+                let b = ((i32::from(g) / 3 + i32::from(r) / 4).clamp(0, 255)) as u8;
+                rgb_argb.push(pack_argb(255, r, g, b));
+            }
+        }
+
+        let mut p_no_sg = EncoderParams::default();
+        p_no_sg.use_subtract_green_transform = false;
+        let plan_no_sg = select_best_transform_plan(
+            rgb_argb.clone(),
+            64,
+            64,
+            ColorType::Rgb8,
+            EncodeConfig::from_params(p_no_sg),
+        );
+        assert!(!plan_no_sg
+            .transforms
+            .iter()
+            .any(|t| matches!(t, AppliedTransform::SubtractGreen)));
+
+        let mut p_no_cc = EncoderParams::default();
+        p_no_cc.use_color_transform = false;
+        let plan_no_cc = select_best_transform_plan(
+            rgb_argb.clone(),
+            64,
+            64,
+            ColorType::Rgb8,
+            EncodeConfig::from_params(p_no_cc),
+        );
+        assert!(!plan_no_cc
+            .transforms
+            .iter()
+            .any(|t| matches!(t, AppliedTransform::CrossColor { .. })));
+
+        let mut p_no_meta = EncoderParams::default();
+        p_no_meta.use_meta_huffman = false;
+        let plan_no_meta = select_best_transform_plan(
+            rgb_argb,
+            64,
+            64,
+            ColorType::Rgb8,
+            EncodeConfig::from_params(p_no_meta),
+        );
+        assert!(matches!(
+            plan_no_meta.main_plan.coding,
+            EntropyCoding::Single(_)
+        ));
+
+        // 3. 8-color sprite: disabling Color Indexing omits ColorIndexing transform.
+        let sprite_argb: Vec<u32> = (0..64 * 64)
+            .map(|i| pack_argb(255, ((i % 8) * 32) as u8, ((i / 64 % 8) * 32) as u8, 100))
+            .collect();
+        let mut p_no_pal = EncoderParams::default();
+        p_no_pal.use_color_indexing_transform = false;
+        let plan_no_pal = select_best_transform_plan(
+            sprite_argb,
+            64,
+            64,
+            ColorType::Rgb8,
+            EncodeConfig::from_params(p_no_pal),
+        );
+        assert!(!plan_no_pal
+            .transforms
+            .iter()
+            .any(|t| matches!(t, AppliedTransform::ColorIndexing { .. })));
     }
 }

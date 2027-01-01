@@ -412,6 +412,50 @@ pub(crate) fn apply_fixed_avg2_predictor_in_place(
     (SIZE_BITS, block_width, modes)
 }
 
+/// Component-wise wrapping addition `(a_c + b_c) mod 256` on all 4 channels in parallel.
+#[inline]
+const fn add_pixels(a: u32, b: u32) -> u32 {
+    let rb = ((a & 0x00ff_00ff) + (b & 0x00ff_00ff)) & 0x00ff_00ff;
+    let ag = (((a >> 8) & 0x00ff_00ff) + ((b >> 8) & 0x00ff_00ff)) & 0x00ff_00ff;
+    rb | (ag << 8)
+}
+
+/// Exact in-place inverse of [`apply_predictor_in_place`] in forward raster order (`0` extra
+/// allocations), used to roll back a speculative palette predictor without retaining a 3rd raster.
+pub(crate) fn undo_predictor_in_place(
+    argb: &mut [u32],
+    width: usize,
+    height: usize,
+    size_bits: u8,
+    modes: &[u32],
+) {
+    debug_assert_eq!(width * height, argb.len());
+    let block_width = subsample_size(width, size_bits);
+    debug_assert_eq!(block_width * subsample_size(height, size_bits), modes.len());
+
+    argb[0] = add_pixels(argb[0], 0xff00_0000);
+    for x in 1..width {
+        argb[x] = add_pixels(argb[x], argb[x - 1]);
+    }
+    for y in 1..height {
+        let row_off = y * width;
+        argb[row_off] = add_pixels(argb[row_off], argb[row_off - width]);
+        let mode_row_off = (y >> size_bits) * block_width;
+        for x in 1..width {
+            let idx = row_off + x;
+            let mode = argb_green(modes[mode_row_off + (x >> size_bits)]);
+            let pred = predict_pixel(
+                mode,
+                argb[idx - 1],
+                argb[idx - width],
+                argb[idx - width - 1],
+                argb[idx - width + 1],
+            );
+            argb[idx] = add_pixels(argb[idx], pred);
+        }
+    }
+}
+
 /// Applies the forward tiled Predictor transform in place in reverse raster order (`0` extra
 /// full-resolution allocations).
 ///

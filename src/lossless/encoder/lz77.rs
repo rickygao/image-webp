@@ -41,6 +41,9 @@ pub(crate) const BOX_SINGLE_PIXEL_NEIGHBORS: usize = 16;
 /// 10 prefix symbols with at most 3 extra bits).
 pub(crate) const BOX_MAX_PLANE_CODE: u32 = 32;
 
+/// Hard upper bound on speculative LZ77/Box token vectors (`<= 256 MiB` even on `16384x16384`).
+pub(crate) const MAX_SPECULATIVE_LZ77_TOKENS: usize = 33_554_432;
+
 /// Precomputes valid positive 1-pixel 2D neighbor distances for `xsize` into `buf`,
 /// returning the number of populated entries.
 pub(crate) fn precompute_box_dists(
@@ -544,6 +547,7 @@ impl SlidingHashChain {
         initial_far_dc: f32,
         dist_sym_cost: &[f32; NUM_DISTANCE_CODES],
         min_dist_cost_from_sym: &[f32; NUM_DISTANCE_CODES],
+        extent_cache: &mut DistExtentCache,
         mut emit: F,
     ) {
         if pos == 0
@@ -610,7 +614,7 @@ impl SlidingHashChain {
                 if pc > BOX_MAX_PLANE_CODE {
                     continue;
                 }
-                let len = 2 + match_len(argb, cand + 2, pos + 2, max_len - 2);
+                let len = extent_cache.match_len_from_2(argb, cand, pos, max_len);
                 if len > best_overall_len {
                     best_overall_len = len;
                 }
@@ -637,7 +641,7 @@ impl SlidingHashChain {
                     if argb[cand + best_far_len] != argb[pos + best_far_len] {
                         continue;
                     }
-                    let len = 2 + match_len(argb, cand + 2, pos + 2, max_len - 2);
+                    let len = extent_cache.match_len_from_2(argb, cand, pos, max_len);
                     if len > best_far_len {
                         best_far_len = len;
                         best_far_dc = dc;
@@ -655,8 +659,7 @@ impl SlidingHashChain {
                         }
                     }
                 } else {
-                    // Cheaper distance Huffman code than `best_far_dc`: cannot prune by length.
-                    let len = 2 + match_len(argb, cand + 2, pos + 2, max_len - 2);
+                    let len = extent_cache.match_len_from_2(argb, cand, pos, max_len);
                     if len >= best_far_len {
                         best_far_len = len;
                         best_far_dc = dc;
@@ -672,7 +675,7 @@ impl SlidingHashChain {
                     }
                 }
             } else {
-                let len = 2 + match_len(argb, cand + 2, pos + 2, max_len - 2);
+                let len = extent_cache.match_len_from_2(argb, cand, pos, max_len);
                 if len > best_overall_len {
                     best_overall_len = len;
                 }
@@ -685,6 +688,45 @@ impl SlidingHashChain {
                 }
             }
         }
+    }
+}
+
+/// Small 4-entry ring cache of `(dist, verified_end)` extents for recurring non-direct DP matches
+/// so periodic offsets (e.g. period 4) run in O(N) amortized time instead of rescanning 4096 pixels.
+#[derive(Default)]
+pub(crate) struct DistExtentCache {
+    slots: [(usize, usize); 4],
+    next_evict: usize,
+}
+
+impl DistExtentCache {
+    #[inline]
+    fn match_len_from_2(&mut self, argb: &[u32], cand: usize, pos: usize, max_len: usize) -> usize {
+        let dist = pos - cand;
+        for (slot_dist, verified_end) in &mut self.slots {
+            if *slot_dist == dist {
+                if *verified_end > pos {
+                    let known = (*verified_end - pos).min(max_len);
+                    if known < max_len && *verified_end == pos + known {
+                        let extra =
+                            match_len(argb, *verified_end - dist, *verified_end, max_len - known);
+                        let len = known + extra;
+                        *verified_end = pos + len;
+                        return len;
+                    }
+                    return known;
+                }
+                let len = 2 + match_len(argb, cand + 2, pos + 2, max_len - 2);
+                *verified_end = pos + len;
+                return len;
+            }
+        }
+        let len = 2 + match_len(argb, cand + 2, pos + 2, max_len - 2);
+        if len >= 16 {
+            self.slots[self.next_evict] = (dist, pos + len);
+            self.next_evict = (self.next_evict + 1) & 3;
+        }
+        len
     }
 }
 
@@ -767,8 +809,9 @@ pub(crate) fn find_rle_refs_into(argb: &[u32], out: &mut BackwardRefs) {
 
 /// Streaming hash-chain LZ77 matcher with distance-aware lazy matching, writing into `out`.
 ///
-/// Reuses `chain` by resetting it at entry. When `box_only` is `true`, restricts matches to
-/// RFC 9649's local 2D neighborhood (`plane_code <= 120`).
+/// Reuses `chain` by resetting it at entry. Aborts early and returns `false` (clearing `out`) if
+/// token count would exceed `max_tokens`, bounding peak memory on pathological inputs.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn find_lz77_refs_into(
     argb: &[u32],
     xsize: usize,
@@ -776,8 +819,9 @@ pub(crate) fn find_lz77_refs_into(
     use_distance_map: bool,
     max_chain: usize,
     box_only: bool,
+    max_tokens: usize,
     out: &mut BackwardRefs,
-) {
+) -> bool {
     out.clear();
     chain.reset();
 
@@ -812,7 +856,6 @@ pub(crate) fn find_lz77_refs_into(
 
         if let Some((len0, dist0)) = current {
             let len0_usize = usize::from(len0);
-            // Lazy matching for moderate length >= 2 matches (never churn on 1-pixel Box hits).
             if (2..LAZY_MAX_LEN).contains(&len0_usize) && pos + 1 < n {
                 chain.advance_to(argb, pos + 1);
                 if let Some((len1, dist1)) = chain.find_best_match(
@@ -829,6 +872,12 @@ pub(crate) fn find_lz77_refs_into(
                     if match_score(usize::from(len1), pc1)
                         > match_score(len0_usize, pc0) + LAZY_SCORE_MARGIN
                     {
+                        if !matches!(out.tokens.last(), Some(RefToken::Literals(_)))
+                            && out.tokens.len() >= max_tokens
+                        {
+                            out.clear();
+                            return false;
+                        }
                         out.push_literal();
                         pos += 1;
                         pending = Some((len1, dist1));
@@ -837,13 +886,25 @@ pub(crate) fn find_lz77_refs_into(
                 }
             }
 
+            if out.tokens.len() >= max_tokens {
+                out.clear();
+                return false;
+            }
             out.push_copy(len0, dist0);
             pos += len0_usize;
         } else {
+            if !matches!(out.tokens.last(), Some(RefToken::Literals(_)))
+                && out.tokens.len() >= max_tokens
+            {
+                out.clear();
+                return false;
+            }
             out.push_literal();
             pos += 1;
         }
     }
+
+    true
 }
 
 #[cfg(test)]
@@ -977,16 +1038,30 @@ mod tests {
         let mut chain = SlidingHashChain::with_window_bits(argb.len(), 8);
         assert_eq!(chain.prev.len(), 256);
         let mut refs = BackwardRefs::default();
-        find_lz77_refs_into(
+        assert!(find_lz77_refs_into(
             &argb,
             32,
             &mut chain,
             true,
             STANDARD_MAX_CHAIN,
             false,
+            MAX_SPECULATIVE_LZ77_TOKENS,
             &mut refs,
-        );
+        ));
         assert_eq!(decode_refs_raw(&argb, &refs), argb);
+
+        // Verify early budget abort returns `false` and clears `out` cleanly.
+        assert!(!find_lz77_refs_into(
+            &argb,
+            32,
+            &mut chain,
+            true,
+            STANDARD_MAX_CHAIN,
+            false,
+            4,
+            &mut refs,
+        ));
+        assert!(refs.tokens.is_empty());
 
         // Every emitted copy must strictly obey the wrapped window limit.
         for &tok in &refs.tokens {
