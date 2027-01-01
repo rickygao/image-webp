@@ -38,19 +38,19 @@ impl<W: Write> BitWriter<W> {
 
     #[inline(never)]
     fn write_bits_cold(&mut self, bits: u64, nbits: u8) -> io::Result<()> {
-        self.writer.write_all(&self.buffer.to_le_bytes())?;
+        let bytes = self.buffer.to_le_bytes();
         self.nbits -= 64;
         self.buffer = bits.checked_shr(u32::from(nbits - self.nbits)).unwrap_or(0);
-        Ok(())
+        self.writer.write_all(&bytes)
     }
 
     pub(crate) fn flush(&mut self) -> io::Result<()> {
         if self.nbits > 0 {
             let num_bytes = usize::from(self.nbits.div_ceil(8));
-            self.writer
-                .write_all(&self.buffer.to_le_bytes()[..num_bytes])?;
+            let bytes = self.buffer.to_le_bytes();
             self.buffer = 0;
             self.nbits = 0;
+            self.writer.write_all(&bytes[..num_bytes])?;
         }
         Ok(())
     }
@@ -150,5 +150,38 @@ mod tests {
         let c = u64::from(r.read_bits::<u32>(32).unwrap());
         let d = u64::from(r.read_bits::<u32>(32).unwrap());
         assert_eq!(c | (d << 32), v2);
+    }
+
+    #[test]
+    fn io_error_preserves_nbits_invariant() {
+        struct FailOnce(bool);
+        impl std::io::Write for FailOnce {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.0 {
+                    self.0 = false;
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        "injected failure",
+                    ))
+                } else {
+                    Ok(buf.len())
+                }
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut w = BitWriter::new(FailOnce(true));
+        assert!(w.write_bits(0x1234_5678_9abc_def0, 64).is_err());
+        assert!(w.nbits < 64);
+        assert!(w.write_bits(0b101, 3).is_ok());
+        assert!(w.flush().is_ok());
+        assert_eq!(w.nbits, 0);
+
+        let mut w2 = BitWriter::new(FailOnce(true));
+        assert!(w2.write_bits(0b101, 3).is_ok());
+        assert!(w2.flush().is_err());
+        assert_eq!(w2.nbits, 0);
     }
 }
