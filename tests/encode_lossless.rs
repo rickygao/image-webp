@@ -3,15 +3,52 @@ use std::time::Instant;
 
 use image_webp::{ColorType, EncoderParams, WebPDecoder, WebPEncoder};
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum ImageClass {
+    Photo,
+    Graphics,
+    Alpha,
+    Grayscale,
+    Synthetic,
+}
+
+impl ImageClass {
+    const ALL: [ImageClass; 5] = [
+        ImageClass::Photo,
+        ImageClass::Graphics,
+        ImageClass::Alpha,
+        ImageClass::Grayscale,
+        ImageClass::Synthetic,
+    ];
+
+    const fn label(self) -> &'static str {
+        match self {
+            ImageClass::Photo => "Photo",
+            ImageClass::Graphics => "Graphics/UI",
+            ImageClass::Alpha => "Alpha",
+            ImageClass::Grayscale => "Grayscale",
+            ImageClass::Synthetic => "Synthetic/Edge",
+        }
+    }
+}
+
 struct TestImage {
     name: String,
+    class: ImageClass,
+    in_phase1_corpus: bool,
     width: u32,
     height: u32,
     color: ColorType,
     data: Vec<u8>,
 }
 
-fn load_reference_png(rel_path: &str) -> TestImage {
+impl TestImage {
+    fn pixels(&self) -> u64 {
+        u64::from(self.width) * u64::from(self.height)
+    }
+}
+
+fn load_reference_png(rel_path: &str, class: ImageClass) -> TestImage {
     let full_path = format!("tests/reference/{rel_path}");
     let contents =
         std::fs::read(&full_path).unwrap_or_else(|e| panic!("failed to read {full_path}: {e}"));
@@ -37,6 +74,8 @@ fn load_reference_png(rel_path: &str) -> TestImage {
 
     TestImage {
         name: rel_path.to_string(),
+        class,
+        in_phase1_corpus: true,
         width: info.width,
         height: info.height,
         color,
@@ -59,6 +98,8 @@ fn synthetic_images() -> Vec<TestImage> {
     // 1x1 edge cases
     images.push(TestImage {
         name: "synth/1x1_rgb".to_string(),
+        class: ImageClass::Synthetic,
+        in_phase1_corpus: true,
         width: 1,
         height: 1,
         color: ColorType::Rgb8,
@@ -66,6 +107,8 @@ fn synthetic_images() -> Vec<TestImage> {
     });
     images.push(TestImage {
         name: "synth/1x1_rgba".to_string(),
+        class: ImageClass::Synthetic,
+        in_phase1_corpus: true,
         width: 1,
         height: 1,
         color: ColorType::Rgba8,
@@ -78,6 +121,8 @@ fn synthetic_images() -> Vec<TestImage> {
         .collect();
     images.push(TestImage {
         name: "synth/1x17_rgb".to_string(),
+        class: ImageClass::Synthetic,
+        in_phase1_corpus: true,
         width: 1,
         height: 17,
         color: ColorType::Rgb8,
@@ -85,6 +130,8 @@ fn synthetic_images() -> Vec<TestImage> {
     });
     images.push(TestImage {
         name: "synth/17x1_rgb".to_string(),
+        class: ImageClass::Synthetic,
+        in_phase1_corpus: true,
         width: 17,
         height: 1,
         color: ColorType::Rgb8,
@@ -102,6 +149,8 @@ fn synthetic_images() -> Vec<TestImage> {
         .collect();
     images.push(TestImage {
         name: "synth/1x17_rgba".to_string(),
+        class: ImageClass::Synthetic,
+        in_phase1_corpus: true,
         width: 1,
         height: 17,
         color: ColorType::Rgba8,
@@ -109,6 +158,8 @@ fn synthetic_images() -> Vec<TestImage> {
     });
     images.push(TestImage {
         name: "synth/17x1_rgba".to_string(),
+        class: ImageClass::Synthetic,
+        in_phase1_corpus: true,
         width: 17,
         height: 1,
         color: ColorType::Rgba8,
@@ -118,6 +169,8 @@ fn synthetic_images() -> Vec<TestImage> {
     // Solid flat 128x128
     images.push(TestImage {
         name: "synth/solid_128_rgb".to_string(),
+        class: ImageClass::Synthetic,
+        in_phase1_corpus: true,
         width: 128,
         height: 128,
         color: ColorType::Rgb8,
@@ -135,6 +188,8 @@ fn synthetic_images() -> Vec<TestImage> {
     }
     images.push(TestImage {
         name: "synth/gradient_128_rgb".to_string(),
+        class: ImageClass::Synthetic,
+        in_phase1_corpus: true,
         width: 128,
         height: 128,
         color: ColorType::Rgb8,
@@ -154,6 +209,8 @@ fn synthetic_images() -> Vec<TestImage> {
     }
     images.push(TestImage {
         name: "synth/checker_128_rgb".to_string(),
+        class: ImageClass::Graphics,
+        in_phase1_corpus: true,
         width: 128,
         height: 128,
         color: ColorType::Rgb8,
@@ -184,6 +241,8 @@ fn synthetic_images() -> Vec<TestImage> {
     }
     images.push(TestImage {
         name: "synth/sprite_128_rgba".to_string(),
+        class: ImageClass::Graphics,
+        in_phase1_corpus: true,
         width: 128,
         height: 128,
         color: ColorType::Rgba8,
@@ -205,6 +264,8 @@ fn synthetic_images() -> Vec<TestImage> {
     }
     images.push(TestImage {
         name: "synth/sparse_alpha_128_rgba".to_string(),
+        class: ImageClass::Alpha,
+        in_phase1_corpus: true,
         width: 128,
         height: 128,
         color: ColorType::Rgba8,
@@ -219,6 +280,8 @@ fn synthetic_images() -> Vec<TestImage> {
     }
     images.push(TestImage {
         name: "synth/noise_128_rgb".to_string(),
+        class: ImageClass::Synthetic,
+        in_phase1_corpus: true,
         width: 128,
         height: 128,
         color: ColorType::Rgb8,
@@ -232,10 +295,149 @@ fn synthetic_images() -> Vec<TestImage> {
     }
     images.push(TestImage {
         name: "synth/noise_128_rgba".to_string(),
+        class: ImageClass::Synthetic,
+        in_phase1_corpus: true,
         width: 128,
         height: 128,
         color: ColorType::Rgba8,
         data: noise_rgba,
+    });
+
+    images
+}
+
+/// Additional grayscale and high-resolution images for stratified scaling benchmarks.
+fn extended_benchmark_images() -> Vec<TestImage> {
+    let mut images = Vec::new();
+
+    // Grayscale L8 512x512 (smooth waves + fine texture)
+    let mut l8 = Vec::with_capacity(512 * 512);
+    let mut rng = 0x243f6a8885a308d3u64;
+    for y in 0..512u32 {
+        for x in 0..512u32 {
+            let base = ((x / 2 + y / 3 + ((x * y) >> 10)) & 0xff) as i32;
+            let jitter = ((next_xorshift64(&mut rng) >> 60) as i32) - 8;
+            l8.push((base + jitter).clamp(0, 255) as u8);
+        }
+    }
+    images.push(TestImage {
+        name: "synth/gray_512_l8".to_string(),
+        class: ImageClass::Grayscale,
+        in_phase1_corpus: false,
+        width: 512,
+        height: 512,
+        color: ColorType::L8,
+        data: l8,
+    });
+
+    // Grayscale+Alpha La8 512x512 (UI-style badges with soft/transparent mask)
+    let mut la8 = Vec::with_capacity(512 * 512 * 2);
+    for y in 0..512u32 {
+        for x in 0..512u32 {
+            let bx = x % 64;
+            let by = y % 64;
+            let dx = bx.abs_diff(32);
+            let dy = by.abs_diff(32);
+            let r2 = dx * dx + dy * dy;
+            let (l, a) = if r2 < 400 {
+                (((x / 4 + y / 4) & 0xff) as u8, 255)
+            } else if r2 < 529 {
+                (200, ((529 - r2) * 2).min(255) as u8)
+            } else {
+                (0, 0)
+            };
+            la8.push(l);
+            la8.push(a);
+        }
+    }
+    images.push(TestImage {
+        name: "synth/gray_alpha_512_la8".to_string(),
+        class: ImageClass::Grayscale,
+        in_phase1_corpus: false,
+        width: 512,
+        height: 512,
+        color: ColorType::La8,
+        data: la8,
+    });
+
+    // High-res 1024x1024 RGBA UI/tilemap sprite sheet (1.05 MP, long-distance repeats + color cache)
+    let ui_palette: [[u8; 4]; 16] = [
+        [0, 0, 0, 0],
+        [24, 28, 36, 255],
+        [36, 42, 54, 255],
+        [52, 60, 76, 255],
+        [88, 102, 128, 255],
+        [235, 240, 248, 255],
+        [64, 156, 255, 255],
+        [46, 204, 113, 255],
+        [241, 196, 15, 255],
+        [231, 76, 60, 255],
+        [155, 89, 182, 255],
+        [26, 188, 156, 255],
+        [255, 255, 255, 192],
+        [0, 0, 0, 128],
+        [64, 156, 255, 96],
+        [200, 210, 224, 255],
+    ];
+    let mut ui = Vec::with_capacity(1024 * 1024 * 4);
+    for y in 0..1024usize {
+        for x in 0..1024usize {
+            let tx = x % 64;
+            let ty = y % 64;
+            let tile_id = (x / 64 + (y / 64) * 5) % 8;
+            let idx = if tx < 2 || ty < 2 || tx >= 62 || ty >= 62 {
+                1
+            } else if ty < 12 {
+                2 + (tile_id % 3)
+            } else if (8..56).contains(&tx) && (20..48).contains(&ty) {
+                if ((tx - 8) / 8 + (ty - 20) / 7 + tile_id) % 5 == 0 {
+                    6 + (tile_id % 6)
+                } else {
+                    5
+                }
+            } else if (tx + ty) % 11 == 0 {
+                12 + (tile_id % 4)
+            } else {
+                0
+            };
+            ui.extend_from_slice(&ui_palette[idx]);
+        }
+    }
+    images.push(TestImage {
+        name: "synth/hires_ui_1024x1024_rgba".to_string(),
+        class: ImageClass::Graphics,
+        in_phase1_corpus: false,
+        width: 1024,
+        height: 1024,
+        color: ColorType::Rgba8,
+        data: ui,
+    });
+
+    // High-res 1920x1080 RGB natural-style textured gradient (2.07 MP > MAX_WINDOW_SIZE)
+    let mut photo = Vec::with_capacity(1920 * 1080 * 3);
+    let mut prng = 0x13198a2e03707344u64;
+    for y in 0..1080u32 {
+        let yf = y as i32;
+        for x in 0..1920u32 {
+            let xf = x as i32;
+            let n = next_xorshift64(&mut prng);
+            let nr = ((n & 7) as i32) - 3;
+            let ng = (((n >> 3) & 7) as i32) - 3;
+            let nb = (((n >> 6) & 7) as i32) - 3;
+            let r = ((xf * 200 / 1920) + (yf * 50 / 1080) + nr).clamp(0, 255) as u8;
+            let g = ((xf * 120 / 1920) + (yf * 130 / 1080) + ng).clamp(0, 255) as u8;
+            let b = (220 - (yf * 180 / 1080) + (xf * 40 / 1920) + nb).clamp(0, 255) as u8;
+            photo.extend_from_slice(&[r, g, b]);
+        }
+    }
+    images.push(TestImage {
+        name: "synth/hires_photo_1920x1080_rgb".to_string(),
+        class: ImageClass::Photo,
+        in_phase1_corpus: false,
+        width: 1920,
+        height: 1080,
+        color: ColorType::Rgb8,
+        data: photo,
     });
 
     images
@@ -325,6 +527,8 @@ fn roundtrip_synthetic_and_reference_dual_decoder() {
     // Also include L8 and La8 synthetic images
     corpus.push(TestImage {
         name: "synth/l8_64".to_string(),
+        class: ImageClass::Grayscale,
+        in_phase1_corpus: false,
         width: 64,
         height: 64,
         color: ColorType::L8,
@@ -332,6 +536,8 @@ fn roundtrip_synthetic_and_reference_dual_decoder() {
     });
     corpus.push(TestImage {
         name: "synth/la8_64".to_string(),
+        class: ImageClass::Grayscale,
+        in_phase1_corpus: false,
         width: 64,
         height: 64,
         color: ColorType::La8,
@@ -342,19 +548,28 @@ fn roundtrip_synthetic_and_reference_dual_decoder() {
 
     // Fast representative subset of reference images for regular `cargo test`
     let ref_paths = [
-        "regression/tiny.png",
-        "regression/dark.png",
-        "regression/color_index.png",
-        "regression/lossless_indexed_1bit_palette.png",
-        "regression/lossless_indexed_2bit_palette.png",
-        "regression/lossless_indexed_4bit_palette.png",
-        "animated/dispose_background-6.png",
-        "animated/random_lossless-1.png",
-        "gallery2/2_webp_ll.png",
-        "gallery2/4_webp_a.png",
+        ("regression/tiny.png", ImageClass::Synthetic),
+        ("regression/dark.png", ImageClass::Synthetic),
+        ("regression/color_index.png", ImageClass::Graphics),
+        (
+            "regression/lossless_indexed_1bit_palette.png",
+            ImageClass::Graphics,
+        ),
+        (
+            "regression/lossless_indexed_2bit_palette.png",
+            ImageClass::Graphics,
+        ),
+        (
+            "regression/lossless_indexed_4bit_palette.png",
+            ImageClass::Graphics,
+        ),
+        ("animated/dispose_background-6.png", ImageClass::Graphics),
+        ("animated/random_lossless-1.png", ImageClass::Synthetic),
+        ("gallery2/2_webp_ll.png", ImageClass::Graphics),
+        ("gallery2/4_webp_a.png", ImageClass::Alpha),
     ];
-    for path in ref_paths {
-        corpus.push(load_reference_png(path));
+    for (path, class) in ref_paths {
+        corpus.push(load_reference_png(path, class));
     }
 
     let mut no_predictor = EncoderParams::default();
@@ -374,6 +589,65 @@ fn roundtrip_synthetic_and_reference_dual_decoder() {
                 img.name
             );
         }
+    }
+}
+
+/// Verifies that lossless VP8L alpha encoding inside lossy WebP (`ALPH` chunk,
+/// `implicit_dimensions = true`) roundtrips bit-exactly for the alpha channel in both
+/// `image-webp` and `libwebp` across `Rgba8` and `La8`.
+#[test]
+fn roundtrip_lossy_alpha_chunk_dual_decoder() {
+    let width = 64u32;
+    let height = 48u32;
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    let mut la = Vec::with_capacity((width * height * 2) as usize);
+    let mut expected_alpha = Vec::with_capacity((width * height) as usize);
+
+    for y in 0..height {
+        for x in 0..width {
+            let a = if y == 0 && x < 4 {
+                0 // Leading zeros exercise uninitialized cache slot safety inside ALPH
+            } else if (x / 4 + y / 4) % 3 == 0 {
+                255
+            } else {
+                ((x * 7 + y * 13) & 0xff) as u8
+            };
+            expected_alpha.push(a);
+            rgba.extend_from_slice(&[((x * 3) & 0xff) as u8, ((y * 5) & 0xff) as u8, 128, a]);
+            la.extend_from_slice(&[((x + y * 2) & 0xff) as u8, a]);
+        }
+    }
+
+    let mut params = EncoderParams::default();
+    params.use_lossy = true;
+
+    for (label, color, data) in [
+        ("rgba_alph", ColorType::Rgba8, rgba.as_slice()),
+        ("la_alph", ColorType::La8, la.as_slice()),
+    ] {
+        let mut encoded = Vec::new();
+        let mut encoder = WebPEncoder::new(&mut encoded);
+        encoder.set_params(params.clone());
+        encoder.encode(data, width, height, color).unwrap();
+
+        // 1. Decode with image-webp and verify bit-exact alpha channel
+        let mut dec = WebPDecoder::new(Cursor::new(&encoded)).unwrap();
+        assert!(dec.has_alpha());
+        let mut ours = vec![0u8; (width * height * 4) as usize];
+        dec.read_image(&mut ours).unwrap();
+        let ours_alpha: Vec<u8> = ours.chunks_exact(4).map(|p| p[3]).collect();
+        assert_eq!(
+            ours_alpha, expected_alpha,
+            "image-webp ALPH mismatch on {label}"
+        );
+
+        // 2. Decode with libwebp and verify bit-exact alpha channel
+        let libwebp_img = webp::Decoder::new(&encoded)
+            .decode()
+            .unwrap_or_else(|| panic!("libwebp failed to decode ALPH on {label}"));
+        assert!(libwebp_img.is_alpha());
+        let lw_alpha: Vec<u8> = libwebp_img.chunks_exact(4).map(|p| p[3]).collect();
+        assert_eq!(lw_alpha, expected_alpha, "libwebp ALPH mismatch on {label}");
     }
 }
 
@@ -401,27 +675,59 @@ fn libwebp_lossless_config(z_level: u8, exact: bool) -> webp::WebPConfig {
     cfg
 }
 
-fn encode_libwebp(img: &TestImage, config: &webp::WebPConfig) -> Vec<u8> {
-    let encoder = match img.color {
-        ColorType::Rgb8 => webp::Encoder::from_rgb(&img.data, img.width, img.height),
-        ColorType::Rgba8 => webp::Encoder::from_rgba(&img.data, img.width, img.height),
-        _ => panic!("benchmark corpus only uses Rgb8/Rgba8"),
-    };
-    encoder
-        .encode_advanced(config)
-        .unwrap_or_else(|e| panic!("libwebp encode failed on {}: {e:?}", img.name))
-        .to_vec()
+/// Pre-expanded RGB/RGBA buffer for `libwebp` so pixel layout conversion for `L8`/`La8`
+/// happens strictly outside the timed encode loop.
+enum LibWebPInput<'a> {
+    Rgb(std::borrow::Cow<'a, [u8]>),
+    Rgba(std::borrow::Cow<'a, [u8]>),
 }
 
-fn measure_median_ms<F: FnMut() -> Vec<u8>>(mut f: F, iters: usize) -> (Vec<u8>, f64) {
+impl<'a> LibWebPInput<'a> {
+    fn from_image(img: &'a TestImage) -> Self {
+        match img.color {
+            ColorType::Rgb8 => Self::Rgb(std::borrow::Cow::Borrowed(&img.data)),
+            ColorType::Rgba8 => Self::Rgba(std::borrow::Cow::Borrowed(&img.data)),
+            ColorType::L8 => Self::Rgb(std::borrow::Cow::Owned(
+                img.data.iter().flat_map(|&l| [l, l, l]).collect(),
+            )),
+            ColorType::La8 => Self::Rgba(std::borrow::Cow::Owned(
+                img.data
+                    .chunks_exact(2)
+                    .flat_map(|p| [p[0], p[0], p[0], p[1]])
+                    .collect(),
+            )),
+        }
+    }
+
+    fn encode(&self, width: u32, height: u32, config: &webp::WebPConfig) -> webp::WebPMemory {
+        let encoder = match self {
+            Self::Rgb(buf) => webp::Encoder::from_rgb(buf, width, height),
+            Self::Rgba(buf) => webp::Encoder::from_rgba(buf, width, height),
+        };
+        encoder
+            .encode_advanced(config)
+            .unwrap_or_else(|e| panic!("libwebp encode failed: {e:?}"))
+    }
+}
+
+/// Runs 1 warmup + `iters` timed executions (identically for both `image-webp` and `libwebp`)
+/// and returns `(first_output, median_ms)`. Validation happens strictly outside the timed span.
+fn measure_median_ms<T, F, L>(mut f: F, iters: usize, len_fn: L) -> (T, f64)
+where
+    F: FnMut() -> T,
+    L: Fn(&T) -> usize,
+{
+    assert!(iters >= 1);
     // Warmup
     let first = f();
+    let expected_len = len_fn(&first);
+
     let mut times_ms = Vec::with_capacity(iters);
     for _ in 0..iters {
         let start = Instant::now();
         let out = f();
         let elapsed = start.elapsed().as_secs_f64() * 1000.0;
-        assert_eq!(out.len(), first.len());
+        assert_eq!(len_fn(&out), expected_len);
         times_ms.push(elapsed);
     }
     times_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -429,38 +735,101 @@ fn measure_median_ms<F: FnMut() -> Vec<u8>>(mut f: F, iters: usize) -> (Vec<u8>,
     (first, median)
 }
 
+#[derive(Default)]
+struct ClassStats {
+    count: usize,
+    pixels: u64,
+    raw_bytes: u64,
+    ours_bytes: u64,
+    ours_ms: f64,
+    lw_bytes: Vec<u64>,
+    lw_ms: Vec<f64>,
+}
+
+impl ClassStats {
+    fn new(num_lw: usize) -> Self {
+        Self {
+            lw_bytes: vec![0; num_lw],
+            lw_ms: vec![0.0; num_lw],
+            ..Default::default()
+        }
+    }
+
+    fn add(
+        &mut self,
+        pixels: u64,
+        raw_bytes: u64,
+        ours_bytes: u64,
+        ours_ms: f64,
+        lw_sizes: &[u64],
+        lw_times: &[f64],
+    ) {
+        self.count += 1;
+        self.pixels += pixels;
+        self.raw_bytes += raw_bytes;
+        self.ours_bytes += ours_bytes;
+        self.ours_ms += ours_ms;
+        for i in 0..lw_sizes.len() {
+            self.lw_bytes[i] += lw_sizes[i];
+            self.lw_ms[i] += lw_times[i];
+        }
+    }
+
+    fn mp_per_sec(pixels: u64, ms: f64) -> f64 {
+        if ms <= 0.0 {
+            0.0
+        } else {
+            (pixels as f64 / 1_000_000.0) / (ms / 1000.0)
+        }
+    }
+}
+
 #[test]
 #[ignore = "run in release mode: cargo test --release --test encode_lossless benchmark_lossless_vs_libwebp -- --ignored --nocapture"]
 fn benchmark_lossless_vs_libwebp() {
-    let ref_paths = [
-        "gallery1/1.png",
-        "gallery1/2.png",
-        "gallery1/3.png",
-        "gallery1/4.png",
-        "gallery1/5.png",
-        "gallery2/1_webp_ll.png",
-        "gallery2/2_webp_ll.png",
-        "gallery2/3_webp_ll.png",
-        "gallery2/4_webp_ll.png",
-        "gallery2/5_webp_ll.png",
-        "gallery2/1_webp_a.png",
-        "gallery2/2_webp_a.png",
-        "gallery2/3_webp_a.png",
-        "gallery2/4_webp_a.png",
-        "gallery2/5_webp_a.png",
-        "regression/color_index.png",
-        "regression/dark.png",
-        "regression/lossless_indexed_1bit_palette.png",
-        "regression/lossless_indexed_2bit_palette.png",
-        "regression/lossless_indexed_4bit_palette.png",
-        "regression/tiny.png",
-        "animated/dispose_background-6.png",
-        "animated/random_lossless-1.png",
+    let ref_entries = [
+        ("gallery1/1.png", ImageClass::Photo),
+        ("gallery1/2.png", ImageClass::Photo),
+        ("gallery1/3.png", ImageClass::Photo),
+        ("gallery1/4.png", ImageClass::Photo),
+        ("gallery1/5.png", ImageClass::Photo),
+        ("gallery2/1_webp_ll.png", ImageClass::Graphics),
+        ("gallery2/2_webp_ll.png", ImageClass::Graphics),
+        ("gallery2/3_webp_ll.png", ImageClass::Graphics),
+        ("gallery2/4_webp_ll.png", ImageClass::Graphics),
+        ("gallery2/5_webp_ll.png", ImageClass::Graphics),
+        ("gallery2/1_webp_a.png", ImageClass::Alpha),
+        ("gallery2/2_webp_a.png", ImageClass::Alpha),
+        ("gallery2/3_webp_a.png", ImageClass::Alpha),
+        ("gallery2/4_webp_a.png", ImageClass::Alpha),
+        ("gallery2/5_webp_a.png", ImageClass::Alpha),
+        ("regression/color_index.png", ImageClass::Graphics),
+        ("regression/dark.png", ImageClass::Synthetic),
+        (
+            "regression/lossless_indexed_1bit_palette.png",
+            ImageClass::Graphics,
+        ),
+        (
+            "regression/lossless_indexed_2bit_palette.png",
+            ImageClass::Graphics,
+        ),
+        (
+            "regression/lossless_indexed_4bit_palette.png",
+            ImageClass::Graphics,
+        ),
+        ("regression/tiny.png", ImageClass::Synthetic),
+        ("animated/dispose_background-6.png", ImageClass::Graphics),
+        ("animated/random_lossless-1.png", ImageClass::Synthetic),
     ];
 
-    let mut corpus: Vec<TestImage> = ref_paths.iter().map(|p| load_reference_png(p)).collect();
+    let mut corpus: Vec<TestImage> = ref_entries
+        .iter()
+        .map(|&(p, class)| load_reference_png(p, class))
+        .collect();
     corpus.extend(synthetic_images());
+    corpus.extend(extended_benchmark_images());
 
+    let skip_z9 = std::env::var("WEBP_BENCH_FAST").is_ok();
     let libwebp_configs = [
         ("z0(ex)", 0u8, true, libwebp_lossless_config(0, true)),
         ("z2(ex)", 2u8, true, libwebp_lossless_config(2, true)),
@@ -470,15 +839,19 @@ fn benchmark_lossless_vs_libwebp() {
         ("z6(nx)", 6u8, false, libwebp_lossless_config(6, false)),
         ("z9(nx)", 9u8, false, libwebp_lossless_config(9, false)),
     ];
-
-    let params = EncoderParams::default();
+    let num_lw = libwebp_configs.len();
 
     println!(
-        "| {:<42} | {:>10} | {:>10} | {:>8} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9} |",
+        "Benchmark sampling: 1 warmup + median of 3 runs (> 500 KB raw) or 5 runs (<= 500 KB raw), symmetric for image-webp and libwebp."
+    );
+    println!(
+        "| {:<42} | {:<14} | {:>10} | {:>10} | {:>7} | {:>7} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9} |",
         "Image",
+        "Class",
         "Raw B",
         "Ours B",
         "Ours ms",
+        "MP/s",
         "z0(ex) B",
         "z2(ex) B",
         "z4(ex) B",
@@ -488,68 +861,87 @@ fn benchmark_lossless_vs_libwebp() {
         "z9(nx) B"
     );
     println!(
-        "|{:-<44}|{:-<12}|{:-<12}|{:-<10}|{:-<11}|{:-<11}|{:-<11}|{:-<11}|{:-<11}|{:-<11}|{:-<11}|",
-        "", "", "", "", "", "", "", "", "", "", ""
+        "|{:-<44}|{:-<16}|{:-<12}|{:-<12}|{:-<9}|{:-<9}|{:-<11}|{:-<11}|{:-<11}|{:-<11}|{:-<11}|{:-<11}|{:-<11}|",
+        "", "", "", "", "", "", "", "", "", "", "", "", ""
     );
 
-    let mut total_raw: u64 = 0;
-    let mut total_ours_bytes: u64 = 0;
-    let mut total_ours_ms: f64 = 0.0;
-    let mut total_lw_bytes = vec![0u64; libwebp_configs.len()];
-    let mut total_lw_ms = vec![0.0f64; libwebp_configs.len()];
+    let mut per_class: Vec<ClassStats> = (0..ImageClass::ALL.len())
+        .map(|_| ClassStats::new(num_lw))
+        .collect();
+    let mut phase1_subset = ClassStats::new(num_lw);
+    let mut grand_total = ClassStats::new(num_lw);
+
+    let params = EncoderParams::default();
 
     for img in &corpus {
         let raw_bytes = img.data.len() as u64;
-        let ours_iters = if raw_bytes > 500_000 { 3 } else { 5 };
+        let pixels = img.pixels();
+        // Symmetric warmup (1) + timed sample count applied identically to image-webp and libwebp.
+        let iters = if raw_bytes > 500_000 { 3 } else { 5 };
 
         let (ours_encoded, ours_ms) =
-            measure_median_ms(|| encode_image_webp(img, &params), ours_iters);
+            measure_median_ms(|| encode_image_webp(img, &params), iters, Vec::len);
         verify_dual_decoder_roundtrip(img, &ours_encoded);
 
-        let mut lw_sizes = vec![0u64; libwebp_configs.len()];
-        let mut lw_times = vec![0.0f64; libwebp_configs.len()];
-        let has_alpha = matches!(img.color, ColorType::Rgba8 | ColorType::La8);
+        let lw_input = LibWebPInput::from_image(img);
+        let mut lw_sizes = vec![0u64; num_lw];
+        let mut lw_times = vec![0.0f64; num_lw];
 
-        for (idx, &(_, z_level, exact, ref cfg)) in libwebp_configs.iter().enumerate() {
-            // For opaque images, exact=false produces identical output to exact=true.
-            if !exact && !has_alpha {
-                let exact_idx = if z_level == 6 { 3 } else { 4 };
-                lw_sizes[idx] = lw_sizes[exact_idx];
-                lw_times[idx] = lw_times[exact_idx];
-                total_lw_bytes[idx] += lw_sizes[idx];
-                total_lw_ms[idx] += lw_times[idx];
+        for (idx, &(_, z_level, _, ref cfg)) in libwebp_configs.iter().enumerate() {
+            if skip_z9 && z_level >= 9 {
                 continue;
             }
-            let lw_iters = if z_level >= 9 && raw_bytes > 200_000 {
-                1
-            } else if raw_bytes > 500_000 {
-                2
-            } else {
-                3
-            };
-            let (lw_out, lw_ms) = if lw_iters == 1 {
-                let start = Instant::now();
-                let out = encode_libwebp(img, cfg);
-                (out, start.elapsed().as_secs_f64() * 1000.0)
-            } else {
-                measure_median_ms(|| encode_libwebp(img, cfg), lw_iters)
-            };
+            // Measure every preset (including exact=false on opaque RGB) directly with identical
+            // warmup and sample counts, returning WebPMemory without an extra .to_vec() copy.
+            let (lw_out, lw_ms) = measure_median_ms(
+                || lw_input.encode(img.width, img.height, cfg),
+                iters,
+                |m| m.len(),
+            );
             lw_sizes[idx] = lw_out.len() as u64;
             lw_times[idx] = lw_ms;
-            total_lw_bytes[idx] += lw_sizes[idx];
-            total_lw_ms[idx] += lw_ms;
         }
 
-        total_raw += raw_bytes;
-        total_ours_bytes += ours_encoded.len() as u64;
-        total_ours_ms += ours_ms;
+        let class_idx = ImageClass::ALL
+            .iter()
+            .position(|&c| c == img.class)
+            .unwrap();
+        per_class[class_idx].add(
+            pixels,
+            raw_bytes,
+            ours_encoded.len() as u64,
+            ours_ms,
+            &lw_sizes,
+            &lw_times,
+        );
+        if img.in_phase1_corpus {
+            phase1_subset.add(
+                pixels,
+                raw_bytes,
+                ours_encoded.len() as u64,
+                ours_ms,
+                &lw_sizes,
+                &lw_times,
+            );
+        }
+        grand_total.add(
+            pixels,
+            raw_bytes,
+            ours_encoded.len() as u64,
+            ours_ms,
+            &lw_sizes,
+            &lw_times,
+        );
 
+        let mp_s = ClassStats::mp_per_sec(pixels, ours_ms);
         println!(
-            "| {:<42} | {:>10} | {:>10} | {:>8.2} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9} |",
+            "| {:<42} | {:<14} | {:>10} | {:>10} | {:>7.2} | {:>7.1} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9} |",
             img.name,
+            img.class.label(),
             raw_bytes,
             ours_encoded.len(),
             ours_ms,
+            mp_s,
             lw_sizes[0],
             lw_sizes[1],
             lw_sizes[2],
@@ -560,41 +952,116 @@ fn benchmark_lossless_vs_libwebp() {
         );
     }
 
+    println!();
+    println!("Stratified Summary by Image Class (our / libwebp byte ratio, latency ms, throughput MP/s):");
     println!(
-        "|{:-<44}|{:-<12}|{:-<12}|{:-<10}|{:-<11}|{:-<11}|{:-<11}|{:-<11}|{:-<11}|{:-<11}|{:-<11}|",
+        "| {:<16} | {:>3} | {:>6} | {:>10} | {:>8} | {:>6} | {:>8} | {:>8} | {:>8} | {:>8} | {:>8} |",
+        "Class",
+        "N",
+        "MP",
+        "Ours B",
+        "Ours ms",
+        "MP/s",
+        "vs z0",
+        "vs z2",
+        "vs z4",
+        "vs z6",
+        "vs z9"
+    );
+    println!(
+        "|{:-<18}|{:-<5}|{:-<8}|{:-<12}|{:-<10}|{:-<8}|{:-<10}|{:-<10}|{:-<10}|{:-<10}|{:-<10}|",
         "", "", "", "", "", "", "", "", "", "", ""
     );
+
+    let print_summary_row = |label: &str, s: &ClassStats| {
+        let ratio = |i: usize| -> String {
+            if s.lw_bytes[i] == 0 {
+                "-".to_string()
+            } else {
+                format!("{:.4}x", s.ours_bytes as f64 / s.lw_bytes[i] as f64)
+            }
+        };
+        println!(
+            "| {:<16} | {:>3} | {:>6.2} | {:>10} | {:>8.2} | {:>6.1} | {:>8} | {:>8} | {:>8} | {:>8} | {:>8} |",
+            label,
+            s.count,
+            s.pixels as f64 / 1_000_000.0,
+            s.ours_bytes,
+            s.ours_ms,
+            ClassStats::mp_per_sec(s.pixels, s.ours_ms),
+            ratio(0),
+            ratio(1),
+            ratio(2),
+            ratio(3),
+            ratio(4),
+        );
+    };
+
+    for (idx, class) in ImageClass::ALL.iter().enumerate() {
+        print_summary_row(class.label(), &per_class[idx]);
+    }
     println!(
-        "| {:<42} | {:>10} | {:>10} | {:>8.2} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9} |",
-        "TOTAL (bytes)",
-        total_raw,
-        total_ours_bytes,
-        total_ours_ms,
-        total_lw_bytes[0],
-        total_lw_bytes[1],
-        total_lw_bytes[2],
-        total_lw_bytes[3],
-        total_lw_bytes[4],
-        total_lw_bytes[5],
-        total_lw_bytes[6],
+        "|{:-<18}|{:-<5}|{:-<8}|{:-<12}|{:-<10}|{:-<8}|{:-<10}|{:-<10}|{:-<10}|{:-<10}|{:-<10}|",
+        "", "", "", "", "", "", "", "", "", "", ""
     );
+    print_summary_row("Phase1-36 subset", &phase1_subset);
+    print_summary_row("ALL-40 TOTAL", &grand_total);
+
     println!();
-    println!("Aggregate Summary (vs raw = {total_raw} B):");
     println!(
-        "- image-webp: {} B ({:.2}% of raw, {:.2} ms total)",
-        total_ours_bytes,
-        100.0 * total_ours_bytes as f64 / total_raw as f64,
-        total_ours_ms
+        "Grand Total ({} images, {:.2} MP, raw = {} B):",
+        grand_total.count,
+        grand_total.pixels as f64 / 1_000_000.0,
+        grand_total.raw_bytes
+    );
+    println!(
+        "- image-webp      : {:>10} B ({:.2}% of raw, {:>8.2} ms, {:>6.1} MP/s)",
+        grand_total.ours_bytes,
+        100.0 * grand_total.ours_bytes as f64 / grand_total.raw_bytes as f64,
+        grand_total.ours_ms,
+        ClassStats::mp_per_sec(grand_total.pixels, grand_total.ours_ms)
     );
     for (idx, &(label, _, _, _)) in libwebp_configs.iter().enumerate() {
-        let ratio_vs_lw = total_ours_bytes as f64 / total_lw_bytes[idx] as f64;
+        if grand_total.lw_bytes[idx] == 0 {
+            continue;
+        }
+        let ratio = grand_total.ours_bytes as f64 / grand_total.lw_bytes[idx] as f64;
         println!(
-            "- libwebp {:<8}: {} B ({:.2}% of raw, {:.2} ms total) | ours / libwebp = {:.4}x",
+            "- libwebp {:<8}: {:>10} B ({:.2}% of raw, {:>8.2} ms, {:>6.1} MP/s) | ours/lw = {:.4}x",
             label,
-            total_lw_bytes[idx],
-            100.0 * total_lw_bytes[idx] as f64 / total_raw as f64,
-            total_lw_ms[idx],
-            ratio_vs_lw
+            grand_total.lw_bytes[idx],
+            100.0 * grand_total.lw_bytes[idx] as f64 / grand_total.raw_bytes as f64,
+            grand_total.lw_ms[idx],
+            ClassStats::mp_per_sec(grand_total.pixels, grand_total.lw_ms[idx]),
+            ratio
+        );
+    }
+
+    println!();
+    println!(
+        "Phase1-36 Apples-to-Apples Subtotal (raw = {} B):",
+        phase1_subset.raw_bytes
+    );
+    println!(
+        "- image-webp      : {:>10} B ({:.2}% of raw, {:>8.2} ms, {:>6.1} MP/s)",
+        phase1_subset.ours_bytes,
+        100.0 * phase1_subset.ours_bytes as f64 / phase1_subset.raw_bytes as f64,
+        phase1_subset.ours_ms,
+        ClassStats::mp_per_sec(phase1_subset.pixels, phase1_subset.ours_ms)
+    );
+    for (idx, &(label, _, _, _)) in libwebp_configs.iter().enumerate() {
+        if phase1_subset.lw_bytes[idx] == 0 {
+            continue;
+        }
+        let ratio = phase1_subset.ours_bytes as f64 / phase1_subset.lw_bytes[idx] as f64;
+        println!(
+            "- libwebp {:<8}: {:>10} B ({:.2}% of raw, {:>8.2} ms, {:>6.1} MP/s) | ours/lw = {:.4}x",
+            label,
+            phase1_subset.lw_bytes[idx],
+            100.0 * phase1_subset.lw_bytes[idx] as f64 / phase1_subset.raw_bytes as f64,
+            phase1_subset.lw_ms[idx],
+            ClassStats::mp_per_sec(phase1_subset.pixels, phase1_subset.lw_ms[idx]),
+            ratio
         );
     }
 }
