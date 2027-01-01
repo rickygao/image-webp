@@ -1091,6 +1091,39 @@ mod tests {
                 // Trailing literals query every color in `period` after the copy.
                 argb.extend_from_slice(&period);
 
+                let prefix_len = dist + len;
+                let copy_only_tokens = TokenSource::Explicit(BackwardRefs {
+                    tokens: vec![
+                        RefToken::Literals(dist as u32),
+                        RefToken::Copy {
+                            len: len as u16,
+                            dist: dist as u32,
+                        },
+                    ],
+                });
+
+                // 1. Assert exact slot-by-slot cache equality immediately after the overlapping
+                // copy (before any trailing literals overwrite slots).
+                let mut fast_cache = ColorCache::new(cache_bits);
+                let Ok(()) = stream_tokens_with_cache::<Infallible, _>(
+                    &argb[..prefix_len],
+                    &copy_only_tokens,
+                    cache_bits,
+                    16,
+                    Some(&mut fast_cache),
+                    |_| Ok(()),
+                );
+                let mut naive_cache = ColorCache::new(cache_bits);
+                naive_cache.insert_slice(&argb[..prefix_len]);
+                for slot in 0..num_slots {
+                    assert_eq!(
+                        fast_cache.slot(slot),
+                        naive_cache.slot(slot),
+                        "immediate post-copy cache slot {slot} diverged for dist={dist}, len={len}"
+                    );
+                }
+
+                // 2. Also verify exact end-to-end decode with trailing literals querying every slot.
                 let tokens = TokenSource::Explicit(BackwardRefs {
                     tokens: vec![
                         RefToken::Literals(dist as u32),
@@ -1101,29 +1134,6 @@ mod tests {
                         RefToken::Literals(dist as u32),
                     ],
                 });
-
-                let mut fast_cache = ColorCache::new(cache_bits);
-                let Ok(()) = stream_tokens_with_cache::<Infallible, _>(
-                    &argb,
-                    &tokens,
-                    cache_bits,
-                    16,
-                    Some(&mut fast_cache),
-                    |_| Ok(()),
-                );
-
-                let mut naive_cache = ColorCache::new(cache_bits);
-                naive_cache.insert_slice(&argb);
-
-                for slot in 0..num_slots {
-                    assert_eq!(
-                        fast_cache.slot(slot),
-                        naive_cache.slot(slot),
-                        "cache slot {slot} diverged for dist={dist}, len={len}"
-                    );
-                }
-
-                // Also verify exact decode through the reference decoder.
                 assert_eq!(
                     decode_stream_with_cache(&argb, &tokens, cache_bits, 16).0,
                     argb

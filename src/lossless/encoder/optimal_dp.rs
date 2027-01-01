@@ -6,7 +6,8 @@ use super::huffman::HuffmanCode;
 use super::lz77::{
     argb_alpha, argb_blue, argb_green, argb_red, common_match_len, distance_to_plane_code,
     BackwardRefs, BoxNeighborDists, DistExtentCache, RefToken, SlidingHashChain,
-    BOX_SINGLE_PIXEL_NEIGHBORS, MAX_MATCH_LENGTH, NUM_DISTANCE_CODES, NUM_GREEN_AND_LENGTH_CODES,
+    BOX_MAX_PLANE_CODE, BOX_SINGLE_PIXEL_NEIGHBORS, MAX_MATCH_LENGTH, NUM_DISTANCE_CODES,
+    NUM_GREEN_AND_LENGTH_CODES,
 };
 use super::stream_plan::{EntropyCoding, HuffmanTreeGroup};
 
@@ -317,6 +318,7 @@ pub(crate) fn optimal_dp_parse_segmented(
     let box_only_dists = dists.box_only_slice();
     let box_single_dists = dists.box_single_slice();
     let mut direct_end = [0usize; 4];
+    let mut box_end = [0usize; BOX_MAX_PLANE_CODE as usize];
     let mut extent_cache = DistExtentCache::default();
 
     // Bounded reusable segment DP scratch (<= 2.5 MiB for default 262_144 segment).
@@ -457,9 +459,28 @@ pub(crate) fn optimal_dp_parse_segmented(
             }
 
             if box_only {
-                // Direct zero-hash-chain scan over all remaining `<= 28` offsets with plane_code <= 32.
+                // Direct zero-hash-chain scan over all remaining `<= 28` offsets with plane_code <= 32,
+                // reusing O(N) amortized `box_end[i]` extents just like `direct_end`.
                 for (i, &dist) in box_only_dists.iter().enumerate() {
-                    if dist > pos || argb[pos - dist] != pixel {
+                    if dist > pos {
+                        continue;
+                    }
+                    let limit_end = (pos + MAX_MATCH_LENGTH).min(n);
+                    let end = if box_end[i] > pos {
+                        let cur = box_end[i];
+                        if cur < limit_end {
+                            cur + common_match_len(argb, cur - dist, cur, limit_end - cur)
+                        } else {
+                            cur
+                        }
+                    } else if argb[pos - dist] == pixel {
+                        pos + common_match_len(argb, pos - dist, pos, limit_end - pos)
+                    } else {
+                        pos
+                    };
+                    box_end[i] = end;
+                    let mlen = (end - pos).min(seg_max_len);
+                    if mlen == 0 {
                         continue;
                     }
                     let pc = dists.box_only_pc[i];
@@ -467,9 +488,7 @@ pub(crate) fn optimal_dp_parse_segmented(
                     if i < dists.box_single_len {
                         consider_len1(dist, pc, dc);
                     }
-                    if seg_max_len >= 2 && argb[pos - dist + 1] == argb[pos + 1] {
-                        let mlen =
-                            2 + common_match_len(argb, pos - dist + 2, pos + 2, seg_max_len - 2);
+                    if mlen >= 2 {
                         insert_pareto(&mut cands, &mut cand_count, mlen as u16, dist as u32, dc);
                     }
                 }
@@ -960,6 +979,77 @@ mod tests {
             p4_w as u32,
             p4_h as u32,
             &p4_argb,
+        );
+    }
+
+    #[test]
+    fn box_dp_handles_alternating_two_color_periodic_pattern_in_amortized_linear_time() {
+        // 64x1024 alternating 2-color prefix + repeating pair (`dist = 2` is a non-direct Box offset
+        // with plane_code <= 32): without `box_end` extent tracking, every pixel would rescan up to
+        // 4096 pixels at `dist = 2`.
+        let width = 64usize;
+        let height = 1024usize;
+        let c0 = pack_argb(255, 20, 40, 60);
+        let c1 = pack_argb(255, 220, 180, 90);
+        let mut argb = Vec::with_capacity(width * height);
+        for i in 0..width * height {
+            if i < 16 {
+                argb.push(pack_argb(255, (i * 15) as u8, 80, (255 - i * 11) as u8));
+            } else {
+                argb.push(if i & 1 == 0 { c0 } else { c1 });
+            }
+        }
+
+        let mut cfg = EncodeConfig::balanced();
+        cfg.use_meta_huffman = false;
+        let initial = select_stream_plan_with_config(&argb, width, height, true, cfg);
+        let cost_model = CostModel::from_coding(&initial.coding, initial.cache_bits);
+
+        let mut refs = BackwardRefs::default();
+        assert!(optimal_dp_parse_into(
+            &argb,
+            width,
+            true,
+            initial.cache_bits,
+            &cost_model,
+            16,
+            crate::lossless::encoder::lz77::MAX_SPECULATIVE_TOKENS,
+            None,
+            &mut refs,
+        ));
+        let tokens = TokenSource::Explicit(refs);
+        let (cb, coding, exact_bits) =
+            evaluate_tokens_with_entropy(&argb, &tokens, width, height, true, cfg);
+        let plan = BestStreamPlan {
+            tokens,
+            cache_bits: cb,
+            coding,
+            box_preferred: true,
+            exact_stream_bits: exact_bits,
+        };
+
+        let mut vp8l = Vec::new();
+        {
+            let mut bw = BitWriter::new(&mut vp8l);
+            bw.write_bits(0x2f, 8).unwrap();
+            bw.write_bits((width - 1) as u64, 14).unwrap();
+            bw.write_bits((height - 1) as u64, 14).unwrap();
+            bw.write_bit(true).unwrap();
+            bw.write_bits(0, 3).unwrap();
+            bw.write_bit(false).unwrap();
+            write_image_stream_plan(&mut bw, &argb, &plan, width, true).unwrap();
+            bw.flush().unwrap();
+        }
+        assert!(
+            vp8l.len() < 512,
+            "alternating 2-color 64x1024 pattern should compress to < 512 B, got {} B",
+            vp8l.len()
+        );
+        assert_dual_decode_rgba(
+            &wrap_vp8l_in_riff(&vp8l),
+            width as u32,
+            height as u32,
+            &argb,
         );
     }
 }

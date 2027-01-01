@@ -89,11 +89,11 @@ pub(crate) fn select_cross_color_multipliers(
         return None;
     }
 
-    // Zero-signal predictor bailout: constant G carries no information for predicting R or B, and
-    // constant G + R carry no information for either channel.
-    let g_const = baseline_hists.is_singleton(0);
-    let r_const = baseline_hists.is_singleton(1);
-    if g_const && r_const {
+    // Zero-only predictor bailout: `color_transform_delta(m, 0) == 0` for all multipliers `m`,
+    // whereas a constant non-zero channel can still supply useful per-tile offsets.
+    let g_zero = baseline_hists.is_all_zero(0);
+    let r_zero = baseline_hists.is_all_zero(1);
+    if g_zero && r_zero {
         return None;
     }
     let baseline_bits = baseline_rb_bits as f64;
@@ -126,7 +126,7 @@ pub(crate) fn select_cross_color_multipliers(
             let (g2r_ols, g2b_ols, r2b_ols) =
                 estimate_tile_multipliers_ols(argb, width, x_start..x_end, y_start..y_end);
 
-            let g2r = if g_const {
+            let g2r = if g_zero {
                 0
             } else {
                 let m = search_green_to_red(
@@ -153,13 +153,13 @@ pub(crate) fn select_cross_color_multipliers(
                 y_start..y_end,
                 &accum_b,
                 (
-                    if g_const { 0 } else { g2b_ols },
-                    if r_const { 0 } else { r2b_ols },
+                    if g_zero { 0 } else { g2b_ols },
+                    if r_zero { 0 } else { r2b_ols },
                 ),
                 left_m.map(|p| (argb_green(p) as i8, argb_red(p) as i8)),
                 top_m.map(|p| (argb_green(p) as i8, argb_red(p) as i8)),
-                !g_const,
-                !r_const,
+                !g_zero,
+                !r_zero,
                 &mut best_hist,
                 &mut cand_hist,
                 table,
@@ -178,7 +178,7 @@ pub(crate) fn select_cross_color_multipliers(
         return None;
     }
 
-    let r_bits = if g_const {
+    let r_bits = if g_zero {
         HuffmanCode::build(&baseline_hists.channels[1]).total_bits(&baseline_hists.channels[1])
     } else {
         HuffmanCode::build(&accum_r).total_bits(&accum_r)
@@ -693,5 +693,38 @@ mod tests {
         let gray_hists = ChannelHistograms::from_argb(&gray_in_rgb, true, false);
         assert!(gray_hists.rb_bits() <= MIN_CROSS_COLOR_BASELINE_RB_BITS);
         assert!(select_cross_color_multipliers(&gray_in_rgb, width, height, &gray_hists).is_none());
+    }
+
+    #[test]
+    fn cross_color_triggers_on_nonzero_constant_green_multi_tile_offsets() {
+        // Constant non-zero G = 32 across 4 distinct 32x32 tiles with different Blue offsets
+        // (and R = 0): `color_transform_delta(m, 32) == m`, so Cross-Color collapses all 4 tiles'
+        // Blue values to 0 despite G being constant!
+        let width = 64usize;
+        let height = 64usize;
+        let tile_blue = [0u8, 40, 80, 120];
+        let mut orig = Vec::with_capacity(width * height);
+        for y in 0..height {
+            for x in 0..width {
+                let tile_id = (y / 32) * 2 + (x / 32);
+                orig.push(pack_argb(255, 0, 32, tile_blue[tile_id]));
+            }
+        }
+        let hists = ChannelHistograms::from_argb(&orig, true, false);
+        assert!(!hists.is_all_zero(0));
+        assert!(hists.is_all_zero(1));
+        let plan = select_cross_color_multipliers(&orig, width, height, &hists)
+            .expect("nonzero constant G must still enable per-tile Blue offsets");
+
+        let mut work = orig.clone();
+        apply_cross_color_in_place(&mut work, width, height, plan.size_bits, &plan.data);
+        let mut decoded = argb_to_rgba(&work);
+        decode_color_transform(
+            &mut decoded,
+            width as u16,
+            plan.size_bits,
+            &argb_to_rgba(&plan.data),
+        );
+        assert_eq!(decoded, argb_to_rgba(&orig));
     }
 }

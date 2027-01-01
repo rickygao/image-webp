@@ -91,18 +91,9 @@ impl ChannelHistograms {
             + HuffmanCode::build(&self.channels[2]).total_bits(&self.channels[2])
     }
 
-    /// Returns `true` when channel `ch` (`0=G, 1=R, 2=B, 3=A`) takes at most 1 distinct value.
-    pub(crate) fn is_singleton(&self, ch: usize) -> bool {
-        let mut non_zero = 0u32;
-        for &c in &self.channels[ch] {
-            if c > 0 {
-                non_zero += 1;
-                if non_zero > 1 {
-                    return false;
-                }
-            }
-        }
-        true
+    /// Returns `true` when channel `ch` (`0=G, 1=R, 2=B, 3=A`) is strictly zero at every pixel.
+    pub(crate) fn is_all_zero(&self, ch: usize) -> bool {
+        self.channels[ch][1..].iter().all(|&c| c == 0)
     }
 }
 
@@ -274,28 +265,34 @@ impl TransformedFramePlan {
     }
 }
 
-/// Fast sampled check for exact 2D pixel repetition (`L` or `T` neighbor matches).
+/// Fast stratified interior check for exact 2D pixel repetition (`L` or `T` neighbor matches).
 ///
-/// Used in Multi-Config Crunch to avoid running a full speculative un-predicted LZ77 + Box + Cache
-/// pass on continuous-tone photos where Predictor strongly reduced entropy (`pred < 0.92 * orig`)
-/// and exact raw pixel repetition is negligible (`< 5%`).
+/// Samples `(row, interior_col)` pairs (`x >= 1`, `y >= 1`) with row-varying interior columns so
+/// `idx - 1` never crosses a row boundary and stride can never alias `width` onto column 0.
 fn has_spatial_repetition(argb: &[u32], width: usize) -> bool {
     let n = argb.len();
-    if n < 256 || width < 2 {
+    let height = n.checked_div(width).unwrap_or(0);
+    if n < 256 || width < 2 || height < 2 {
         return true;
     }
-    let start = width.max(1);
-    let step = ((n - start) / 1024).max(1);
+    let interior_w = width - 1;
+    let interior_h = height - 1;
+    let rows = interior_h.min(32);
+    let cols = interior_w.min(32);
     let mut samples = 0usize;
     let mut matches = 0usize;
-    let mut i = start;
-    while i < n {
-        let p = argb[i];
-        if p == argb[i - 1] || p == argb[i - width] {
-            matches += 1;
+    for ry in 0..rows {
+        let y = 1 + (ry * interior_h) / rows;
+        let row_off = y * width;
+        for cx in 0..cols {
+            let x = 1 + ((cx * interior_w) / cols + ry * 7) % interior_w;
+            let idx = row_off + x;
+            let p = argb[idx];
+            if p == argb[idx - 1] || p == argb[idx - width] {
+                matches += 1;
+            }
+            samples += 1;
         }
-        samples += 1;
-        i += step;
     }
     matches * 20 >= samples
 }
@@ -1287,5 +1284,28 @@ mod tests {
             .transforms
             .iter()
             .any(|t| matches!(t, AppliedTransform::ColorIndexing { .. })));
+    }
+
+    #[test]
+    fn spatial_repetition_detects_solid_rows_without_width_stride_aliasing() {
+        // 64x1025 solid rows where every row `y` has a distinct color: col 0 differs from both
+        // top (`idx - 64`) and previous row's last pixel (`idx - 1`), while every interior pixel
+        // (`x >= 1`) matches its left neighbor (`idx - 1`).
+        let width = 64usize;
+        let height = 1025usize;
+        let mut argb = Vec::with_capacity(width * height);
+        for y in 0..height {
+            let color = pack_argb(
+                255,
+                (y & 0xff) as u8,
+                ((y >> 8) & 0xff) as u8,
+                ((y * 17) & 0xff) as u8,
+            );
+            argb.extend(std::iter::repeat(color).take(width));
+        }
+        assert!(
+            has_spatial_repetition(&argb, width),
+            "stratified interior sampling must detect horizontal runs on 64x1025 solid rows"
+        );
     }
 }
