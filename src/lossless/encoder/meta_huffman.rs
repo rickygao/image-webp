@@ -5,7 +5,9 @@ use std::collections::BinaryHeap;
 use std::convert::Infallible;
 
 use super::color_cache::ColorCache;
+use super::config::EncodeConfig;
 use super::cost::{combined_population_cost, population_cost};
+use super::huffman::ProvisionalHuffmanLengths;
 use super::lz77::{pack_argb, TokenSource, NUM_DISTANCE_CODES};
 use super::stream_plan::{
     select_subimage_stream_plan, stream_tokens_with_cache, BestStreamPlan, EmittedToken,
@@ -320,11 +322,10 @@ fn build_tile_histograms(
         tokens,
         cache_bits,
         width,
-        true,
         cache.as_mut(),
         |tok| {
             let tile_idx = (y >> huffman_bits) * block_width + (x >> huffman_bits);
-            tile_hists[tile_idx].add_emitted(tok, width, true);
+            tile_hists[tile_idx].add_emitted(tok, width);
             match tok {
                 EmittedToken::Literal(_) | EmittedToken::CacheIdx(_) => {
                     x += 1;
@@ -346,6 +347,28 @@ fn build_tile_histograms(
     );
 
     tile_hists
+}
+
+/// Length-only 5-channel Huffman group used solely during provisional Stage-C tile reassignment
+/// (skips canonical code assignment and 10-way RLE header planning).
+struct ProvisionalGroup {
+    green: ProvisionalHuffmanLengths,
+    red: ProvisionalHuffmanLengths,
+    blue: ProvisionalHuffmanLengths,
+    alpha: ProvisionalHuffmanLengths,
+    dist: ProvisionalHuffmanLengths,
+}
+
+impl ProvisionalGroup {
+    fn from_histogram(hist: &HistogramSet) -> Self {
+        Self {
+            green: ProvisionalHuffmanLengths::build(&hist.green),
+            red: ProvisionalHuffmanLengths::build(&hist.red),
+            blue: ProvisionalHuffmanLengths::build(&hist.blue),
+            alpha: ProvisionalHuffmanLengths::build(&hist.alpha),
+            dist: ProvisionalHuffmanLengths::build(&hist.dist),
+        }
+    }
 }
 
 /// Sparse non-zero `(symbol, freq)` bins extracted once per tile so final reassignment never
@@ -381,7 +404,7 @@ impl SparseTileBins {
         }
     }
 
-    fn score_under_group(&self, group: &HuffmanTreeGroup) -> u64 {
+    fn score_under_group(&self, group: &ProvisionalGroup) -> u64 {
         const ABSENT_PENALTY: u64 = 16;
         let mut bits = 0u64;
         for &(sym, f) in &self.green {
@@ -434,11 +457,11 @@ pub(crate) fn build_meta_huffman_plan(
     width: usize,
     height: usize,
     cache_bits: u8,
-    max_subimage_cache_bits: u8,
     single_exact_bits: u64,
-    explicit_bits: Option<u8>,
-    max_tiles: usize,
+    parent_config: EncodeConfig,
 ) -> Option<(MetaHuffmanPlan, u64)> {
+    let explicit_bits = parent_config.meta_huffman_bits;
+    let max_tiles = parent_config.meta_huffman_max_tiles;
     if explicit_bits.is_none() && argb.len() < MIN_META_HUFFMAN_PIXELS {
         return None;
     }
@@ -478,9 +501,9 @@ pub(crate) fn build_meta_huffman_plan(
         return None;
     }
 
-    let initial_groups: Vec<HuffmanTreeGroup> = alive_indices
+    let initial_groups: Vec<ProvisionalGroup> = alive_indices
         .iter()
-        .map(|&idx| clusters[idx].hist.build_trees_with_group_cost().0)
+        .map(|&idx| ProvisionalGroup::from_histogram(&clusters[idx].hist))
         .collect();
 
     // Keep group IDs in `u32` (with `u32::MAX` sentinel) until compaction confirms `<= u16::MAX`.
@@ -582,7 +605,8 @@ pub(crate) fn build_meta_huffman_plan(
     let entropy_image_plan = select_subimage_stream_plan(
         &entropy_image_data,
         block_width,
-        ENTROPY_SUBIMAGE_CACHE_BITS.min(max_subimage_cache_bits),
+        ENTROPY_SUBIMAGE_CACHE_BITS,
+        parent_config,
     );
 
     let cache_header_bits = 1 + if cache_bits > 0 { 4 } else { 0 };
@@ -1072,7 +1096,7 @@ mod tests {
             bw.write_bit(false).unwrap();
             bw.write_bits(0, 3).unwrap();
             bw.write_bit(false).unwrap(); // no transforms
-            crate::lossless::encoder::write_image_stream_plan(&mut bw, &argb, &plan, w, true, true)
+            crate::lossless::encoder::write_image_stream_plan(&mut bw, &argb, &plan, w, true)
                 .unwrap();
             bw.flush().unwrap();
         }

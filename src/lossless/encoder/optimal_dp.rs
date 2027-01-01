@@ -5,7 +5,7 @@ use super::cost::{prefix_encode, prefix_extra_bits};
 use super::huffman::HuffmanCode;
 use super::lz77::{
     argb_alpha, argb_blue, argb_green, argb_red, common_match_len, distance_to_plane_code,
-    precompute_box_dists, BackwardRefs, DistExtentCache, RefToken, SlidingHashChain,
+    BackwardRefs, BoxNeighborDists, DistExtentCache, RefToken, SlidingHashChain,
     BOX_SINGLE_PIXEL_NEIGHBORS, MAX_MATCH_LENGTH, NUM_DISTANCE_CODES, NUM_GREEN_AND_LENGTH_CODES,
 };
 use super::stream_plan::{EntropyCoding, HuffmanTreeGroup};
@@ -258,88 +258,66 @@ fn insert_pareto(cands: &mut [MatchCand; 24], count: &mut usize, len: u16, dist:
 
 /// Computes the minimum-cost backward-reference parse for `argb` under `cost_model` using
 /// bounded-memory segmented TraceBack DP, writing coalesced tokens into `out`.
+///
+/// Returns `false` (clearing `out`) if the emitted token count would exceed `max_tokens`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn optimal_dp_parse_into(
     argb: &[u32],
     width: usize,
-    use_distance_map: bool,
     box_only: bool,
     cache_bits: u8,
     cost_model: &CostModel,
     max_chain: usize,
-    chain: &mut SlidingHashChain,
+    max_tokens: usize,
+    chain: Option<&mut SlidingHashChain>,
     out: &mut BackwardRefs,
-) {
+) -> bool {
     optimal_dp_parse_segmented(
         argb,
         width,
-        use_distance_map,
         box_only,
         cache_bits,
         cost_model,
         max_chain,
         DP_SEGMENT_SIZE,
+        max_tokens,
         chain,
         out,
-    );
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn optimal_dp_parse_segmented(
     argb: &[u32],
     width: usize,
-    use_distance_map: bool,
     box_only: bool,
     cache_bits: u8,
     cost_model: &CostModel,
     max_chain: usize,
     segment_size: usize,
-    chain: &mut SlidingHashChain,
+    max_tokens: usize,
+    mut chain: Option<&mut SlidingHashChain>,
     out: &mut BackwardRefs,
-) {
+) -> bool {
     out.clear();
     let n = argb.len();
     if n == 0 {
-        return;
+        return true;
     }
     let seg_cap = segment_size.max(1).min(n);
 
-    chain.reset();
+    if let Some(c) = chain.as_deref_mut() {
+        c.reset();
+    }
     let mut cache = (cache_bits > 0).then(|| ColorCache::new(cache_bits));
 
-    // Precompute the exact direct 2D neighbor distances tracked with O(N) amortized extents.
-    let mut direct_dists = [0usize; 4];
-    let mut direct_count = 0usize;
-    direct_dists[direct_count] = 1;
-    direct_count += 1;
-    if use_distance_map && width > 1 {
-        direct_dists[direct_count] = width;
-        direct_count += 1;
-        if width > 2 {
-            direct_dists[direct_count] = width - 1;
-            direct_count += 1;
-        }
-        direct_dists[direct_count] = width + 1;
-        direct_count += 1;
-    }
-    let active_direct = &direct_dists[..direct_count];
+    // Shared disjoint `(direct, box_only)` 2D neighborhood distances for `width`.
+    let dists = BoxNeighborDists::for_width(width);
+    let active_direct = dists.direct_slice();
+    let box_only_dists = dists.box_only_slice();
+    let box_single_dists = dists.box_single_slice();
     let mut direct_end = [0usize; 4];
     let mut extent_cache = DistExtentCache::default();
-
-    // Filter `box_dists` strictly against the exact active direct distances above.
-    let mut box_dists_buf = [0usize; BOX_SINGLE_PIXEL_NEIGHBORS];
-    let mut box_dists_len = 0usize;
-    if use_distance_map {
-        let raw_len = precompute_box_dists(width, &mut box_dists_buf);
-        for i in 0..raw_len {
-            let d = box_dists_buf[i];
-            if !active_direct.contains(&d) {
-                box_dists_buf[box_dists_len] = d;
-                box_dists_len += 1;
-            }
-        }
-    }
-    let box_dists = &box_dists_buf[..box_dists_len];
 
     // Bounded reusable segment DP scratch (<= 2.5 MiB for default 262_144 segment).
     let mut dp_cost = vec![f32::INFINITY; seg_cap + 1];
@@ -365,7 +343,9 @@ pub(crate) fn optimal_dp_parse_segmented(
             let base = dp_cost[rel];
             let pixel = argb[pos];
 
-            chain.advance_to(argb, pos);
+            if let Some(c) = chain.as_deref_mut() {
+                c.advance_to(argb, pos);
+            }
             let cache_hit = cache.as_mut().and_then(|c| c.lookup_or_insert(pixel));
 
             if !base.is_finite() {
@@ -403,7 +383,7 @@ pub(crate) fn optimal_dp_parse_segmented(
                 }
                 let rem = (run_end - pos).min(seg_max_len);
                 if rem >= CONSTANT_RUN_FAST_THRESHOLD {
-                    let pc1 = distance_to_plane_code(width, 1, use_distance_map);
+                    let pc1 = distance_to_plane_code(width, 1);
                     let dc1 = group.dist_cost(pc1);
                     let c = base + dc1 + group.length_cost(rem);
                     let dst = rel + rem;
@@ -428,11 +408,7 @@ pub(crate) fn optimal_dp_parse_segmented(
             let mut best_overall_len = 0usize;
             let mut best_far_len = 1usize;
             let mut best_far_dc = f32::INFINITY;
-            let max_2d_dist = if use_distance_map {
-                (7 * width + 8).min(pos)
-            } else {
-                0
-            };
+            let max_2d_dist = (7 * width + 8).min(pos);
 
             let mut consider_len1 = |dist: usize, pc: u32, dc: f32| {
                 if pc <= 4 || cache_hit.is_none() {
@@ -466,7 +442,7 @@ pub(crate) fn optimal_dp_parse_segmented(
                     if mlen > best_overall_len {
                         best_overall_len = mlen;
                     }
-                    let pc = distance_to_plane_code(width, d, use_distance_map);
+                    let pc = dists.direct_pc[slot];
                     let dc = group.dist_cost(pc);
                     if !box_only && d > max_2d_dist && mlen > best_far_len {
                         best_far_len = mlen;
@@ -480,46 +456,71 @@ pub(crate) fn optimal_dp_parse_segmented(
                 }
             }
 
-            chain.for_each_dp_chain_match(
-                argb,
-                pos,
-                seg_max_len,
-                width,
-                use_distance_map,
-                box_only,
-                max_chain,
-                best_overall_len,
-                best_far_len,
-                best_far_dc,
-                &group.dist_sym,
-                &group.min_dist_cost_from_sym,
-                &mut extent_cache,
-                |mlen, dist| {
-                    let pc = distance_to_plane_code(width, dist, use_distance_map);
-                    let dc = group.dist_cost(pc);
-                    if mlen == 1 {
-                        consider_len1(dist, pc, dc);
-                    } else {
-                        insert_pareto(&mut cands, &mut cand_count, mlen as u16, dist as u32, dc);
-                    }
-                },
-            );
-
-            // Inspect remaining 1-pixel 2D neighbors only when a box copy can beat `single_cost`
-            // and `best_len1`.
-            let len1_floor = best_len1.map_or(single_cost, |(_, c)| c.min(single_cost));
-            if use_distance_map && !box_dists.is_empty() && group.min_box1_cost < len1_floor {
-                for &dist in box_dists {
+            if box_only {
+                // Direct zero-hash-chain scan over all remaining `<= 28` offsets with plane_code <= 32.
+                for (i, &dist) in box_only_dists.iter().enumerate() {
                     if dist > pos || argb[pos - dist] != pixel {
                         continue;
                     }
-                    let pc = distance_to_plane_code(width, dist, true);
-                    if pc > 4 && cache_hit.is_some() {
-                        continue;
+                    let pc = dists.box_only_pc[i];
+                    let dc = group.dist_cost(pc);
+                    if i < dists.box_single_len {
+                        consider_len1(dist, pc, dc);
                     }
-                    let c1 = group.dist_cost(pc) + group.length_cost(1);
-                    if best_len1.map_or(true, |(_, prev)| c1 < prev) {
-                        best_len1 = Some((dist as u32, c1));
+                    if seg_max_len >= 2 && argb[pos - dist + 1] == argb[pos + 1] {
+                        let mlen =
+                            2 + common_match_len(argb, pos - dist + 2, pos + 2, seg_max_len - 2);
+                        insert_pareto(&mut cands, &mut cand_count, mlen as u16, dist as u32, dc);
+                    }
+                }
+            } else {
+                if let Some(c) = chain.as_deref() {
+                    c.for_each_dp_chain_match(
+                        argb,
+                        pos,
+                        seg_max_len,
+                        width,
+                        max_chain,
+                        best_overall_len,
+                        best_far_len,
+                        best_far_dc,
+                        &group.dist_sym,
+                        &group.min_dist_cost_from_sym,
+                        &mut extent_cache,
+                        |mlen, dist| {
+                            let pc = distance_to_plane_code(width, dist);
+                            let dc = group.dist_cost(pc);
+                            if mlen == 1 {
+                                consider_len1(dist, pc, dc);
+                            } else {
+                                insert_pareto(
+                                    &mut cands,
+                                    &mut cand_count,
+                                    mlen as u16,
+                                    dist as u32,
+                                    dc,
+                                );
+                            }
+                        },
+                    );
+                }
+
+                // Inspect remaining 1-pixel 2D neighbors only when a box copy can beat `single_cost`
+                // and `best_len1`.
+                let len1_floor = best_len1.map_or(single_cost, |(_, c)| c.min(single_cost));
+                if !box_single_dists.is_empty() && group.min_box1_cost < len1_floor {
+                    for (i, &dist) in box_single_dists.iter().enumerate() {
+                        if dist > pos || argb[pos - dist] != pixel {
+                            continue;
+                        }
+                        let pc = dists.box_only_pc[i];
+                        if pc > 4 && cache_hit.is_some() {
+                            continue;
+                        }
+                        let c1 = group.dist_cost(pc) + group.length_cost(1);
+                        if best_len1.map_or(true, |(_, prev)| c1 < prev) {
+                            best_len1 = Some((dist as u32, c1));
+                        }
                     }
                 }
             }
@@ -610,14 +611,19 @@ pub(crate) fn optimal_dp_parse_segmented(
             }
         }
         for &tok in seg_tokens.iter().rev() {
-            match tok {
-                RefToken::Literals(_) => out.push_literal(),
-                RefToken::Copy { len, dist } => out.push_copy(len, dist),
+            let ok = match tok {
+                RefToken::Literals(_) => out.try_push_literal(max_tokens),
+                RefToken::Copy { len, dist } => out.try_push_copy(len, dist, max_tokens),
+            };
+            if !ok {
+                return false;
             }
         }
 
         seg_start = seg_end;
     }
+
+    true
 }
 
 #[cfg(test)]
@@ -714,18 +720,18 @@ mod tests {
 
         let mut chain = SlidingHashChain::new(argb.len());
         let mut refs = BackwardRefs::default();
-        optimal_dp_parse_segmented(
+        assert!(optimal_dp_parse_segmented(
             &argb,
             width,
-            true,
             false,
             6,
             &cost_model,
             32,
             64,
-            &mut chain,
+            crate::lossless::encoder::lz77::MAX_SPECULATIVE_TOKENS,
+            Some(&mut chain),
             &mut refs,
-        );
+        ));
 
         // Verify at least one copy reaches across a 64-pixel segment boundary (`dist >= 64`).
         assert!(
@@ -734,6 +740,22 @@ mod tests {
                 .any(|t| matches!(t, RefToken::Copy { dist, .. } if *dist >= 64)),
             "expected cross-segment backward copy with dist >= 64"
         );
+
+        // Verify DP token-budget abort returns `false` and leaves `out` empty cleanly.
+        let mut aborted = BackwardRefs::default();
+        assert!(!optimal_dp_parse_segmented(
+            &argb,
+            width,
+            false,
+            6,
+            &cost_model,
+            32,
+            64,
+            2,
+            Some(&mut chain),
+            &mut aborted,
+        ));
+        assert!(aborted.tokens.is_empty());
 
         let tokens = TokenSource::Explicit(refs);
         let (cb, coding, exact_bits) =
@@ -755,7 +777,7 @@ mod tests {
             bw.write_bit(true).unwrap();
             bw.write_bits(0, 3).unwrap();
             bw.write_bit(false).unwrap();
-            write_image_stream_plan(&mut bw, &argb, &plan, width, true, true).unwrap();
+            write_image_stream_plan(&mut bw, &argb, &plan, width, true).unwrap();
             bw.flush().unwrap();
         }
         assert_dual_decode_rgba(
@@ -887,7 +909,7 @@ mod tests {
             bw.write_bit(true).unwrap();
             bw.write_bits(0, 3).unwrap();
             bw.write_bit(false).unwrap();
-            write_image_stream_plan(&mut bw, &argb, &plan, width, true, true).unwrap();
+            write_image_stream_plan(&mut bw, &argb, &plan, width, true).unwrap();
             bw.flush().unwrap();
         }
         assert!(
@@ -925,7 +947,7 @@ mod tests {
             bw.write_bit(true).unwrap();
             bw.write_bits(0, 3).unwrap();
             bw.write_bit(false).unwrap();
-            write_image_stream_plan(&mut bw, &p4_argb, &p4_plan, p4_w, true, true).unwrap();
+            write_image_stream_plan(&mut bw, &p4_argb, &p4_plan, p4_w, true).unwrap();
             bw.flush().unwrap();
         }
         assert!(

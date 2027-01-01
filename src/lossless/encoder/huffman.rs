@@ -130,6 +130,82 @@ struct NormalTreePlan {
     header_bits: u64,
 }
 
+/// Length-only VP8L prefix-code representation for fast provisional tile scoring in Meta-Huffman
+/// (computes Package-Merge code lengths only, skipping canonical codes and RLE header planning).
+#[derive(Clone, Debug)]
+pub(crate) struct ProvisionalHuffmanLengths {
+    table: ProvisionalTable,
+}
+
+#[derive(Clone, Debug)]
+enum ProvisionalTable {
+    Empty,
+    Single(u16),
+    Two { zero: u16, one: u16 },
+    Full(Vec<u8>),
+}
+
+impl ProvisionalHuffmanLengths {
+    /// Builds optimal length-limited Huffman bit lengths (`<= 15`) without canonical codes or
+    /// serialized header planning.
+    pub(crate) fn build(frequencies: &[u32]) -> Self {
+        assert!(!frequencies.is_empty());
+        assert!(frequencies.len() <= usize::from(u16::MAX));
+
+        let (active_count, first_sym, second_sym) = scan_active_symbols(frequencies);
+        let table = match active_count {
+            0 => ProvisionalTable::Empty,
+            1 => ProvisionalTable::Single(first_sym as u16),
+            2 => ProvisionalTable::Two {
+                zero: first_sym as u16,
+                one: second_sym as u16,
+            },
+            _ => {
+                let mut lengths = vec![0u8; frequencies.len()];
+                build_huffman_lengths(frequencies, MAX_HUFFMAN_BITS, &mut lengths);
+                ProvisionalTable::Full(lengths)
+            }
+        };
+        Self { table }
+    }
+
+    /// Returns `Some(bit_length)` if `symbol` is active (including `Some(0)` for a single-symbol
+    /// alphabet), or `None` if absent.
+    #[inline]
+    pub(crate) fn symbol_bit_length(&self, symbol: usize) -> Option<u8> {
+        match &self.table {
+            ProvisionalTable::Empty => None,
+            ProvisionalTable::Single(s) => (symbol == usize::from(*s)).then_some(0),
+            ProvisionalTable::Two { zero, one } => {
+                (symbol == usize::from(*zero) || symbol == usize::from(*one)).then_some(1)
+            }
+            ProvisionalTable::Full(lengths) => {
+                let len = *lengths.get(symbol)?;
+                (len > 0).then_some(len)
+            }
+        }
+    }
+}
+
+#[inline]
+fn scan_active_symbols(frequencies: &[u32]) -> (usize, usize, usize) {
+    let mut active_count = 0usize;
+    let mut first_sym = 0usize;
+    let mut second_sym = 0usize;
+
+    for (sym, &freq) in frequencies.iter().enumerate() {
+        if freq > 0 {
+            if active_count == 0 {
+                first_sym = sym;
+            } else if active_count == 1 {
+                second_sym = sym;
+            }
+            active_count += 1;
+        }
+    }
+    (active_count, first_sym, second_sym)
+}
+
 impl HuffmanCode {
     /// Builds an optimal RFC 9649 prefix code for `frequencies` (alphabet size up to `u16::MAX`).
     pub(crate) fn build(frequencies: &[u32]) -> Self {
@@ -137,20 +213,7 @@ impl HuffmanCode {
         assert!(frequencies.len() <= usize::from(u16::MAX));
 
         let alphabet_size = frequencies.len();
-        let mut active_count = 0usize;
-        let mut first_sym = 0usize;
-        let mut second_sym = 0usize;
-
-        for (sym, &freq) in frequencies.iter().enumerate() {
-            if freq > 0 {
-                if active_count == 0 {
-                    first_sym = sym;
-                } else if active_count == 1 {
-                    second_sym = sym;
-                }
-                active_count += 1;
-            }
-        }
+        let (active_count, first_sym, second_sym) = scan_active_symbols(frequencies);
 
         match active_count {
             0 => Self {

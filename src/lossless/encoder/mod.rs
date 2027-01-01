@@ -25,7 +25,7 @@ use lz77::{
 use stream_plan::{
     stream_tokens_with_cache, BestStreamPlan, EmittedToken, EntropyCoding, HuffmanTreeGroup,
 };
-use transforms::{select_best_transform_plan, write_transforms};
+use transforms::{select_best_transform_plan, write_transforms, FramePixels};
 
 /// Lossless VP8L compression preset trading encoding speed for smaller file size.
 #[non_exhaustive]
@@ -113,9 +113,8 @@ pub(crate) fn encode_image_stream<W: Write>(
     max_cache_bits: u8,
 ) -> io::Result<()> {
     debug_assert_eq!(width * height, argb.len());
-    let use_distance_map = is_argb_img;
-    let plan = stream_plan::select_best_stream_plan(argb, width, use_distance_map, max_cache_bits);
-    write_image_stream_plan(w, argb, &plan, width, is_argb_img, use_distance_map)
+    let plan = stream_plan::select_best_stream_plan(argb, width, is_argb_img, max_cache_bits);
+    write_image_stream_plan(w, argb, &plan, width, is_argb_img)
 }
 
 #[inline]
@@ -123,7 +122,6 @@ fn write_emitted_token<W: Write>(
     w: &mut BitWriter<W>,
     group: &HuffmanTreeGroup,
     width: usize,
-    use_distance_map: bool,
     tok: EmittedToken,
 ) -> io::Result<()> {
     match tok {
@@ -149,7 +147,7 @@ fn write_emitted_token<W: Write>(
             let (len_sym, len_eb, len_ev) = prefix_encode(u32::from(len));
             let (cg, lg) = group.green.encode(256 + usize::from(len_sym));
 
-            let plane_code = distance_to_plane_code(width, dist as usize, use_distance_map);
+            let plane_code = distance_to_plane_code(width, dist as usize);
             let (dist_sym, dist_eb, dist_ev) = prefix_encode(plane_code);
             let (cd, ld) = group.dist.encode(usize::from(dist_sym));
 
@@ -171,7 +169,6 @@ pub(crate) fn write_image_stream_plan<W: Write>(
     plan: &BestStreamPlan,
     width: usize,
     is_argb_img: bool,
-    use_distance_map: bool,
 ) -> io::Result<()> {
     // Color cache header
     if plan.cache_bits > 0 {
@@ -202,9 +199,8 @@ pub(crate) fn write_image_stream_plan<W: Write>(
                 &plan.tokens,
                 plan.cache_bits,
                 width,
-                use_distance_map,
                 cache.as_mut(),
-                |tok| write_emitted_token(w, trees, width, use_distance_map, tok),
+                |tok| write_emitted_token(w, trees, width, tok),
             )
         }
         EntropyCoding::Meta(meta) => {
@@ -216,7 +212,6 @@ pub(crate) fn write_image_stream_plan<W: Write>(
                 &meta.entropy_image_data,
                 &meta.entropy_image_plan,
                 meta.block_width,
-                false,
                 false,
             )?;
 
@@ -239,12 +234,11 @@ pub(crate) fn write_image_stream_plan<W: Write>(
                 &plan.tokens,
                 plan.cache_bits,
                 width,
-                use_distance_map,
                 cache.as_mut(),
                 |tok| {
                     let tile_idx = (y >> huffman_bits) * block_width + (x >> huffman_bits);
                     let group = &meta.groups[usize::from(meta.tile_to_group[tile_idx])];
-                    write_emitted_token(w, group, width, use_distance_map, tok)?;
+                    write_emitted_token(w, group, width, tok)?;
                     match tok {
                         EmittedToken::Literal(_) | EmittedToken::CacheIdx(_) => {
                             x += 1;
@@ -264,6 +258,49 @@ pub(crate) fn write_image_stream_plan<W: Write>(
                     Ok(())
                 },
             )
+        }
+    }
+}
+
+/// Detects uniform single-color frames directly on the caller's raw `&[u8]` buffer before
+/// allocating a `Vec<u32>` raster (including `exact == false` all-`alpha == 0` images).
+fn detect_uniform_pixel(data: &[u8], color: ColorType, exact: bool) -> Option<u32> {
+    match color {
+        ColorType::L8 => {
+            let first = *data.first()?;
+            data.iter()
+                .all(|&l| l == first)
+                .then_some(pack_argb(255, first, first, first))
+        }
+        ColorType::La8 => {
+            let first = [data[0], data[1]];
+            if !exact && first[1] == 0 {
+                data.chunks_exact(2)
+                    .all(|p| p[1] == 0)
+                    .then_some(pack_argb(0, 0, 0, 0))
+            } else {
+                data.chunks_exact(2)
+                    .all(|p| p == first)
+                    .then_some(pack_argb(first[1], first[0], first[0], first[0]))
+            }
+        }
+        ColorType::Rgb8 => {
+            let first = [data[0], data[1], data[2]];
+            data.chunks_exact(3)
+                .all(|p| p == first)
+                .then_some(pack_argb(255, first[0], first[1], first[2]))
+        }
+        ColorType::Rgba8 => {
+            let first = [data[0], data[1], data[2], data[3]];
+            if !exact && first[3] == 0 {
+                data.chunks_exact(4)
+                    .all(|p| p[3] == 0)
+                    .then_some(pack_argb(0, 0, 0, 0))
+            } else {
+                data.chunks_exact(4)
+                    .all(|p| p == first)
+                    .then_some(pack_argb(first[3], first[0], first[1], first[2]))
+            }
         }
     }
 }
@@ -330,6 +367,21 @@ pub(crate) fn encode_frame_lossless_with_config<W: Write>(
         w.write_bits(0x0, 3)?; // version
     }
 
+    // Zero-allocation uniform-frame fast path directly on caller's raw input bytes.
+    if let Some(uniform_argb) = detect_uniform_pixel(data, color, config.exact) {
+        let uniform_plan = BestStreamPlan::uniform(uniform_argb, true);
+        write_transforms(w, &[])?;
+        write_image_stream_plan(
+            w,
+            FramePixels::Uniform.as_slice(),
+            &uniform_plan,
+            width as usize,
+            true,
+        )?;
+        w.flush()?;
+        return Ok(());
+    }
+
     // Pack input pixels into endian-independent 0xAARRGGBB u32s
     let pixels: Vec<u32> = match color {
         ColorType::L8 => data.iter().map(|&l| pack_argb(255, l, l, l)).collect(),
@@ -350,7 +402,7 @@ pub(crate) fn encode_frame_lossless_with_config<W: Write>(
     let plan = select_best_transform_plan(pixels, width as usize, height as usize, color, config);
 
     write_transforms(w, &plan.transforms)?;
-    write_image_stream_plan(w, &plan.pixels, &plan.main_plan, plan.width, true, true)?;
+    write_image_stream_plan(w, plan.pixels.as_slice(), &plan.main_plan, plan.width, true)?;
 
     w.flush()?;
     Ok(())
@@ -363,8 +415,8 @@ mod tests {
 
     use super::color_cache::MAX_COLOR_CACHE_BITS;
     use super::lz77::{
-        find_lz77_refs_into, find_rle_refs_into, BackwardRefs, RefToken, SlidingHashChain,
-        TokenSource, BOX_MAX_CHAIN, MAX_SPECULATIVE_LZ77_TOKENS, STANDARD_MAX_CHAIN,
+        find_box_lz77_refs_into, find_lz77_refs_into, find_rle_refs_into, BackwardRefs, RefToken,
+        SlidingHashChain, TokenSource, MAX_SPECULATIVE_TOKENS, STANDARD_MAX_CHAIN,
     };
     use super::stream_plan::{select_best_stream_plan, HistogramSet};
     use super::*;
@@ -417,7 +469,7 @@ mod tests {
         refs: BackwardRefs,
         cache_bits: u8,
         width: usize,
-        use_distance_map: bool,
+        is_argb_img: bool,
     ) -> BestStreamPlan {
         let tokens = TokenSource::Explicit(refs);
         let mut hist = HistogramSet::new(cache_bits);
@@ -427,10 +479,9 @@ mod tests {
             &tokens,
             cache_bits,
             width,
-            use_distance_map,
             cache.as_mut(),
             |tok| {
-                hist.add_emitted(tok, width, use_distance_map);
+                hist.add_emitted(tok, width);
                 Ok(())
             },
         );
@@ -440,7 +491,7 @@ mod tests {
             cache_bits,
             coding: EntropyCoding::Single(Box::new(trees)),
             box_preferred: false,
-            exact_stream_bits: exact_bits + 1 + u64::from(use_distance_map),
+            exact_stream_bits: exact_bits + 1 + u64::from(is_argb_img),
         }
     }
 
@@ -449,7 +500,6 @@ mod tests {
         width: u32,
         height: u32,
         plan: &BestStreamPlan,
-        use_distance_map: bool,
     ) -> Vec<u8> {
         let mut vp8l = Vec::new();
         {
@@ -460,8 +510,7 @@ mod tests {
             w.write_bit(true).unwrap(); // alpha used
             w.write_bits(0, 3).unwrap(); // version
             w.write_bit(false).unwrap(); // no transforms
-            write_image_stream_plan(&mut w, argb, plan, width as usize, true, use_distance_map)
-                .unwrap();
+            write_image_stream_plan(&mut w, argb, plan, width as usize, true).unwrap();
             w.flush().unwrap();
         }
         wrap_vp8l_in_riff(&vp8l)
@@ -506,10 +555,8 @@ mod tests {
             &argb,
             width,
             &mut chain,
-            true,
             STANDARD_MAX_CHAIN,
-            false,
-            MAX_SPECULATIVE_LZ77_TOKENS,
+            MAX_SPECULATIVE_TOKENS,
             &mut base_refs,
         ));
 
@@ -523,7 +570,6 @@ mod tests {
                 &base_tokens,
                 cache_bits,
                 width,
-                true,
                 Some(&mut cache),
                 |tok| {
                     if first_token.is_none() {
@@ -535,7 +581,7 @@ mod tests {
             assert_eq!(first_token, Some(EmittedToken::Literal(0x0000_0000)));
 
             let plan = build_plan_from_refs(&argb, base_refs.clone(), cache_bits, width, true);
-            let webp = build_raw_vp8l_from_plan(&argb, width as u32, height as u32, &plan, true);
+            let webp = build_raw_vp8l_from_plan(&argb, width as u32, height as u32, &plan);
             assert_dual_decode_rgba(&webp, width as u32, height as u32, &argb);
         }
     }
@@ -554,29 +600,22 @@ mod tests {
             &argb,
             width,
             &mut chain,
-            true,
             STANDARD_MAX_CHAIN,
-            false,
-            MAX_SPECULATIVE_LZ77_TOKENS,
+            MAX_SPECULATIVE_TOKENS,
             &mut lz77,
         ));
         let mut box_refs = BackwardRefs::default();
-        assert!(find_lz77_refs_into(
+        assert!(find_box_lz77_refs_into(
             &argb,
             width,
-            &mut chain,
-            true,
-            BOX_MAX_CHAIN,
-            true,
-            MAX_SPECULATIVE_LZ77_TOKENS,
+            MAX_SPECULATIVE_TOKENS,
             &mut box_refs,
         ));
 
         for refs in [&rle, &lz77, &box_refs] {
             for cache_bits in [0u8, 6u8] {
                 let plan = build_plan_from_refs(&argb, refs.clone(), cache_bits, width, true);
-                let webp =
-                    build_raw_vp8l_from_plan(&argb, width as u32, height as u32, &plan, true);
+                let webp = build_raw_vp8l_from_plan(&argb, width as u32, height as u32, &plan);
                 assert_dual_decode_rgba(&webp, width as u32, height as u32, &argb);
             }
         }
@@ -590,8 +629,58 @@ mod tests {
         let plan = select_best_stream_plan(&argb, width as usize, true, MAX_COLOR_CACHE_BITS);
         assert_eq!(plan.cache_bits, 0);
         assert_eq!(plan.tokens, TokenSource::Uniform);
-        let webp = build_raw_vp8l_from_plan(&argb, width, height, &plan, true);
+        let webp = build_raw_vp8l_from_plan(&argb, width, height, &plan);
         assert_dual_decode_rgba(&webp, width, height, &argb);
+    }
+
+    #[test]
+    fn uniform_ingress_fast_path_covers_all_color_types_and_exact_false() {
+        // Uniform single-color frames across all 4 ColorTypes + exact=false noisy transparent frame.
+        assert_eq!(
+            detect_uniform_pixel(&[42; 16], ColorType::L8, true),
+            Some(pack_argb(255, 42, 42, 42))
+        );
+        assert_eq!(
+            detect_uniform_pixel(&[7, 128].repeat(16), ColorType::La8, true),
+            Some(pack_argb(128, 7, 7, 7))
+        );
+        assert_eq!(
+            detect_uniform_pixel(&[1, 0, 99, 0, 200, 0], ColorType::La8, true),
+            None
+        );
+        assert_eq!(
+            detect_uniform_pixel(&[1, 0, 99, 0, 200, 0], ColorType::La8, false),
+            Some(pack_argb(0, 0, 0, 0))
+        );
+        assert_eq!(
+            detect_uniform_pixel(&[10, 20, 30].repeat(16), ColorType::Rgb8, true),
+            Some(pack_argb(255, 10, 20, 30))
+        );
+        let noisy_transparent = [10u8, 20, 30, 0, 99, 88, 77, 0, 255, 1, 2, 0];
+        assert_eq!(
+            detect_uniform_pixel(&noisy_transparent, ColorType::Rgba8, true),
+            None
+        );
+        assert_eq!(
+            detect_uniform_pixel(&noisy_transparent, ColorType::Rgba8, false),
+            Some(pack_argb(0, 0, 0, 0))
+        );
+
+        // Full encode roundtrip on exact=false all-transparent noisy RGBA frame via both decoders.
+        let mut cfg = EncodeConfig::balanced();
+        cfg.exact = false;
+        let mut vp8l = Vec::new();
+        encode_frame_lossless_with_config(
+            &mut vp8l,
+            &noisy_transparent,
+            3,
+            1,
+            ColorType::Rgba8,
+            cfg,
+            false,
+        )
+        .unwrap();
+        assert_dual_decode_rgba(&wrap_vp8l_in_riff(&vp8l), 3, 1, &[0, 0, 0]);
     }
 
     #[test]
@@ -611,45 +700,49 @@ mod tests {
             tokens: vec![RefToken::Literals(width * height)],
         };
         let plan = build_plan_from_refs(&argb, refs, 1, width as usize, true);
-        let webp = build_raw_vp8l_from_plan(&argb, width, height, &plan, true);
+        let webp = build_raw_vp8l_from_plan(&argb, width, height, &plan);
         assert_dual_decode_rgba(&webp, width, height, &argb);
     }
 
     #[test]
     fn dual_decoder_subimage_stream_via_predictor_transform() {
-        // Verify `encode_image_stream(..., is_argb_img = false, ...)` emits real unmapped
-        // backward copies (`use_distance_map = false`) on a repeating 8x8 predictor sub-image
-        // and that asymmetric residuals (Left vs Top) decode to the exact independent ground truth
-        // in BOTH image-webp and libwebp.
+        // Verify `encode_image_stream(..., is_argb_img = false, ...)` emits real 2D distance-mapped
+        // backward copies (`plane_code <= 120`, matching both `libwebp` and `image-webp` decoders)
+        // on a repeating 8x8 predictor sub-image and that asymmetric residuals decode bit-for-bit
+        // to the exact independent ground truth in BOTH image-webp and libwebp.
         let width = 32usize;
         let height = 32usize;
         let size_bits = 2u8; // 4x4 blocks -> 8x8 predictor sub-image (64 pixels)
         let pred_w = 8usize;
         let pred_h = 8usize;
 
-        // Repeating 4-block pattern `[1 (Left), 2 (Top), 1, 2]` across all 64 predictor entries.
-        let pred_modes: Vec<u8> = (0..pred_w * pred_h)
-            .map(|i| if (i % 4) % 2 == 0 { 1 } else { 2 })
+        // Distinct 8-element row repeated vertically so vertical 2D copies (`dist = pred_w = 8`,
+        // `plane_code = 1`) fire on the sub-image stream.
+        let row_pattern = [1u8, 2, 1, 1, 2, 2, 1, 2];
+        let pred_modes: Vec<u8> = (0..pred_h)
+            .flat_map(|_| row_pattern.iter().copied())
             .collect();
         let pred_argb: Vec<u32> = pred_modes
             .iter()
             .map(|&m| pack_argb(255, 0, m, 0))
             .collect();
 
-        // Confirm the sub-image plan actually emits unmapped backward copies (`dist + 120`).
+        // Confirm the sub-image plan emits a real 2D-mapped copy (`plane_code <= 120`).
         let pred_plan = select_best_stream_plan(&pred_argb, pred_w, false, 4);
-        let mut pred_has_copy = false;
+        let mut pred_has_2d_copy = false;
         let Ok(()) = pred_plan
             .tokens
             .for_each_token::<Infallible, _>(&pred_argb, |t| {
-                if matches!(t, RefToken::Copy { .. }) {
-                    pred_has_copy = true;
+                if let RefToken::Copy { dist, .. } = t {
+                    if distance_to_plane_code(pred_w, dist as usize) <= 120 {
+                        pred_has_2d_copy = true;
+                    }
                 }
                 Ok(())
             });
         assert!(
-            pred_has_copy,
-            "expected repeating predictor sub-image to emit unmapped backward copies"
+            pred_has_2d_copy,
+            "expected repeating predictor sub-image to emit 2D distance-mapped backward copies"
         );
 
         // Asymmetric residuals so Left (mode 1) and Top (mode 2) reconstruct completely different pixels.
@@ -710,7 +803,7 @@ mod tests {
             w.write_bit(true).unwrap();
             w.write_bits(0, 2).unwrap();
             w.write_bits(u64::from(size_bits - 2), 3).unwrap();
-            write_image_stream_plan(&mut w, &pred_argb, &pred_plan, pred_w, false, false).unwrap();
+            write_image_stream_plan(&mut w, &pred_argb, &pred_plan, pred_w, false).unwrap();
 
             // End of transforms
             w.write_bit(false).unwrap();

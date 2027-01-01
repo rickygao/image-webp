@@ -90,6 +90,20 @@ impl ChannelHistograms {
         HuffmanCode::build(&self.channels[1]).total_bits(&self.channels[1])
             + HuffmanCode::build(&self.channels[2]).total_bits(&self.channels[2])
     }
+
+    /// Returns `true` when channel `ch` (`0=G, 1=R, 2=B, 3=A`) takes at most 1 distinct value.
+    pub(crate) fn is_singleton(&self, ch: usize) -> bool {
+        let mut non_zero = 0u32;
+        for &c in &self.channels[ch] {
+            if c > 0 {
+                non_zero += 1;
+                if non_zero > 1 {
+                    return false;
+                }
+            }
+        }
+        true
+    }
 }
 
 /// Computes `ceil(size / 2^bits)` matching RFC 9649 sub-image dimension rules.
@@ -118,6 +132,24 @@ pub(crate) fn apply_subtract_green(argb: &mut [u32]) {
     }
 }
 
+/// Pixel payload for a compiled VP8L frame, avoiding any heap allocation on uniform frames.
+pub(crate) enum FramePixels {
+    /// Uniform single-color frame (0-byte pixel buffer; `write_image_stream_plan` emits 0 payload bits).
+    Uniform,
+    /// Full-resolution or palette-packed `0xAARRGGBB` pixel raster.
+    Raster(Vec<u32>),
+}
+
+impl FramePixels {
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Uniform => &[],
+            Self::Raster(v) => v.as_slice(),
+        }
+    }
+}
+
 /// A compiled transform sub-image ready for exact bit accounting and recursive emission.
 #[derive(Clone)]
 pub(crate) struct CompiledSubImage {
@@ -127,8 +159,13 @@ pub(crate) struct CompiledSubImage {
 }
 
 impl CompiledSubImage {
-    fn compile(data: Vec<u32>, width: usize, max_cache_bits: u8) -> Self {
-        let plan = select_subimage_stream_plan(&data, width, max_cache_bits);
+    fn compile(
+        data: Vec<u32>,
+        width: usize,
+        local_cache_cap: u8,
+        parent_config: EncodeConfig,
+    ) -> Self {
+        let plan = select_subimage_stream_plan(&data, width, local_cache_cap, parent_config);
         Self { width, data, plan }
     }
 }
@@ -177,14 +214,7 @@ impl AppliedTransform {
             } => {
                 w.write_bits(0b00, 2)?;
                 w.write_bits(u64::from(*size_bits - 2), 3)?;
-                write_image_stream_plan(
-                    w,
-                    &subimage.data,
-                    &subimage.plan,
-                    subimage.width,
-                    false,
-                    false,
-                )
+                write_image_stream_plan(w, &subimage.data, &subimage.plan, subimage.width, false)
             }
             Self::CrossColor {
                 size_bits,
@@ -192,27 +222,13 @@ impl AppliedTransform {
             } => {
                 w.write_bits(0b01, 2)?;
                 w.write_bits(u64::from(*size_bits - 2), 3)?;
-                write_image_stream_plan(
-                    w,
-                    &subimage.data,
-                    &subimage.plan,
-                    subimage.width,
-                    false,
-                    false,
-                )
+                write_image_stream_plan(w, &subimage.data, &subimage.plan, subimage.width, false)
             }
             Self::SubtractGreen => w.write_bits(0b10, 2),
             Self::ColorIndexing { subimage } => {
                 w.write_bits(0b11, 2)?;
                 w.write_bits((subimage.data.len() - 1) as u64, 8)?;
-                write_image_stream_plan(
-                    w,
-                    &subimage.data,
-                    &subimage.plan,
-                    subimage.width,
-                    false,
-                    false,
-                )
+                write_image_stream_plan(w, &subimage.data, &subimage.plan, subimage.width, false)
             }
         }
     }
@@ -233,7 +249,7 @@ pub(crate) fn write_transforms<W: Write>(
 pub(crate) struct TransformedFramePlan {
     pub(crate) transforms: Vec<AppliedTransform>,
     pub(crate) width: usize,
-    pub(crate) pixels: Vec<u32>,
+    pub(crate) pixels: FramePixels,
     pub(crate) main_plan: BestStreamPlan,
     pub(crate) total_bits: u64,
 }
@@ -242,7 +258,7 @@ impl TransformedFramePlan {
     fn from_parts(
         transforms: Vec<AppliedTransform>,
         width: usize,
-        pixels: Vec<u32>,
+        pixels: FramePixels,
         main_plan: BestStreamPlan,
     ) -> Self {
         let transform_bits: u64 = transforms.iter().map(AppliedTransform::exact_bits).sum();
@@ -256,6 +272,32 @@ impl TransformedFramePlan {
             total_bits,
         }
     }
+}
+
+/// Fast sampled check for exact 2D pixel repetition (`L` or `T` neighbor matches).
+///
+/// Used in Multi-Config Crunch to avoid running a full speculative un-predicted LZ77 + Box + Cache
+/// pass on continuous-tone photos where Predictor strongly reduced entropy (`pred < 0.92 * orig`)
+/// and exact raw pixel repetition is negligible (`< 5%`).
+fn has_spatial_repetition(argb: &[u32], width: usize) -> bool {
+    let n = argb.len();
+    if n < 256 || width < 2 {
+        return true;
+    }
+    let start = width.max(1);
+    let step = ((n - start) / 1024).max(1);
+    let mut samples = 0usize;
+    let mut matches = 0usize;
+    let mut i = start;
+    while i < n {
+        let p = argb[i];
+        if p == argb[i - 1] || p == argb[i - width] {
+            matches += 1;
+        }
+        samples += 1;
+        i += step;
+    }
+    matches * 20 >= samples
 }
 
 /// Computes exact total frame bits (`transforms + stop bit + main stream`) for a candidate.
@@ -279,8 +321,15 @@ fn consider_candidate_reusing_buf(
         Some(incumbent) if bits < incumbent.total_bits => {
             incumbent.transforms = transforms;
             incumbent.width = width;
-            incumbent.pixels.clear();
-            incumbent.pixels.extend_from_slice(pixels);
+            match &mut incumbent.pixels {
+                FramePixels::Raster(buf) => {
+                    buf.clear();
+                    buf.extend_from_slice(pixels);
+                }
+                FramePixels::Uniform => {
+                    incumbent.pixels = FramePixels::Raster(pixels.to_vec());
+                }
+            }
             incumbent.main_plan = main_plan;
             incumbent.total_bits = bits;
         }
@@ -288,7 +337,7 @@ fn consider_candidate_reusing_buf(
             *best = Some(TransformedFramePlan {
                 transforms,
                 width,
-                pixels: pixels.to_vec(),
+                pixels: FramePixels::Raster(pixels.to_vec()),
                 main_plan,
                 total_bits: bits,
             });
@@ -310,7 +359,8 @@ fn evaluate_palette_candidate(
     let pal_sub = CompiledSubImage::compile(
         pal.delta_palette,
         pal_len,
-        PALETTE_SUBIMAGE_CACHE_BITS.min(config.max_cache_bits),
+        PALETTE_SUBIMAGE_CACHE_BITS,
+        config,
     );
 
     let main_plan = select_stream_plan_with_config(&pal.pixels, pal_width, height, true, config);
@@ -334,8 +384,12 @@ fn evaluate_palette_candidate(
             fast_pred,
             true,
         );
-        let pred_sub =
-            CompiledSubImage::compile(pred.modes, pred.block_width, PREDICTOR_SUBIMAGE_CACHE_BITS);
+        let pred_sub = CompiledSubImage::compile(
+            pred.modes,
+            pred.block_width,
+            PREDICTOR_SUBIMAGE_CACHE_BITS,
+            config,
+        );
         let pred_bits = pred.residual_hists.exact_bits(false, false);
         if pred_bits + pred_sub.plan.exact_stream_bits + 6 < orig_bits {
             apply_predictor_in_place(
@@ -362,7 +416,12 @@ fn evaluate_palette_candidate(
                     },
                 ];
                 return (
-                    TransformedFramePlan::from_parts(transforms, pal_width, pal.pixels, pred_main),
+                    TransformedFramePlan::from_parts(
+                        transforms,
+                        pal_width,
+                        FramePixels::Raster(pal.pixels),
+                        pred_main,
+                    ),
                     pal_pack_bits,
                 );
             }
@@ -378,7 +437,12 @@ fn evaluate_palette_candidate(
 
     let transforms = vec![AppliedTransform::ColorIndexing { subimage: pal_sub }];
     (
-        TransformedFramePlan::from_parts(transforms, pal_width, pal.pixels, main_plan),
+        TransformedFramePlan::from_parts(
+            transforms,
+            pal_width,
+            FramePixels::Raster(pal.pixels),
+            main_plan,
+        ),
         pal_pack_bits,
     )
 }
@@ -416,13 +480,17 @@ pub(crate) fn select_best_transform_plan(
     if let Some(&first) = raw_argb.first() {
         if raw_argb.iter().all(|&p| p == first) {
             let main_plan = BestStreamPlan::uniform(first, true);
-            return TransformedFramePlan::from_parts(Vec::new(), width, raw_argb, main_plan);
+            return TransformedFramePlan::from_parts(
+                Vec::new(),
+                width,
+                FramePixels::Uniform,
+                main_plan,
+            );
         }
     }
 
     let is_crunch = config.crunch == CrunchMode::MultiConfig;
-    let defer_dp_to_winner =
-        is_crunch && !config.extra_crunch_candidates && config.dp_iterations > 0;
+    let defer_dp_to_winner = is_crunch && config.dp_iterations > 0;
     let cand_cfg = if defer_dp_to_winner {
         let mut c = config;
         c.dp_iterations = 0;
@@ -493,7 +561,7 @@ pub(crate) fn select_best_transform_plan(
                     pal_plan = TransformedFramePlan {
                         transforms: delta_transforms,
                         width: delta_width,
-                        pixels: restored.pixels,
+                        pixels: FramePixels::Raster(restored.pixels),
                         main_plan: delta_main,
                         total_bits: delta_bits,
                     };
@@ -589,11 +657,16 @@ pub(crate) fn select_best_transform_plan(
                     pred.modes,
                     pred.block_width,
                     PREDICTOR_SUBIMAGE_CACHE_BITS,
+                    config,
                 );
                 let pred_bits = pred.residual_hists.exact_bits(is_color, is_alpha);
                 let pred_total_est = pred_bits + pred_sub.plan.exact_stream_bits + 6;
 
-                if is_crunch && pred_total_est < orig_bits {
+                let try_no_pred = is_crunch
+                    && pred_total_est < orig_bits
+                    && (pred_total_est * 100 >= orig_bits * 92
+                        || has_spatial_repetition(&spatial_pixels, width));
+                if try_no_pred {
                     let (sg_greedy, sg_chain) =
                         select_greedy_stream_plan(&spatial_pixels, width, true, cand_cfg);
                     let competitive_vs_pred =
@@ -678,7 +751,8 @@ pub(crate) fn select_best_transform_plan(
             let cc_sub = CompiledSubImage::compile(
                 cc.data,
                 cc.block_width,
-                CROSS_COLOR_SUBIMAGE_CACHE_BITS.min(config.max_cache_bits),
+                CROSS_COLOR_SUBIMAGE_CACHE_BITS,
+                config,
             );
             spatial_transforms.push(AppliedTransform::CrossColor {
                 size_bits: cc.size_bits,
@@ -687,26 +761,56 @@ pub(crate) fn select_best_transform_plan(
         }
     }
 
-    let spatial_main =
-        select_stream_plan_with_config(&spatial_pixels, width, height, true, cand_cfg);
-    let spatial_plan =
-        TransformedFramePlan::from_parts(spatial_transforms, width, spatial_pixels, spatial_main);
+    let (spatial_greedy, spatial_chain) =
+        select_greedy_stream_plan(&spatial_pixels, width, true, cand_cfg);
+    let (spatial_main, spatial_chain) = if defer_dp_to_winner {
+        (
+            super::stream_plan::apply_meta_huffman(
+                &spatial_pixels,
+                width,
+                height,
+                true,
+                cand_cfg,
+                spatial_greedy,
+            ),
+            spatial_chain,
+        )
+    } else {
+        (
+            refine_stream_plan(
+                &spatial_pixels,
+                width,
+                height,
+                true,
+                cand_cfg,
+                spatial_greedy,
+                spatial_chain,
+            ),
+            None,
+        )
+    };
+    let spatial_plan = TransformedFramePlan::from_parts(
+        spatial_transforms,
+        width,
+        FramePixels::Raster(spatial_pixels),
+        spatial_main,
+    );
 
-    let mut winner = match best_plan {
-        Some(prev) if prev.total_bits < spatial_plan.total_bits => prev,
-        _ => spatial_plan,
+    let (mut winner, winner_chain) = match best_plan {
+        Some(prev) if prev.total_bits < spatial_plan.total_bits => (prev, None),
+        _ => (spatial_plan, spatial_chain),
     };
 
     if defer_dp_to_winner {
-        // Run ONLY Optimal DP on the already Meta-Huffman-evaluated winner (never repeat Meta).
+        // Run ONLY Optimal DP on the already Meta-Huffman-evaluated winner (reusing its hash chain).
         let refined = apply_optimal_dp(
-            &winner.pixels,
+            winner.pixels.as_slice(),
             winner.width,
             height,
             true,
             config,
             winner.main_plan,
-            None,
+            winner_chain,
         );
         winner = TransformedFramePlan::from_parts(
             winner.transforms,
@@ -807,10 +911,9 @@ mod tests {
             write_transforms(&mut w, &plan.transforms).unwrap();
             write_image_stream_plan(
                 &mut w,
-                &plan.pixels,
+                plan.pixels.as_slice(),
                 &plan.main_plan,
                 plan.width,
-                true,
                 true,
             )
             .unwrap();

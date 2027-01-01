@@ -18,7 +18,7 @@ const NEIGHBOR_MODE_BONUS_BITS: f64 = 2.0;
 pub(crate) struct PredictorPlan {
     pub(crate) size_bits: u8,
     pub(crate) block_width: usize,
-    /// Sub-image storing `pack_argb(0, 0, mode, 0)` per tile (`block_width * block_height`).
+    /// Sub-image storing `pack_argb(255, 0, mode, 0)` per tile (`block_width * block_height`).
     pub(crate) modes: Vec<u32>,
     /// Exact residual channel histograms (`[G, R, B, A]`) for profitability gating and Cross-Color.
     pub(crate) residual_hists: ChannelHistograms,
@@ -30,7 +30,7 @@ pub(crate) fn choose_predictor_size_bits(width: usize, height: usize) -> u8 {
     let pixels = width * height;
     if pixels <= 16_384 {
         3 // 8x8 tiles
-    } else if pixels <= 4_194_304 {
+    } else if pixels < 1_048_576 {
         4 // 16x16 tiles
     } else {
         5 // 32x32 tiles

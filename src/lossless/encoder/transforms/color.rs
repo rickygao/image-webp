@@ -88,6 +88,14 @@ pub(crate) fn select_cross_color_multipliers(
     if baseline_rb_bits <= MIN_CROSS_COLOR_BASELINE_RB_BITS {
         return None;
     }
+
+    // Zero-signal predictor bailout: constant G carries no information for predicting R or B, and
+    // constant G + R carry no information for either channel.
+    let g_const = baseline_hists.is_singleton(0);
+    let r_const = baseline_hists.is_singleton(1);
+    if g_const && r_const {
+        return None;
+    }
     let baseline_bits = baseline_rb_bits as f64;
 
     let size_bits = choose_color_size_bits(width, height);
@@ -98,7 +106,8 @@ pub(crate) fn select_cross_color_multipliers(
     let table = slog2_table();
     let mut accum_r = [0u32; 256];
     let mut accum_b = [0u32; 256];
-    let mut scratch_hist = SparseHist::new();
+    let mut best_hist = SparseHist::new();
+    let mut cand_hist = SparseHist::new();
 
     let mut data = vec![0u32; block_width * block_height];
     let mut any_nonzero = false;
@@ -117,27 +126,25 @@ pub(crate) fn select_cross_color_multipliers(
             let (g2r_ols, g2b_ols, r2b_ols) =
                 estimate_tile_multipliers_ols(argb, width, x_start..x_end, y_start..y_end);
 
-            let g2r = search_green_to_red(
-                argb,
-                width,
-                x_start..x_end,
-                y_start..y_end,
-                &accum_r,
-                g2r_ols,
-                left_m.map(|p| argb_blue(p) as i8),
-                top_m.map(|p| argb_blue(p) as i8),
-                &mut scratch_hist,
-                table,
-            );
-
-            for y in y_start..y_end {
-                let row = &argb[y * width + x_start..y * width + x_end];
-                for &p in row {
-                    let r_new =
-                        argb_red(p).wrapping_sub(color_transform_delta(g2r, argb_green(p) as i8));
-                    accum_r[usize::from(r_new)] += 1;
-                }
-            }
+            let g2r = if g_const {
+                0
+            } else {
+                let m = search_green_to_red(
+                    argb,
+                    width,
+                    x_start..x_end,
+                    y_start..y_end,
+                    &accum_r,
+                    g2r_ols,
+                    left_m.map(|p| argb_blue(p) as i8),
+                    top_m.map(|p| argb_blue(p) as i8),
+                    &mut best_hist,
+                    &mut cand_hist,
+                    table,
+                );
+                best_hist.commit_into(&mut accum_r);
+                m
+            };
 
             let (g2b, r2b) = search_blue_multipliers(
                 argb,
@@ -145,22 +152,19 @@ pub(crate) fn select_cross_color_multipliers(
                 x_start..x_end,
                 y_start..y_end,
                 &accum_b,
-                (g2b_ols, r2b_ols),
+                (
+                    if g_const { 0 } else { g2b_ols },
+                    if r_const { 0 } else { r2b_ols },
+                ),
                 left_m.map(|p| (argb_green(p) as i8, argb_red(p) as i8)),
                 top_m.map(|p| (argb_green(p) as i8, argb_red(p) as i8)),
-                &mut scratch_hist,
+                !g_const,
+                !r_const,
+                &mut best_hist,
+                &mut cand_hist,
                 table,
             );
-
-            for y in y_start..y_end {
-                let row = &argb[y * width + x_start..y * width + x_end];
-                for &p in row {
-                    let b_new = argb_blue(p)
-                        .wrapping_sub(color_transform_delta(g2b, argb_green(p) as i8))
-                        .wrapping_sub(color_transform_delta(r2b, argb_red(p) as i8));
-                    accum_b[usize::from(b_new)] += 1;
-                }
-            }
+            best_hist.commit_into(&mut accum_b);
 
             if g2r != 0 || g2b != 0 || r2b != 0 {
                 any_nonzero = true;
@@ -174,8 +178,12 @@ pub(crate) fn select_cross_color_multipliers(
         return None;
     }
 
-    let transformed_bits = (HuffmanCode::build(&accum_r).total_bits(&accum_r)
-        + HuffmanCode::build(&accum_b).total_bits(&accum_b)) as f64;
+    let r_bits = if g_const {
+        HuffmanCode::build(&baseline_hists.channels[1]).total_bits(&baseline_hists.channels[1])
+    } else {
+        HuffmanCode::build(&accum_r).total_bits(&accum_r)
+    };
+    let transformed_bits = (r_bits + HuffmanCode::build(&accum_b).total_bits(&accum_b)) as f64;
     let subimage_cost = estimate_color_subimage_bits(&data);
     if transformed_bits + subimage_cost >= baseline_bits {
         return None;
@@ -253,6 +261,7 @@ fn score_red_candidate(
     hist: &mut SparseHist,
     table: &[f64; SLOG2_TABLE_SIZE],
 ) -> f64 {
+    hist.clear();
     for y in ys {
         let row = &argb[y * width + xs.start..y * width + xs.end];
         for &p in row {
@@ -261,7 +270,6 @@ fn score_red_candidate(
         }
     }
     let mut gain = hist.combined_entropy_gain(accum_r, table);
-    hist.clear();
     if g2r == 0 || left_g2r == Some(g2r) || top_g2r == Some(g2r) {
         gain += MULTIPLIER_COHERENCE_BONUS_BITS;
     }
@@ -323,6 +331,8 @@ fn estimate_tile_multipliers_ols(
     (g2r, g2b, r2b)
 }
 
+/// Searches `green_to_red` for one tile, leaving the winning residual histogram in `best_hist`
+/// so the caller commits directly into `accum_r` without rescanning the tile.
 #[allow(clippy::too_many_arguments)]
 fn search_green_to_red(
     argb: &[u32],
@@ -333,7 +343,8 @@ fn search_green_to_red(
     ols_g2r: i8,
     left_g2r: Option<i8>,
     top_g2r: Option<i8>,
-    hist: &mut SparseHist,
+    best_hist: &mut SparseHist,
+    cand_hist: &mut SparseHist,
     table: &[f64; SLOG2_TABLE_SIZE],
 ) -> i8 {
     let mut best_m = 0i8;
@@ -346,7 +357,7 @@ fn search_green_to_red(
         0,
         left_g2r,
         top_g2r,
-        hist,
+        best_hist,
         table,
     );
 
@@ -362,12 +373,13 @@ fn search_green_to_red(
                 hint,
                 left_g2r,
                 top_g2r,
-                hist,
+                cand_hist,
                 table,
             );
             if g > best_gain {
                 best_gain = g;
                 best_m = hint;
+                std::mem::swap(best_hist, cand_hist);
             }
         }
     }
@@ -389,12 +401,13 @@ fn search_green_to_red(
                 cand,
                 left_g2r,
                 top_g2r,
-                hist,
+                cand_hist,
                 table,
             );
             if g > best_gain {
                 best_gain = g;
                 best_m = cand;
+                std::mem::swap(best_hist, cand_hist);
             }
         }
     }
@@ -416,6 +429,7 @@ fn score_blue_candidate(
     hist: &mut SparseHist,
     table: &[f64; SLOG2_TABLE_SIZE],
 ) -> f64 {
+    hist.clear();
     for y in ys {
         let row = &argb[y * width + xs.start..y * width + xs.end];
         for &p in row {
@@ -426,7 +440,6 @@ fn score_blue_candidate(
         }
     }
     let mut gain = hist.combined_entropy_gain(accum_b, table);
-    hist.clear();
     if g2b == 0 || left_m.map(|v| v.0) == Some(g2b) || top_m.map(|v| v.0) == Some(g2b) {
         gain += MULTIPLIER_COHERENCE_BONUS_BITS;
     }
@@ -436,6 +449,8 @@ fn score_blue_candidate(
     gain
 }
 
+/// Searches `(green_to_blue, red_to_blue)` for one tile, leaving the winning residual histogram
+/// in `best_hist` for direct commit into `accum_b` without rescanning the tile.
 #[allow(clippy::too_many_arguments)]
 fn search_blue_multipliers(
     argb: &[u32],
@@ -446,7 +461,10 @@ fn search_blue_multipliers(
     ols_pair: (i8, i8),
     left_m: Option<(i8, i8)>,
     top_m: Option<(i8, i8)>,
-    hist: &mut SparseHist,
+    search_g: bool,
+    search_r: bool,
+    best_hist: &mut SparseHist,
+    cand_hist: &mut SparseHist,
     table: &[f64; SLOG2_TABLE_SIZE],
 ) -> (i8, i8) {
     let mut best_g2b = 0i8;
@@ -461,17 +479,19 @@ fn search_blue_multipliers(
         0,
         left_m,
         top_m,
-        hist,
+        best_hist,
         table,
     );
 
+    let mask_pair = |(g, r): (i8, i8)| (if search_g { g } else { 0 }, if search_r { r } else { 0 });
+
     // Seed with 2x2 OLS estimate, single-axis OLS projections, and neighbor tile pairs.
     let seeds = [
-        Some(ols_pair),
-        Some((ols_pair.0, 0)),
-        Some((0, ols_pair.1)),
-        left_m,
-        top_m,
+        Some(mask_pair(ols_pair)),
+        search_g.then_some((ols_pair.0, 0)),
+        search_r.then_some((0, ols_pair.1)),
+        left_m.map(mask_pair),
+        top_m.map(mask_pair),
     ];
     for (hg, hr) in seeds.into_iter().flatten() {
         if (hg, hr) != (best_g2b, best_r2b) {
@@ -485,65 +505,72 @@ fn search_blue_multipliers(
                 hr,
                 left_m,
                 top_m,
-                hist,
+                cand_hist,
                 table,
             );
             if g > best_gain {
                 best_gain = g;
                 best_g2b = hg;
                 best_r2b = hr;
+                std::mem::swap(best_hist, cand_hist);
             }
         }
     }
 
     // Joint coordinate refinement around the best seed down to exact 1-step precision.
     for step in [8i16, 4, 2, 1] {
-        let c_g = i16::from(best_g2b);
-        for delta in [-step, step] {
-            let cand = (c_g + delta).clamp(-128, 127) as i8;
-            if cand == best_g2b {
-                continue;
-            }
-            let g = score_blue_candidate(
-                argb,
-                width,
-                xs.clone(),
-                ys.clone(),
-                accum_b,
-                cand,
-                best_r2b,
-                left_m,
-                top_m,
-                hist,
-                table,
-            );
-            if g > best_gain {
-                best_gain = g;
-                best_g2b = cand;
+        if search_g {
+            let c_g = i16::from(best_g2b);
+            for delta in [-step, step] {
+                let cand = (c_g + delta).clamp(-128, 127) as i8;
+                if cand == best_g2b {
+                    continue;
+                }
+                let g = score_blue_candidate(
+                    argb,
+                    width,
+                    xs.clone(),
+                    ys.clone(),
+                    accum_b,
+                    cand,
+                    best_r2b,
+                    left_m,
+                    top_m,
+                    cand_hist,
+                    table,
+                );
+                if g > best_gain {
+                    best_gain = g;
+                    best_g2b = cand;
+                    std::mem::swap(best_hist, cand_hist);
+                }
             }
         }
-        let c_r = i16::from(best_r2b);
-        for delta in [-step, step] {
-            let cand = (c_r + delta).clamp(-128, 127) as i8;
-            if cand == best_r2b {
-                continue;
-            }
-            let g = score_blue_candidate(
-                argb,
-                width,
-                xs.clone(),
-                ys.clone(),
-                accum_b,
-                best_g2b,
-                cand,
-                left_m,
-                top_m,
-                hist,
-                table,
-            );
-            if g > best_gain {
-                best_gain = g;
-                best_r2b = cand;
+        if search_r {
+            let c_r = i16::from(best_r2b);
+            for delta in [-step, step] {
+                let cand = (c_r + delta).clamp(-128, 127) as i8;
+                if cand == best_r2b {
+                    continue;
+                }
+                let g = score_blue_candidate(
+                    argb,
+                    width,
+                    xs.clone(),
+                    ys.clone(),
+                    accum_b,
+                    best_g2b,
+                    cand,
+                    left_m,
+                    top_m,
+                    cand_hist,
+                    table,
+                );
+                if g > best_gain {
+                    best_gain = g;
+                    best_r2b = cand;
+                    std::mem::swap(best_hist, cand_hist);
+                }
             }
         }
     }
