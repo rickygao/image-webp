@@ -36,9 +36,19 @@ pub(crate) fn write_single_symbol_tree<W: Write>(
 /// A compiled VP8L prefix code ready for symbol encoding, exact sizing, and bitstream writing.
 #[derive(Clone, Debug)]
 pub(crate) struct HuffmanCode {
-    lengths: Vec<u8>,
-    codes: Vec<u16>,
+    table: CodeTable,
     encoding: TreeEncoding,
+}
+
+/// Lean symbol lookup representation avoiding heap allocations for trivial 0/1/2-symbol trees.
+#[derive(Clone, Debug)]
+enum CodeTable {
+    /// 0 or 1 active symbol: every coded occurrence consumes 0 bits.
+    EmptyOrSingle,
+    /// 2 active symbols (`zero < one`): `zero` -> `(0, 1)`, `one` -> `(1, 1)`.
+    Two { zero: u16, one: u16 },
+    /// 3 or more active symbols: canonical LSB-first lookup tables.
+    Full { lengths: Vec<u8>, codes: Vec<u16> },
 }
 
 #[derive(Clone, Debug)]
@@ -49,6 +59,13 @@ enum TreeEncoding {
     SimpleTwo { zero: u8, one: u8 },
     /// Normal prefix code with precomputed minimum-bit RLE plan.
     Normal(NormalTreePlan),
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct RleConfig {
+    rle17: bool,
+    rle18: bool,
+    rle16: bool,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -118,9 +135,6 @@ impl HuffmanCode {
         assert!(frequencies.len() <= usize::from(u16::MAX));
 
         let alphabet_size = frequencies.len();
-        let mut lengths = vec![0u8; alphabet_size];
-        let mut codes = vec![0u16; alphabet_size];
-
         let mut active_count = 0usize;
         let mut first_sym = 0usize;
         let mut second_sym = 0usize;
@@ -136,10 +150,13 @@ impl HuffmanCode {
             }
         }
 
-        let encoding = match active_count {
-            0 => TreeEncoding::SimpleOne { symbol: 0 },
+        match active_count {
+            0 => Self {
+                table: CodeTable::EmptyOrSingle,
+                encoding: TreeEncoding::SimpleOne { symbol: 0 },
+            },
             1 => {
-                if first_sym < 256 {
+                let encoding = if first_sym < 256 {
                     TreeEncoding::SimpleOne {
                         symbol: first_sym as u8,
                     }
@@ -149,50 +166,73 @@ impl HuffmanCode {
                     let mut header_lengths = vec![0u8; alphabet_size];
                     header_lengths[first_sym] = 1;
                     TreeEncoding::Normal(build_normal_tree_plan(&header_lengths))
+                };
+                Self {
+                    table: CodeTable::EmptyOrSingle,
+                    encoding,
                 }
             }
             2 => {
-                lengths[first_sym] = 1;
-                lengths[second_sym] = 1;
-                codes[first_sym] = 0;
-                codes[second_sym] = 1;
-                if second_sym < 256 {
+                let encoding = if second_sym < 256 {
                     TreeEncoding::SimpleTwo {
                         zero: first_sym as u8,
                         one: second_sym as u8,
                     }
                 } else {
-                    TreeEncoding::Normal(build_normal_tree_plan(&lengths))
+                    let mut header_lengths = vec![0u8; alphabet_size];
+                    header_lengths[first_sym] = 1;
+                    header_lengths[second_sym] = 1;
+                    TreeEncoding::Normal(build_normal_tree_plan(&header_lengths))
+                };
+                Self {
+                    table: CodeTable::Two {
+                        zero: first_sym as u16,
+                        one: second_sym as u16,
+                    },
+                    encoding,
                 }
             }
             _ => {
+                let mut lengths = vec![0u8; alphabet_size];
+                let mut codes = vec![0u16; alphabet_size];
                 build_huffman_lengths(frequencies, MAX_HUFFMAN_BITS, &mut lengths);
                 assign_canonical_codes(&lengths, MAX_HUFFMAN_BITS, &mut codes);
-                TreeEncoding::Normal(build_normal_tree_plan(&lengths))
+                let encoding = TreeEncoding::Normal(build_normal_tree_plan(&lengths));
+                Self {
+                    table: CodeTable::Full { lengths, codes },
+                    encoding,
+                }
             }
-        };
-
-        Self {
-            lengths,
-            codes,
-            encoding,
         }
     }
 
-    /// Returns the assigned codeword bit lengths per symbol (0 for unused or single-symbol trees).
-    #[inline]
-    pub(crate) fn lengths(&self) -> &[u8] {
-        &self.lengths
+    /// Returns `(reversed_codeword, bit_length)` for `symbol`.
+    #[inline(always)]
+    pub(crate) fn encode(&self, symbol: usize) -> (u16, u8) {
+        match &self.table {
+            CodeTable::EmptyOrSingle => (0, 0),
+            CodeTable::Two { zero, one } => {
+                debug_assert!(symbol == usize::from(*zero) || symbol == usize::from(*one));
+                (u16::from(symbol == usize::from(*one)), 1)
+            }
+            CodeTable::Full { lengths, codes } => (codes[symbol], lengths[symbol]),
+        }
     }
 
-    /// Returns the LSB-first bit-reversed canonical codewords per symbol.
-    #[inline]
-    pub(crate) fn codes(&self) -> &[u16] {
-        &self.codes
+    /// Returns the assigned codeword bit length for `symbol` (0 for unused or single-symbol trees).
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn length(&self, symbol: usize) -> u8 {
+        match &self.table {
+            CodeTable::EmptyOrSingle => 0,
+            CodeTable::Two { zero, one } => {
+                u8::from(symbol == usize::from(*zero) || symbol == usize::from(*one))
+            }
+            CodeTable::Full { lengths, .. } => lengths[symbol],
+        }
     }
 
     /// Returns the exact number of bits required to serialize this prefix code's header.
-    #[allow(dead_code)]
     #[inline]
     pub(crate) fn header_bits(&self) -> u64 {
         match &self.encoding {
@@ -215,10 +255,17 @@ impl HuffmanCode {
     }
 
     /// Returns the exact total bits (header + coded symbol payload) for `frequencies`.
-    #[allow(dead_code)]
     #[inline]
     pub(crate) fn total_bits(&self, frequencies: &[u32]) -> u64 {
-        self.header_bits() + literal_bit_cost(frequencies, &self.lengths)
+        let payload = match &self.table {
+            CodeTable::EmptyOrSingle => 0,
+            CodeTable::Two { zero, one } => {
+                u64::from(frequencies[usize::from(*zero)])
+                    + u64::from(frequencies[usize::from(*one)])
+            }
+            CodeTable::Full { lengths, .. } => literal_bit_cost(frequencies, lengths),
+        };
+        self.header_bits() + payload
     }
 
     /// Writes the serialized prefix-code header to `w`.
@@ -460,6 +507,34 @@ fn debug_assert_kraft_valid(frequencies: &[u32], lengths: &[u8], max_bits: u8) {
     );
 }
 
+const RLE_CANDIDATE_MODES: [RleConfig; 5] = [
+    RleConfig {
+        rle17: true,
+        rle18: true,
+        rle16: true,
+    },
+    RleConfig {
+        rle17: false,
+        rle18: true,
+        rle16: true,
+    },
+    RleConfig {
+        rle17: true,
+        rle18: true,
+        rle16: false,
+    },
+    RleConfig {
+        rle17: false,
+        rle18: true,
+        rle16: false,
+    },
+    RleConfig {
+        rle17: false,
+        rle18: false,
+        rle16: false,
+    },
+];
+
 fn build_normal_tree_plan(header_lengths: &[u8]) -> NormalTreePlan {
     let alphabet_size = header_lengths.len();
     let last_nz = header_lengths
@@ -468,56 +543,55 @@ fn build_normal_tree_plan(header_lengths: &[u8]) -> NormalTreePlan {
         .expect("normal prefix code requires at least one non-zero code length");
     let has_trailing_zeros = last_nz + 1 < alphabet_size;
 
-    let modes = [(true, true), (true, false), (false, false)];
-    let mut best: Option<NormalTreePlan> = None;
     let mut scratch = Vec::with_capacity(alphabet_size);
+    let mut best_bits = u64::MAX;
+    let mut best_cfg = RLE_CANDIDATE_MODES[0];
+    let mut best_use_length = false;
 
-    for (rle_zeros, rle_nonzero) in modes {
+    for &cfg in &RLE_CANDIDATE_MODES {
         // Candidate 1: Full (use_length = 0)
-        tokenize_code_lengths(header_lengths, rle_zeros, rle_nonzero, &mut scratch);
-        let full_plan = evaluate_plan(&scratch, false, alphabet_size);
-        let is_better = match &best {
-            None => true,
-            Some(b) => full_plan.header_bits < b.header_bits,
-        };
-        if is_better {
-            best = Some(full_plan);
+        tokenize_code_lengths(header_lengths, cfg, &mut scratch);
+        let full_bits = score_plan(&scratch, false);
+        if full_bits < best_bits {
+            best_bits = full_bits;
+            best_cfg = cfg;
+            best_use_length = false;
         }
 
         // Candidate 2: Trimmed trailing zeros (use_length = 1, max_symbol = tokens.len())
         if has_trailing_zeros {
-            tokenize_code_lengths(
-                &header_lengths[..=last_nz],
-                rle_zeros,
-                rle_nonzero,
-                &mut scratch,
-            );
+            tokenize_code_lengths(&header_lengths[..=last_nz], cfg, &mut scratch);
             if scratch.len() == 1 && alphabet_size >= 2 {
                 // `max_symbol` has minimum value 2; append one trailing zero token.
                 scratch.push(ClToken::literal(0));
             }
             if scratch.len() >= 2 && scratch.len() <= alphabet_size {
-                let trim_plan = evaluate_plan(&scratch, true, alphabet_size);
-                let is_better = match &best {
-                    None => true,
-                    Some(b) => trim_plan.header_bits < b.header_bits,
-                };
-                if is_better {
-                    best = Some(trim_plan);
+                let trim_bits = score_plan(&scratch, true);
+                if trim_bits < best_bits {
+                    best_bits = trim_bits;
+                    best_cfg = cfg;
+                    best_use_length = true;
                 }
             }
         }
     }
 
-    best.expect("at least one normal tree plan must be constructed")
+    // Materialize the single winning plan once (reusing `scratch`, computing canonical codes once).
+    if best_use_length {
+        tokenize_code_lengths(&header_lengths[..=last_nz], best_cfg, &mut scratch);
+        if scratch.len() == 1 && alphabet_size >= 2 {
+            scratch.push(ClToken::literal(0));
+        }
+    } else {
+        tokenize_code_lengths(header_lengths, best_cfg, &mut scratch);
+    }
+
+    let plan = finalize_plan(scratch, best_use_length, alphabet_size);
+    debug_assert_eq!(plan.header_bits, best_bits);
+    plan
 }
 
-fn tokenize_code_lengths(
-    lengths: &[u8],
-    rle_zeros: bool,
-    rle_nonzero: bool,
-    out: &mut Vec<ClToken>,
-) {
+fn tokenize_code_lengths(lengths: &[u8], cfg: RleConfig, out: &mut Vec<ClToken>) {
     out.clear();
     let mut prev_code_len = DEFAULT_PREV_CODE_LEN;
     let mut i = 0usize;
@@ -532,15 +606,9 @@ fn tokenize_code_lengths(
         i += run;
 
         if val == 0 {
-            if !rle_zeros {
-                for _ in 0..run {
-                    out.push(ClToken::literal(0));
-                }
-            } else {
-                emit_zero_run(run, out);
-            }
+            emit_zero_run(run, cfg.rle17, cfg.rle18, out);
         } else {
-            if !rle_nonzero {
+            if !cfg.rle16 {
                 for _ in 0..run {
                     out.push(ClToken::literal(val));
                 }
@@ -552,15 +620,16 @@ fn tokenize_code_lengths(
     }
 }
 
-fn emit_zero_run(mut run: usize, out: &mut Vec<ClToken>) {
+fn emit_zero_run(mut run: usize, rle17: bool, rle18: bool, out: &mut Vec<ClToken>) {
     while run > 0 {
-        if run >= 11 {
+        if rle18 && run >= 11 {
             let chunk = run.min(138);
             out.push(ClToken::repeat_zero_long(chunk));
             run -= chunk;
-        } else if run >= 3 {
-            out.push(ClToken::repeat_zero_short(run));
-            run = 0;
+        } else if rle17 && run >= 3 {
+            let chunk = run.min(10);
+            out.push(ClToken::repeat_zero_short(chunk));
+            run -= chunk;
         } else {
             out.push(ClToken::literal(0));
             run -= 1;
@@ -583,9 +652,35 @@ fn emit_nonzero_run(val: u8, mut run: usize, prev_code_len: u8, out: &mut Vec<Cl
     }
 }
 
-fn evaluate_plan(tokens: &[ClToken], use_length: bool, alphabet_size: usize) -> NormalTreePlan {
+#[inline]
+fn max_symbol_bits(num_tokens: usize, use_length: bool) -> (u8, u64) {
+    if !use_length {
+        return (0, 1);
+    }
+    let max_minus_two = (num_tokens - 2) as u16;
+    let bits_needed = if max_minus_two == 0 {
+        1
+    } else {
+        16 - max_minus_two.leading_zeros() as u8
+    };
+    let bits_code = (bits_needed - 1) / 2;
+    let length_nbits = 2 + 2 * bits_code;
+    (bits_code, 1 + 3 + u64::from(length_nbits))
+}
+
+struct ClMetrics {
+    active_cl: usize,
+    wire_cl_lengths: [u8; CODE_LENGTH_CODES],
+    cl_lengths: [u8; CODE_LENGTH_CODES],
+    num_code_lengths: usize,
+    length_bits_code: u8,
+    header_bits: u64,
+}
+
+/// Computes exact code-length tree metrics and total header bits on the stack without allocating
+/// or assigning canonical codes (shared by candidate scoring and final plan materialization).
+fn compute_cl_metrics(tokens: &[ClToken], use_length: bool) -> ClMetrics {
     debug_assert!(!tokens.is_empty());
-    debug_assert!(!use_length || (tokens.len() >= 2 && tokens.len() <= alphabet_size));
 
     let mut cl_freqs = [0u32; CODE_LENGTH_CODES];
     for tok in tokens {
@@ -593,7 +688,6 @@ fn evaluate_plan(tokens: &[ClToken], use_length: bool, alphabet_size: usize) -> 
     }
 
     let mut cl_lengths = [0u8; CODE_LENGTH_CODES];
-    let mut cl_codes = [0u16; CODE_LENGTH_CODES];
     let active_cl = build_huffman_lengths(&cl_freqs, MAX_CODE_LENGTH_BITS, &mut cl_lengths);
 
     let wire_cl_lengths = if active_cl == 1 {
@@ -602,7 +696,6 @@ fn evaluate_plan(tokens: &[ClToken], use_length: bool, alphabet_size: usize) -> 
         wire[single] = 1;
         wire
     } else {
-        assign_canonical_codes(&cl_lengths, MAX_CODE_LENGTH_BITS, &mut cl_codes);
         cl_lengths
     };
 
@@ -611,38 +704,50 @@ fn evaluate_plan(tokens: &[ClToken], use_length: bool, alphabet_size: usize) -> 
         .rposition(|&sym| wire_cl_lengths[sym] > 0)
         .unwrap_or(0);
     let num_code_lengths = (last_cl_order_idx + 1).max(4);
-
-    let (length_bits_code, max_symbol_header_bits) = if use_length {
-        let max_minus_two = (tokens.len() - 2) as u16;
-        let bits_needed = if max_minus_two == 0 {
-            1
-        } else {
-            16 - max_minus_two.leading_zeros() as u8
-        };
-        let bits_code = (bits_needed - 1) / 2;
-        let length_nbits = 2 + 2 * bits_code;
-        (bits_code, 1 + 3 + u64::from(length_nbits))
-    } else {
-        (0, 1)
-    };
+    let (length_bits_code, max_symbol_header_bits) = max_symbol_bits(tokens.len(), use_length);
 
     let token_bits: u64 = tokens
         .iter()
         .map(|tok| u64::from(cl_lengths[usize::from(tok.symbol)]) + u64::from(tok.extra_bits))
         .sum();
 
-    // 1 (normal flag) + 4 (num_code_lengths - 4) + 3 * num_code_lengths + max_symbol + tokens
     let header_bits = 1 + 4 + 3 * (num_code_lengths as u64) + max_symbol_header_bits + token_bits;
 
-    NormalTreePlan {
-        num_code_lengths,
+    ClMetrics {
+        active_cl,
         wire_cl_lengths,
         cl_lengths,
+        num_code_lengths,
+        length_bits_code,
+        header_bits,
+    }
+}
+
+/// Computes the exact header bit cost of `tokens` without allocating or assigning canonical codes.
+#[inline]
+fn score_plan(tokens: &[ClToken], use_length: bool) -> u64 {
+    compute_cl_metrics(tokens, use_length).header_bits
+}
+
+/// Materializes the winning candidate's `NormalTreePlan`, taking ownership of `tokens` cleanly.
+fn finalize_plan(tokens: Vec<ClToken>, use_length: bool, alphabet_size: usize) -> NormalTreePlan {
+    debug_assert!(!use_length || (tokens.len() >= 2 && tokens.len() <= alphabet_size));
+
+    let m = compute_cl_metrics(&tokens, use_length);
+    let mut cl_codes = [0u16; CODE_LENGTH_CODES];
+    if m.active_cl > 1 {
+        assign_canonical_codes(&m.cl_lengths, MAX_CODE_LENGTH_BITS, &mut cl_codes);
+    }
+
+    NormalTreePlan {
+        num_code_lengths: m.num_code_lengths,
+        wire_cl_lengths: m.wire_cl_lengths,
+        cl_lengths: m.cl_lengths,
         cl_codes,
         use_length,
-        length_bits_code,
-        tokens: tokens.to_vec(),
-        header_bits,
+        length_bits_code: m.length_bits_code,
+        tokens,
+        header_bits: m.header_bits,
     }
 }
 
@@ -684,163 +789,136 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
-    use crate::lossless::decoder::BitReader;
+    use crate::lossless::decoder::{BitReader, LosslessDecoder};
 
-    /// Reference RFC 9649 Section 3.5.2 decoder for verifying serialized prefix code headers
-    /// and exact bit counts independently of the full image decoder.
-    fn decode_prefix_code_header(bytes: &[u8], alphabet_size: usize) -> (Vec<u8>, Vec<u16>, usize) {
-        let mut r = BitReader::new(Cursor::new(bytes));
-        let mut bits_read = 0usize;
-        let mut read = |r: &mut BitReader<Cursor<&[u8]>>, n: u8| -> u32 {
-            bits_read += usize::from(n);
-            r.read_bits::<u32>(n).unwrap()
-        };
+    const SENTINEL: u8 = 0b1010_0101;
 
-        let simple = read(&mut r, 1) == 1;
-        let mut lengths = vec![0u8; alphabet_size];
-        let mut codes = vec![0u16; alphabet_size];
-
-        if simple {
-            let num_symbols = read(&mut r, 1) + 1;
-            let is_first_8bits = read(&mut r, 1) as u8;
-            let sym0 = read(&mut r, 1 + 7 * is_first_8bits) as usize;
-            assert!(sym0 < alphabet_size);
-            if num_symbols == 2 {
-                let sym1 = read(&mut r, 8) as usize;
-                assert!(sym1 < alphabet_size);
-                lengths[sym0] = 1;
-                lengths[sym1] = 1;
-                codes[sym0] = 0;
-                codes[sym1] = 1;
-            }
-            return (lengths, codes, bits_read);
-        }
-
-        let num_code_lengths = 4 + read(&mut r, 4) as usize;
-        assert!(num_code_lengths <= CODE_LENGTH_CODES);
-        let mut cl_lengths = [0u8; CODE_LENGTH_CODES];
-        for &sym in &CODE_LENGTH_CODE_ORDER[..num_code_lengths] {
-            cl_lengths[sym] = read(&mut r, 3) as u8;
-        }
-
-        let active_cl: Vec<usize> = cl_lengths
-            .iter()
-            .enumerate()
-            .filter_map(|(s, &l)| (l > 0).then_some(s))
-            .collect();
-        assert!(!active_cl.is_empty());
-
-        let mut cl_codes = [0u16; CODE_LENGTH_CODES];
-        if active_cl.len() > 1 {
-            assign_canonical_codes(&cl_lengths, MAX_CODE_LENGTH_BITS, &mut cl_codes);
-        }
-
-        let use_length = read(&mut r, 1) == 1;
-        let mut max_symbol = if use_length {
-            let length_nbits = 2 + 2 * (read(&mut r, 3) as u8);
-            let max_minus_two = read(&mut r, length_nbits) as usize;
-            assert!(max_minus_two <= alphabet_size - 2);
-            2 + max_minus_two
-        } else {
-            alphabet_size
-        };
-
-        let mut prev_code_len = 8u8;
-        let mut symbol = 0usize;
-        while symbol < alphabet_size {
-            if max_symbol == 0 {
-                break;
-            }
-            max_symbol -= 1;
-
-            let cl_sym = if active_cl.len() == 1 {
-                active_cl[0]
-            } else {
-                // Bit-by-bit decode using reversed canonical codes.
-                let mut acc = 0u16;
-                let mut found = None;
-                for len in 1..=MAX_CODE_LENGTH_BITS {
-                    let bit = read(&mut r, 1) as u16;
-                    acc |= bit << (len - 1);
-                    if let Some((s, _)) = cl_lengths
-                        .iter()
-                        .enumerate()
-                        .find(|&(s, &l)| l == len && cl_codes[s] == acc)
-                    {
-                        found = Some(s);
-                        break;
-                    }
-                }
-                found.expect("failed to decode code-length symbol")
-            };
-
-            if cl_sym < 16 {
-                lengths[symbol] = cl_sym as u8;
-                symbol += 1;
-                if cl_sym != 0 {
-                    prev_code_len = cl_sym as u8;
-                }
-            } else {
-                let (extra_bits, offset, fill_val) = match cl_sym {
-                    16 => (2, 3, prev_code_len),
-                    17 => (3, 3, 0),
-                    18 => (7, 11, 0),
-                    _ => unreachable!(),
-                };
-                let repeat = read(&mut r, extra_bits) as usize + offset;
-                assert!(symbol + repeat <= alphabet_size);
-                for _ in 0..repeat {
-                    lengths[symbol] = fill_val;
-                    symbol += 1;
-                }
-            }
-        }
-
-        let active_syms: Vec<usize> = lengths
-            .iter()
-            .enumerate()
-            .filter_map(|(s, &l)| (l > 0).then_some(s))
-            .collect();
-        if active_syms.len() == 1 {
-            // Single-symbol normal tree consumes 0 bits per symbol.
-            lengths[active_syms[0]] = 0;
-        } else {
-            assign_canonical_codes(&lengths, MAX_HUFFMAN_BITS, &mut codes);
-        }
-
-        (lengths, codes, bits_read)
-    }
-
+    /// Verifies a `HuffmanCode` against the real production `LosslessDecoder::read_huffman_code`
+    /// and `HuffmanTree::read_symbol`, checking every active symbol's decoded identity (including
+    /// 0-bit singletons) and the exact `header_bits()` + payload bit boundary.
     fn verify_huffman_roundtrip(freqs: &[u32]) -> HuffmanCode {
         let tree = HuffmanCode::build(freqs);
-        let mut bytes = Vec::new();
-        let mut w = BitWriter::new(&mut bytes);
-        tree.write_header(&mut w).unwrap();
-        // Sentinel bit pattern to verify exact bit boundary.
-        w.write_bits(0b1010_0101, 8).unwrap();
-        w.flush().unwrap();
+        let expected_syms: Vec<usize> = {
+            let active: Vec<usize> = freqs
+                .iter()
+                .enumerate()
+                .filter_map(|(s, &f)| (f > 0).then_some(s))
+                .collect();
+            if active.is_empty() {
+                vec![0]
+            } else {
+                active
+            }
+        };
 
-        let (dec_lengths, dec_codes, bits_read) = decode_prefix_code_header(&bytes, freqs.len());
-        assert_eq!(
-            bits_read as u64,
-            tree.header_bits(),
-            "header_bits mismatch for alphabet len {}",
-            freqs.len()
-        );
-        assert_eq!(dec_lengths, tree.lengths());
-        assert_eq!(dec_codes, tree.codes());
+        // 1. Verify exact `header_bits()` boundary against the real production decoder.
+        let mut header_bytes = Vec::new();
+        {
+            let mut w = BitWriter::new(&mut header_bytes);
+            tree.write_header(&mut w).unwrap();
+            w.write_bits(u64::from(SENTINEL), 8).unwrap();
+            w.flush().unwrap();
+        }
+        let (_, mut r_hdr) =
+            LosslessDecoder::decode_huffman_code_for_test(&header_bytes, freqs.len() as u16)
+                .expect("production decoder rejected header");
+        assert_eq!(r_hdr.read_bits::<u8>(8).unwrap(), SENTINEL);
 
-        // Also verify sentinel bits immediately follow header_bits().
-        let mut r = BitReader::new(Cursor::new(&bytes));
-        let mut remaining = bits_read;
+        let mut r_skip = BitReader::new(Cursor::new(header_bytes.as_slice()));
+        let mut remaining = tree.header_bits() as usize;
         while remaining > 0 {
             let step = remaining.min(32) as u8;
-            let _ = r.read_bits::<u32>(step).unwrap();
+            let _ = r_skip.read_bits::<u32>(step).unwrap();
             remaining -= usize::from(step);
         }
-        assert_eq!(r.read_bits::<u8>(8).unwrap(), 0b1010_0101);
+        assert_eq!(
+            r_skip.read_bits::<u8>(8).unwrap(),
+            SENTINEL,
+            "header_bits()={} does not match actual bit boundary",
+            tree.header_bits()
+        );
+
+        // 2. Encode every active symbol and decode back via the real production decoder.
+        let mut stream = Vec::new();
+        {
+            let mut w = BitWriter::new(&mut stream);
+            tree.write_header(&mut w).unwrap();
+            for &sym in &expected_syms {
+                let (code, len) = tree.encode(sym);
+                w.write_bits(u64::from(code), len).unwrap();
+            }
+            w.write_bits(u64::from(SENTINEL), 8).unwrap();
+            w.flush().unwrap();
+        }
+
+        let (dec_tree, mut r) =
+            LosslessDecoder::decode_huffman_code_for_test(&stream, freqs.len() as u16)
+                .expect("production decoder rejected stream header");
+        for &sym in &expected_syms {
+            r.fill().unwrap();
+            let decoded = dec_tree.read_symbol(&mut r).unwrap();
+            assert_eq!(
+                decoded, sym as u16,
+                "production decoder returned {decoded}, expected symbol {sym}"
+            );
+        }
+        assert_eq!(r.read_bits::<u8>(8).unwrap(), SENTINEL);
 
         tree
+    }
+
+    /// Verifies a custom Kraft-valid `header_lengths` vector through `build_normal_tree_plan`
+    /// and the real production `LosslessDecoder::read_huffman_code` + `read_symbol`.
+    fn verify_normal_lengths_roundtrip(custom_lengths: &[u8]) -> NormalTreePlan {
+        let plan = build_normal_tree_plan(custom_lengths);
+        let mut codes = vec![0u16; custom_lengths.len()];
+        assign_canonical_codes(custom_lengths, MAX_HUFFMAN_BITS, &mut codes);
+
+        let active: Vec<usize> = custom_lengths
+            .iter()
+            .enumerate()
+            .filter_map(|(s, &l)| (l > 0).then_some(s))
+            .collect();
+
+        let mut bytes = Vec::new();
+        {
+            let mut w = BitWriter::new(&mut bytes);
+            write_normal_tree_plan(&mut w, &plan).unwrap();
+            for &sym in &active {
+                w.write_bits(u64::from(codes[sym]), custom_lengths[sym])
+                    .unwrap();
+            }
+            w.write_bits(u64::from(SENTINEL), 8).unwrap();
+            w.flush().unwrap();
+        }
+
+        let (dec_tree, mut r) =
+            LosslessDecoder::decode_huffman_code_for_test(&bytes, custom_lengths.len() as u16)
+                .expect("production decoder rejected custom normal plan");
+        for &sym in &active {
+            r.fill().unwrap();
+            assert_eq!(dec_tree.read_symbol(&mut r).unwrap(), sym as u16);
+        }
+        assert_eq!(r.read_bits::<u8>(8).unwrap(), SENTINEL);
+
+        // Also check exact header_bits() independently.
+        let mut hdr = Vec::new();
+        {
+            let mut w = BitWriter::new(&mut hdr);
+            write_normal_tree_plan(&mut w, &plan).unwrap();
+            w.write_bits(u64::from(SENTINEL), 8).unwrap();
+            w.flush().unwrap();
+        }
+        let mut r_skip = BitReader::new(Cursor::new(hdr.as_slice()));
+        let mut rem = plan.header_bits as usize;
+        while rem > 0 {
+            let step = rem.min(32) as u8;
+            let _ = r_skip.read_bits::<u32>(step).unwrap();
+            rem -= usize::from(step);
+        }
+        assert_eq!(r_skip.read_bits::<u8>(8).unwrap(), SENTINEL);
+
+        plan
     }
 
     #[test]
@@ -876,9 +954,10 @@ mod tests {
 
     #[test]
     fn zero_one_two_symbol_trees_including_symbols_above_255() {
-        // 0 active symbols
+        // 0 active symbols (zero heap allocations)
         let t0 = verify_huffman_roundtrip(&[0u32; 256]);
         assert_eq!(t0.header_bits(), 4);
+        assert!(matches!(t0.table, CodeTable::EmptyOrSingle));
 
         // 1 active symbol <= 1
         for s in [0usize, 1] {
@@ -886,7 +965,8 @@ mod tests {
             f[s] = 42;
             let t = verify_huffman_roundtrip(&f);
             assert_eq!(t.header_bits(), 4);
-            assert_eq!(t.lengths()[s], 0);
+            assert_eq!(t.encode(s), (0, 0));
+            assert!(matches!(t.table, CodeTable::EmptyOrSingle));
         }
 
         // 1 active symbol in 2..=255
@@ -895,7 +975,8 @@ mod tests {
             f[s] = 42;
             let t = verify_huffman_roundtrip(&f);
             assert_eq!(t.header_bits(), 11);
-            assert_eq!(t.lengths()[s], 0);
+            assert_eq!(t.encode(s), (0, 0));
+            assert!(matches!(t.table, CodeTable::EmptyOrSingle));
         }
 
         // 1 active symbol >= 256 (must use normal prefix code, 0 bits per payload symbol)
@@ -903,31 +984,34 @@ mod tests {
             let mut f = vec![0u32; alphabet];
             f[sym] = 99;
             let t = verify_huffman_roundtrip(&f);
-            assert_eq!(t.lengths()[sym], 0);
+            assert_eq!(t.encode(sym), (0, 0));
+            assert!(matches!(t.table, CodeTable::EmptyOrSingle));
         }
 
-        // 2 active symbols < 256 (simple 2-symbol code)
+        // 2 active symbols < 256 (simple 2-symbol code, zero heap allocations)
         let mut f_low = vec![0u32; 256];
         f_low[1] = 10;
         f_low[200] = 30;
         let t_low = verify_huffman_roundtrip(&f_low);
         assert_eq!(t_low.header_bits(), 12);
-        assert_eq!(t_low.codes()[1], 0);
-        assert_eq!(t_low.codes()[200], 1);
+        assert_eq!(t_low.encode(1), (0, 1));
+        assert_eq!(t_low.encode(200), (1, 1));
+        assert!(matches!(t_low.table, CodeTable::Two { .. }));
 
         let mut f_hi = vec![0u32; 256];
         f_hi[10] = 10;
         f_hi[250] = 30;
         let t_hi = verify_huffman_roundtrip(&f_hi);
         assert_eq!(t_hi.header_bits(), 19);
-        assert_eq!(t_hi.codes()[10], 0);
-        assert_eq!(t_hi.codes()[250], 1);
+        assert_eq!(t_hi.encode(10), (0, 1));
+        assert_eq!(t_hi.encode(250), (1, 1));
 
         // 2 active symbols with one or both >= 256 (normal prefix code)
         let mut f_mixed = vec![0u32; 2328];
         f_mixed[5] = 10;
         f_mixed[280] = 20;
-        verify_huffman_roundtrip(&f_mixed);
+        let t_mixed = verify_huffman_roundtrip(&f_mixed);
+        assert!(matches!(t_mixed.table, CodeTable::Two { .. }));
 
         let mut f_both_hi = vec![0u32; 2328];
         f_both_hi[300] = 10;
@@ -967,14 +1051,7 @@ mod tests {
         }
         custom_lengths[255] = 9;
         custom_lengths[256] = 9;
-        let plan = build_normal_tree_plan(&custom_lengths);
-        let mut bytes = Vec::new();
-        let mut w = BitWriter::new(&mut bytes);
-        write_normal_tree_plan(&mut w, &plan).unwrap();
-        w.flush().unwrap();
-        let (dec_lengths, _, bits_read) = decode_prefix_code_header(&bytes, custom_lengths.len());
-        assert_eq!(bits_read as u64, plan.header_bits);
-        assert_eq!(dec_lengths, custom_lengths);
+        verify_normal_lengths_roundtrip(&custom_lengths);
 
         // Pattern: [5, 0,0,0, 5,5,5, ...] -> 32 symbols of length 5 (Kraft sum = 1)
         let mut spaced = vec![0u8; 256];
@@ -982,14 +1059,7 @@ mod tests {
         for slot in &mut spaced[4..35] {
             *slot = 5;
         }
-        let plan2 = build_normal_tree_plan(&spaced);
-        let mut bytes2 = Vec::new();
-        let mut w2 = BitWriter::new(&mut bytes2);
-        write_normal_tree_plan(&mut w2, &plan2).unwrap();
-        w2.flush().unwrap();
-        let (dec_lengths2, _, bits_read2) = decode_prefix_code_header(&bytes2, spaced.len());
-        assert_eq!(bits_read2 as u64, plan2.header_bits);
-        assert_eq!(dec_lengths2, spaced);
+        verify_normal_lengths_roundtrip(&spaced);
 
         // Verify `max_symbol` trimming saves bits when an alphabet has long trailing zeros.
         let mut front_loaded = vec![0u32; 2328];
@@ -1028,14 +1098,38 @@ mod tests {
                 pos += 1;
             }
         }
-        let nz_plan = build_normal_tree_plan(&nz_lengths);
-        let mut nz_bytes = Vec::new();
-        let mut w_nz = BitWriter::new(&mut nz_bytes);
-        write_normal_tree_plan(&mut w_nz, &nz_plan).unwrap();
-        w_nz.flush().unwrap();
-        let (dec_nz, _, bits_nz) = decode_prefix_code_header(&nz_bytes, nz_lengths.len());
-        assert_eq!(bits_nz as u64, nz_plan.header_bits);
-        assert_eq!(dec_nz, nz_lengths);
+        verify_normal_lengths_roundtrip(&nz_lengths);
+    }
+
+    #[test]
+    fn decoupled_rle18_without_rle17_saves_bits_on_single_short_gap() {
+        // One long zero run (100 zeros -> needs RLE18) plus a single 3-zero gap (cheaper as three
+        // literal 0s when symbol 0 is already active, avoiding symbol 17 in the CL tree).
+        let mut lengths = vec![0u8; 256];
+        lengths[0] = 2;
+        lengths[4] = 2; // 3-zero gap at 1..=3
+        lengths[6] = 2; // 1-zero gap at 5 (activates literal 0)
+        lengths[107] = 2; // 100-zero gap at 7..=106
+        let plan = verify_normal_lengths_roundtrip(&lengths);
+
+        // Compare directly against forcing RLE17 + RLE18 coupled.
+        let mut coupled_tokens = Vec::new();
+        tokenize_code_lengths(
+            &lengths[..=107],
+            RleConfig {
+                rle17: true,
+                rle18: true,
+                rle16: true,
+            },
+            &mut coupled_tokens,
+        );
+        let coupled_bits = score_plan(&coupled_tokens, true);
+        assert!(
+            plan.header_bits < coupled_bits,
+            "expected decoupled RLE18 ({}) to beat coupled RLE17+RLE18 ({})",
+            plan.header_bits,
+            coupled_bits
+        );
     }
 
     #[test]
@@ -1056,17 +1150,13 @@ mod tests {
         skewed[280] = 250_000;
         skewed[2327] = 125_000;
         let tree = verify_huffman_roundtrip(&skewed);
-        assert!(*tree.lengths().iter().max().unwrap() <= MAX_HUFFMAN_BITS);
+        for sym in 0..skewed.len() {
+            assert!(tree.length(sym) >= 1 && tree.length(sym) <= MAX_HUFFMAN_BITS);
+        }
     }
 
     #[test]
     fn synthetic_vp8l_single_symbol_ge_256_decodes_in_both_decoders() {
-        // Craft a minimal valid 4x1 RGBA VP8L stream using Meta-Huffman (block size 4? No, 2x1
-        // doesn't split; use 8x1 with huffman_bits=2 -> 2 blocks of 4x1!).
-        // Block 0 (x=0..4): uses meta group 0 (literal pixel [10,20,30,255] + 3 copies).
-        // Block 1 (x=4..8): uses meta group 1 whose GREEN tree has ONLY ONE active symbol:
-        // length code 259 (= length 4, >= 256!), encoded as a normal single-symbol tree!
-        // Both image-webp AND libwebp must decode all 8 pixels identically as [10,20,30,255].
         let mut vp8l = Vec::new();
         {
             let mut w = BitWriter::new(&mut vp8l);
@@ -1077,9 +1167,8 @@ mod tests {
             w.write_bit(true).unwrap(); // alpha_used
             w.write_bits(0, 3).unwrap(); // version = 0
 
-            // No transforms
+            // No transforms, no color cache
             w.write_bit(false).unwrap();
-            // No color cache
             w.write_bit(false).unwrap();
 
             // Meta-Huffman = 1, huffman_bits = 2 (bits - 2 = 0 in 3 bits) -> 2x1 entropy image
@@ -1087,23 +1176,21 @@ mod tests {
             w.write_bits(0, 3).unwrap();
             // Entropy sub-image (2x1): no color cache
             w.write_bit(false).unwrap();
-            // Green tree of entropy image: 2 symbols {0, 1} (simple 2-symbol)
             let mut ent_g = [0u32; 280];
             ent_g[0] = 1;
             ent_g[1] = 1;
             let ent_g_tree = HuffmanCode::build(&ent_g);
             ent_g_tree.write_header(&mut w).unwrap();
-            write_single_symbol_tree(&mut w, 0).unwrap(); // Red = 0
-            write_single_symbol_tree(&mut w, 0).unwrap(); // Blue = 0
-            write_single_symbol_tree(&mut w, 255).unwrap(); // Alpha = 255
-            write_single_symbol_tree(&mut w, 0).unwrap(); // Dist = 0
-                                                          // Entropy image pixels: pixel 0 -> group 0, pixel 1 -> group 1
-            w.write_bits(u64::from(ent_g_tree.codes()[0]), ent_g_tree.lengths()[0])
-                .unwrap();
-            w.write_bits(u64::from(ent_g_tree.codes()[1]), ent_g_tree.lengths()[1])
-                .unwrap();
+            write_single_symbol_tree(&mut w, 0).unwrap();
+            write_single_symbol_tree(&mut w, 0).unwrap();
+            write_single_symbol_tree(&mut w, 255).unwrap();
+            write_single_symbol_tree(&mut w, 0).unwrap();
+            let (c0, l0) = ent_g_tree.encode(0);
+            let (c1, l1) = ent_g_tree.encode(1);
+            w.write_bits(u64::from(c0), l0).unwrap();
+            w.write_bits(u64::from(c1), l1).unwrap();
 
-            // Meta group 0: Green has {20, 258 (len=3)}, R=10, B=30, A=255, Dist=1 (plane code 2 -> dist 1)
+            // Meta group 0: Green has {20, 258 (len=3)}, R=10, B=30, A=255, Dist=1
             let mut g0 = [0u32; 280];
             g0[20] = 1;
             g0[258] = 1; // 2-symbol normal tree with one symbol >= 256!
@@ -1112,13 +1199,13 @@ mod tests {
             write_single_symbol_tree(&mut w, 10).unwrap();
             write_single_symbol_tree(&mut w, 30).unwrap();
             write_single_symbol_tree(&mut w, 255).unwrap();
-            write_single_symbol_tree(&mut w, 1).unwrap(); // dist symbol 1 -> plane code 2 -> (1,0) -> dist 1
+            write_single_symbol_tree(&mut w, 1).unwrap();
 
             // Meta group 1: Green has ONLY symbol 259 (len=4 >= 256!), R/B/A dummy 0, Dist=1
             let mut g1 = [0u32; 280];
             g1[259] = 1; // 1-symbol normal tree >= 256!
             let g1_tree = HuffmanCode::build(&g1);
-            assert_eq!(g1_tree.lengths()[259], 0);
+            assert_eq!(g1_tree.encode(259), (0, 0));
             g1_tree.write_header(&mut w).unwrap();
             write_single_symbol_tree(&mut w, 0).unwrap();
             write_single_symbol_tree(&mut w, 0).unwrap();
@@ -1126,14 +1213,12 @@ mod tests {
             write_single_symbol_tree(&mut w, 1).unwrap();
 
             // Image payload:
-            // Block 0: literal green=20, then length=3 (symbol 258) at dist=1 (0 bits) -> pixels 0..4
-            w.write_bits(u64::from(g0_tree.codes()[20]), g0_tree.lengths()[20])
-                .unwrap();
-            w.write_bits(u64::from(g0_tree.codes()[258]), g0_tree.lengths()[258])
-                .unwrap();
-            // Block 1: length=4 (symbol 259, 0 bits!) at dist=1 (0 bits!) -> pixels 4..8
-            w.write_bits(u64::from(g1_tree.codes()[259]), g1_tree.lengths()[259])
-                .unwrap();
+            let (gc0, gl0) = g0_tree.encode(20);
+            let (gc1, gl1) = g0_tree.encode(258);
+            let (gc2, gl2) = g1_tree.encode(259);
+            w.write_bits(u64::from(gc0), gl0).unwrap();
+            w.write_bits(u64::from(gc1), gl1).unwrap();
+            w.write_bits(u64::from(gc2), gl2).unwrap();
 
             w.flush().unwrap();
         }

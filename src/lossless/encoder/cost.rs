@@ -21,20 +21,13 @@ fn slog2_table() -> &'static [f64; SLOG2_TABLE_SIZE] {
 }
 
 #[inline(always)]
-fn x_log2_x_with_table(x: u32, table: &[f64; SLOG2_TABLE_SIZE]) -> f64 {
-    if (x as usize) < SLOG2_TABLE_SIZE {
+fn x_log2_x_u64(x: u64, table: &[f64; SLOG2_TABLE_SIZE]) -> f64 {
+    if x < SLOG2_TABLE_SIZE as u64 {
         table[x as usize]
     } else {
-        let f = f64::from(x);
+        let f = x as f64;
         f * f.log2()
     }
-}
-
-/// Computes `x * log2(x)` (returning `0.0` for `x == 0`).
-#[allow(dead_code)]
-#[inline]
-pub(crate) fn x_log2_x(x: u32) -> f64 {
-    x_log2_x_with_table(x, slog2_table())
 }
 
 /// Encodes a positive LZ77 length (`1..=4096`) or distance plane code (`1..=1_048_576`)
@@ -56,7 +49,6 @@ pub(crate) const fn prefix_encode(value: u32) -> (u8, u8, u32) {
 }
 
 /// Returns the number of extra bits associated with a VP8L length/distance `prefix_code`.
-#[allow(dead_code)]
 #[inline(always)]
 pub(crate) const fn prefix_extra_bits(prefix_code: u8) -> u8 {
     if prefix_code < 4 {
@@ -79,7 +71,6 @@ pub(crate) fn literal_bit_cost(freqs: &[u32], lengths: &[u8]) -> u64 {
 
 /// Computes the total raw extra-bit cost for length (`prefix_offset = 256`, `num_codes = 24`)
 /// or distance (`prefix_offset = 0`, `num_codes = 40`) symbols in `freqs`.
-#[allow(dead_code)]
 #[inline]
 pub(crate) fn extra_bits_cost(freqs: &[u32], prefix_offset: usize, num_codes: usize) -> u64 {
     debug_assert!(prefix_offset + num_codes <= freqs.len());
@@ -103,8 +94,9 @@ pub(crate) fn shannon_entropy(freqs: &[u32]) -> f64 {
 
     for &f in freqs {
         if f > 0 {
-            total += u64::from(f);
-            sum_x_log2_x += x_log2_x_with_table(f, table);
+            let f64_u = u64::from(f);
+            total += f64_u;
+            sum_x_log2_x += x_log2_x_u64(f64_u, table);
         }
     }
 
@@ -125,10 +117,10 @@ pub(crate) fn combined_shannon_entropy(a: &[u32], b: &[u32]) -> f64 {
     let mut sum_x_log2_x = 0.0f64;
 
     for (&fa, &fb) in a.iter().zip(b.iter()) {
-        let f = fa + fb;
+        let f = u64::from(fa) + u64::from(fb);
         if f > 0 {
-            total += u64::from(f);
-            sum_x_log2_x += x_log2_x_with_table(f, table);
+            total += f;
+            sum_x_log2_x += x_log2_x_u64(f, table);
         }
     }
 
@@ -141,8 +133,8 @@ pub(crate) fn combined_shannon_entropy(a: &[u32], b: &[u32]) -> f64 {
 
 /// Fast estimate of the total VP8L bit cost (prefix tree header + coded payload) for `freqs`.
 ///
-/// Accounts for exact 0/1/2-symbol prefix code costs and RLE-compressed normal tree headers.
-#[allow(dead_code)]
+/// Accounts for exact 0/1/2-symbol prefix code costs (including normal-code scaling for symbols
+/// `>= 256`) and RLE-compressed normal tree headers.
 pub(crate) fn population_cost(freqs: &[u32]) -> f64 {
     let table = slog2_table();
     let mut total = 0u64;
@@ -165,8 +157,9 @@ pub(crate) fn population_cost(freqs: &[u32]) -> f64 {
                 second_sym = sym;
             }
             non_zero += 1;
-            total += u64::from(f);
-            sum_x_log2_x += x_log2_x_with_table(f, table);
+            let fu = u64::from(f);
+            total += fu;
+            sum_x_log2_x += x_log2_x_u64(fu, table);
 
             if zero_run > 0 {
                 header_bits += zero_run_header_estimate(zero_run);
@@ -200,7 +193,10 @@ pub(crate) fn population_cost(freqs: &[u32]) -> f64 {
             } else if first_sym < 256 {
                 11.0
             } else {
-                40.0
+                // Single symbol >= 256 requires a normal prefix code:
+                // 1 (normal) + 4 (num_cl) + 12 (4x3-bit CL lengths) + ~6 (max_symbol) + 1 (lit 1)
+                // + ceil(first_sym / 138) * 8 bits for RLE18 (1-bit code + 7 extra bits).
+                24.0 + (first_sym.div_ceil(138) as f64) * 8.0
             }
         }
         2 => {
@@ -212,7 +208,8 @@ pub(crate) fn population_cost(freqs: &[u32]) -> f64 {
                     19.0
                 }
             } else {
-                50.0
+                let gap = second_sym - first_sym - 1;
+                26.0 + zero_run_header_estimate(first_sym) + zero_run_header_estimate(gap)
             };
             header + total as f64
         }
@@ -303,16 +300,23 @@ mod tests {
     }
 
     #[test]
-    fn combined_entropy_matches_merged_histogram() {
+    fn combined_entropy_matches_merged_histogram_and_handles_u32_max() {
         let a = [10, 0, 5, 1200, 3, 0, 42, 7];
         let b = [0, 8, 5, 300, 0, 19, 0, 7];
         let merged: Vec<u32> = a.iter().zip(b.iter()).map(|(x, y)| x + y).collect();
         let diff = (combined_shannon_entropy(&a, &b) - shannon_entropy(&merged)).abs();
         assert!(diff < 1e-9, "diff={diff}");
+
+        // Must not overflow when fa + fb > u32::MAX (uniform 2 symbols => total * 1.0 bits).
+        let max_a = [u32::MAX, u32::MAX];
+        let max_b = [u32::MAX, u32::MAX];
+        let expected = 4.0 * f64::from(u32::MAX);
+        let got = combined_shannon_entropy(&max_a, &max_b);
+        assert!((got - expected).abs() / expected < 1e-12);
     }
 
     #[test]
-    fn population_cost_handles_0_1_2_symbol_exact_cases() {
+    fn population_cost_handles_0_1_2_symbol_exact_and_large_symbol_cases() {
         assert_eq!(population_cost(&[0; 256]), 4.0);
         let mut one_low = [0u32; 256];
         one_low[1] = 100;
@@ -322,7 +326,18 @@ mod tests {
         one_high[200] = 100;
         assert_eq!(population_cost(&one_high), 11.0);
 
-        // Highly skewed 2-symbol distribution still requires 1 bit per occurrence
+        // Single symbol >= 256 must scale with RLE18 chunks and closely track actual header_bits.
+        let mut one_2327 = vec![0u32; 2328];
+        one_2327[2327] = 100;
+        let est_2327 = population_cost(&one_2327);
+        let actual_2327 =
+            crate::lossless::encoder::huffman::HuffmanCode::build(&one_2327).header_bits() as f64;
+        assert!(
+            (est_2327 - actual_2327).abs() <= 16.0,
+            "est={est_2327}, actual={actual_2327}"
+        );
+
+        // Highly skewed 2-symbol distribution still requires 1 bit per occurrence.
         let mut two = [0u32; 256];
         two[0] = 999;
         two[5] = 1;

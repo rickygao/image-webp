@@ -652,6 +652,20 @@ impl<R: BufRead> LosslessDecoder<R> {
     }
 }
 
+#[cfg(test)]
+impl<'a> LosslessDecoder<std::io::Cursor<&'a [u8]>> {
+    /// Decodes a single Huffman code from raw bytes for unit-testing the encoder against
+    /// the real production decoder.
+    pub(crate) fn decode_huffman_code_for_test(
+        bytes: &'a [u8],
+        alphabet_size: u16,
+    ) -> Result<(HuffmanTree, BitReader<std::io::Cursor<&'a [u8]>>), DecodingError> {
+        let mut decoder = LosslessDecoder::new(std::io::Cursor::new(bytes));
+        let tree = decoder.read_huffman_code(alphabet_size)?;
+        Ok((tree, decoder.bit_reader))
+    }
+}
+
 #[derive(Debug, Clone)]
 struct HuffmanInfo {
     xsize: u16,
