@@ -13,7 +13,7 @@ pub(crate) fn slog2_table() -> &'static [f64; SLOG2_TABLE_SIZE] {
         let mut i = 1usize;
         while i < SLOG2_TABLE_SIZE {
             let f = i as f64;
-            table[i] = f * f.log2();
+            table[i] = f * fast_log2_f64(f);
             i += 1;
         }
         table

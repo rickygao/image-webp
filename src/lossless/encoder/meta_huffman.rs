@@ -5,16 +5,17 @@ use std::collections::BinaryHeap;
 use std::convert::Infallible;
 
 use super::color_cache::ColorCache;
-use super::cost::{combined_population_cost, extra_bits_cost, population_cost};
-use super::lz77::{pack_argb, BackwardRefs, NUM_DISTANCE_CODES};
+use super::cost::{combined_population_cost, population_cost};
+use super::lz77::{pack_argb, TokenSource, NUM_DISTANCE_CODES};
 use super::stream_plan::{
-    select_subimage_stream_plan, stream_refs_with_cache, BestStreamPlan, EmittedToken,
+    select_subimage_stream_plan, stream_tokens_with_cache, BestStreamPlan, EmittedToken,
     HistogramSet, HuffmanTreeGroup,
 };
 use super::transforms::subsample_size;
 
 const MIN_HUFFMAN_BITS: u8 = 2;
 const MAX_HUFFMAN_BITS: u8 = 9;
+const MAX_TILE_BUDGET: usize = 1024;
 const ENTROPY_SUBIMAGE_CACHE_BITS: u8 = 6;
 
 /// Minimum image pixels before Meta-Huffman overhead can plausibly pay off.
@@ -45,19 +46,64 @@ pub(crate) struct MetaHuffmanPlan {
     pub(crate) groups: Vec<HuffmanTreeGroup>,
 }
 
-/// Auto-selects `huffman_bits` in `3..=9` so the tile grid stays bounded (`<= max_tiles`),
-/// even on maximum `16384x16384` images (where `bits = 9` gives `32x32 = 1024` tiles).
-pub(crate) fn choose_huffman_bits(width: usize, height: usize, max_tiles: usize) -> u8 {
-    let target = max_tiles.max(16);
-    let min_bits = if target >= 512 { 3u8 } else { 4u8 };
-    for bits in min_bits..=MAX_HUFFMAN_BITS {
-        let bw = subsample_size(width, bits);
-        let bh = subsample_size(height, bits);
-        if bw * bh <= target {
-            return bits;
+/// Validated Meta-Huffman tile grid enforcing a strict allocation budget (`<= 1024` tiles even
+/// on `16384x16384` images with explicit small `huffman_bits`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) struct MetaTileGrid {
+    pub(crate) huffman_bits: u8,
+    pub(crate) block_width: usize,
+    pub(crate) block_height: usize,
+}
+
+impl MetaTileGrid {
+    pub(crate) fn new(
+        width: usize,
+        height: usize,
+        explicit_bits: Option<u8>,
+        max_tiles: usize,
+    ) -> Option<Self> {
+        if width == 0 || height == 0 {
+            return None;
         }
+        let budget = max_tiles.clamp(16, MAX_TILE_BUDGET);
+        let start_bits = match explicit_bits {
+            Some(b) => b.clamp(MIN_HUFFMAN_BITS, MAX_HUFFMAN_BITS),
+            None => {
+                if budget >= 512 {
+                    3
+                } else {
+                    4
+                }
+            }
+        };
+
+        let mut chosen = MAX_HUFFMAN_BITS;
+        for bits in start_bits..=MAX_HUFFMAN_BITS {
+            let bw = subsample_size(width, bits);
+            let bh = subsample_size(height, bits);
+            if bw.saturating_mul(bh) <= budget {
+                chosen = bits;
+                break;
+            }
+        }
+
+        let block_width = subsample_size(width, chosen);
+        let block_height = subsample_size(height, chosen);
+        if block_width.saturating_mul(block_height) <= 1 {
+            return None;
+        }
+
+        Some(Self {
+            huffman_bits: chosen,
+            block_width,
+            block_height,
+        })
     }
-    MAX_HUFFMAN_BITS
+
+    #[inline]
+    fn num_tiles(self) -> usize {
+        self.block_width * self.block_height
+    }
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -251,28 +297,27 @@ impl Ord for MergeCandidate {
     }
 }
 
-/// Accumulates per-tile 5-channel `HistogramSet`s in one streaming pass over `(refs, cache_bits)`.
+/// Accumulates per-tile 5-channel `HistogramSet`s in one streaming pass over `(tokens, cache_bits)`.
 ///
 /// Each token is assigned to the tile of its starting pixel `(x, y)` per RFC 9649 Section 3.5.3.
 fn build_tile_histograms(
     argb: &[u32],
-    refs: &BackwardRefs,
+    tokens: &TokenSource,
     width: usize,
-    height: usize,
     cache_bits: u8,
-    huffman_bits: u8,
-) -> (usize, usize, Vec<HistogramSet>) {
-    let block_width = subsample_size(width, huffman_bits);
-    let block_height = subsample_size(height, huffman_bits);
-    let mut tile_hists = vec![HistogramSet::new(cache_bits); block_width * block_height];
+    grid: MetaTileGrid,
+) -> Vec<HistogramSet> {
+    let mut tile_hists = vec![HistogramSet::new(cache_bits); grid.num_tiles()];
 
     let mut cache = (cache_bits > 0).then(|| ColorCache::new(cache_bits));
     let mut x = 0usize;
     let mut y = 0usize;
+    let huffman_bits = grid.huffman_bits;
+    let block_width = grid.block_width;
 
-    let Ok(()) = stream_refs_with_cache::<Infallible, _>(
+    let Ok(()) = stream_tokens_with_cache::<Infallible, _>(
         argb,
-        refs,
+        tokens,
         cache_bits,
         width,
         true,
@@ -300,85 +345,92 @@ fn build_tile_histograms(
         },
     );
 
-    (block_width, block_height, tile_hists)
+    tile_hists
 }
 
-/// Estimates bit cost of encoding `tile_hist` under an existing compiled `HuffmanTreeGroup`.
-fn score_tile_under_group(
-    tile_hist: &HistogramSet,
-    green_used: usize,
-    group: &HuffmanTreeGroup,
-) -> u64 {
-    const ABSENT_PENALTY: u64 = 16;
+/// Sparse non-zero `(symbol, freq)` bins extracted once per tile so final reassignment never
+/// scans empty alphabet slots across `num_tiles * num_groups`.
+struct SparseTileBins {
+    green: Vec<(u16, u32)>,
+    red: Vec<(u8, u32)>,
+    blue: Vec<(u8, u32)>,
+    alpha: Vec<(u8, u32)>,
+    dist: Vec<(u8, u32)>,
+}
 
-    let mut bits = 0u64;
-    for (sym, &f) in tile_hist.green[..green_used].iter().enumerate() {
-        if f > 0 {
+impl SparseTileBins {
+    fn from_histogram(hist: &HistogramSet, green_used: usize) -> Self {
+        let green = hist.green[..green_used]
+            .iter()
+            .enumerate()
+            .filter_map(|(s, &f)| (f > 0).then_some((s as u16, f)))
+            .collect();
+        let collect_u8 = |slice: &[u32]| -> Vec<(u8, u32)> {
+            slice
+                .iter()
+                .enumerate()
+                .filter_map(|(s, &f)| (f > 0).then_some((s as u8, f)))
+                .collect()
+        };
+        Self {
+            green,
+            red: collect_u8(&hist.red),
+            blue: collect_u8(&hist.blue),
+            alpha: collect_u8(&hist.alpha),
+            dist: collect_u8(&hist.dist),
+        }
+    }
+
+    fn score_under_group(&self, group: &HuffmanTreeGroup) -> u64 {
+        const ABSENT_PENALTY: u64 = 16;
+        let mut bits = 0u64;
+        for &(sym, f) in &self.green {
             let len = group
                 .green
-                .symbol_bit_length(sym)
+                .symbol_bit_length(usize::from(sym))
                 .map_or(ABSENT_PENALTY, u64::from);
             bits += u64::from(f) * len;
         }
-    }
-    for (sym, &f) in tile_hist.red.iter().enumerate() {
-        if f > 0 {
+        for &(sym, f) in &self.red {
             let len = group
                 .red
-                .symbol_bit_length(sym)
+                .symbol_bit_length(usize::from(sym))
                 .map_or(ABSENT_PENALTY, u64::from);
             bits += u64::from(f) * len;
         }
-    }
-    for (sym, &f) in tile_hist.blue.iter().enumerate() {
-        if f > 0 {
+        for &(sym, f) in &self.blue {
             let len = group
                 .blue
-                .symbol_bit_length(sym)
+                .symbol_bit_length(usize::from(sym))
                 .map_or(ABSENT_PENALTY, u64::from);
             bits += u64::from(f) * len;
         }
-    }
-    for (sym, &f) in tile_hist.alpha.iter().enumerate() {
-        if f > 0 {
+        for &(sym, f) in &self.alpha {
             let len = group
                 .alpha
-                .symbol_bit_length(sym)
+                .symbol_bit_length(usize::from(sym))
                 .map_or(ABSENT_PENALTY, u64::from);
             bits += u64::from(f) * len;
         }
-    }
-    for (sym, &f) in tile_hist.dist.iter().enumerate() {
-        if f > 0 {
+        for &(sym, f) in &self.dist {
             let len = group
                 .dist
-                .symbol_bit_length(sym)
+                .symbol_bit_length(usize::from(sym))
                 .map_or(ABSENT_PENALTY, u64::from);
             bits += u64::from(f) * len;
         }
+        bits
     }
-    bits
 }
 
-fn exact_group_bits(hist: &HistogramSet, trees: &HuffmanTreeGroup) -> u64 {
-    trees.green.total_bits(&hist.green)
-        + trees.red.total_bits(&hist.red)
-        + trees.blue.total_bits(&hist.blue)
-        + trees.alpha.total_bits(&hist.alpha)
-        + trees.dist.total_bits(&hist.dist)
-        + extra_bits_cost(&hist.green, 256, 24)
-        + extra_bits_cost(&hist.dist, 0, NUM_DISTANCE_CODES)
-}
-
-/// Attempts Meta-Huffman spatial histogram clustering for `(argb, refs, cache_bits)`.
+/// Attempts Meta-Huffman spatial histogram clustering for `(argb, tokens, cache_bits)`.
 ///
 /// Returns `Some((MetaHuffmanPlan, exact_stream_bits))` strictly when the exact serialized
-/// Meta-Huffman stream (including meta flag, 3-bit `huffman_bits`, recursive entropy sub-image,
-/// and all group trees + payloads) beats `single_exact_bits`.
+/// Meta-Huffman stream beats `single_exact_bits`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_meta_huffman_plan(
     argb: &[u32],
-    refs: &BackwardRefs,
+    tokens: &TokenSource,
     width: usize,
     height: usize,
     cache_bits: u8,
@@ -390,22 +442,10 @@ pub(crate) fn build_meta_huffman_plan(
         return None;
     }
 
-    let huffman_bits = explicit_bits
-        .map(|b| b.clamp(MIN_HUFFMAN_BITS, MAX_HUFFMAN_BITS))
-        .unwrap_or_else(|| choose_huffman_bits(width, height, max_tiles));
+    let grid = MetaTileGrid::new(width, height, explicit_bits, max_tiles)?;
+    let num_tiles = grid.num_tiles();
+    let tile_hists = build_tile_histograms(argb, tokens, width, cache_bits, grid);
 
-    let block_width = subsample_size(width, huffman_bits);
-    let block_height = subsample_size(height, huffman_bits);
-    let num_tiles = block_width * block_height;
-    if num_tiles <= 1 {
-        return None;
-    }
-
-    let (_, _, tile_hists) =
-        build_tile_histograms(argb, refs, width, height, cache_bits, huffman_bits);
-
-    // Build initial clusters for non-empty tiles while retaining original tile histograms for final
-    // reassignment and exact group rebuilding.
     let mut tile_to_cluster = vec![u32::MAX; num_tiles];
     let mut tile_green_used = vec![0usize; num_tiles];
     let mut clusters: Vec<Cluster> = Vec::with_capacity(num_tiles);
@@ -422,15 +462,12 @@ pub(crate) fn build_meta_huffman_plan(
         return None;
     }
 
-    // Stage A: deterministic 4x4x4 entropy-dominant binning when tile count is large.
     if clusters.len() > BINNING_TILE_THRESHOLD {
         bin_similar_clusters(&mut clusters);
     }
 
-    // Stage B: deterministic agglomerative pairwise merging.
     agglomerative_merge(&mut clusters);
 
-    // Collect surviving clusters (`alive == true`).
     let alive_indices: Vec<usize> = clusters
         .iter()
         .enumerate()
@@ -440,40 +477,41 @@ pub(crate) fn build_meta_huffman_plan(
         return None;
     }
 
-    // Build initial HuffmanTreeGroups for surviving clusters and reassign each non-empty tile
-    // to its lowest-bit group (also handles tiles whose original cluster was merged in Stage A/B).
     let initial_groups: Vec<HuffmanTreeGroup> = alive_indices
         .iter()
-        .map(|&idx| clusters[idx].hist.build_trees_with_exact_cost(cache_bits).0)
+        .map(|&idx| clusters[idx].hist.build_trees_with_group_cost().0)
         .collect();
 
-    let mut raw_tile_group = vec![u16::MAX; num_tiles];
+    // Keep group IDs in `u32` (with `u32::MAX` sentinel) until compaction confirms `<= u16::MAX`.
+    let mut raw_tile_group = vec![u32::MAX; num_tiles];
     for (tile_idx, tile_hist) in tile_hists.iter().enumerate() {
         if tile_to_cluster[tile_idx] == u32::MAX {
             continue;
         }
-        let g_used = tile_green_used[tile_idx];
-        let mut best_g = 0usize;
+        let sparse = SparseTileBins::from_histogram(tile_hist, tile_green_used[tile_idx]);
+        let mut best_g = 0u32;
         let mut best_bits = u64::MAX;
         for (g, group) in initial_groups.iter().enumerate() {
-            let bits = score_tile_under_group(tile_hist, g_used, group);
+            let bits = sparse.score_under_group(group);
             if bits < best_bits {
                 best_bits = bits;
-                best_g = g;
+                best_g = g as u32;
             }
         }
-        raw_tile_group[tile_idx] = best_g as u16;
+        raw_tile_group[tile_idx] = best_g;
     }
 
     // Assign empty tiles (jumped across by multi-tile copies) to left/top neighbor for smooth
     // entropy-image compression.
+    let block_width = grid.block_width;
+    let block_height = grid.block_height;
     for ty in 0..block_height {
         for tx in 0..block_width {
             let idx = ty * block_width + tx;
-            if raw_tile_group[idx] == u16::MAX {
-                let neighbor = if tx > 0 && raw_tile_group[idx - 1] != u16::MAX {
+            if raw_tile_group[idx] == u32::MAX {
+                let neighbor = if tx > 0 && raw_tile_group[idx - 1] != u32::MAX {
                     raw_tile_group[idx - 1]
-                } else if ty > 0 && raw_tile_group[idx - block_width] != u16::MAX {
+                } else if ty > 0 && raw_tile_group[idx - block_width] != u32::MAX {
                     raw_tile_group[idx - block_width]
                 } else {
                     0
@@ -483,30 +521,29 @@ pub(crate) fn build_meta_huffman_plan(
         }
     }
 
-    // Compact active group IDs contiguously to `0..num_groups` in first-seen raster order so
-    // `max(entropy_image) == num_groups - 1` and nearby tiles share small consecutive IDs.
-    let mut remap = vec![u16::MAX; initial_groups.len()];
-    let mut tile_to_group = vec![0u16; num_tiles];
+    // Compact active group IDs contiguously to `0..num_groups` in first-seen raster order.
+    let mut remap = vec![u32::MAX; initial_groups.len()];
+    let mut compacted = vec![0u32; num_tiles];
     let mut num_groups = 0usize;
     for (tile_idx, &old_g) in raw_tile_group.iter().enumerate() {
-        let old = usize::from(old_g);
-        let mapped = if remap[old] == u16::MAX {
-            let id = num_groups as u16;
+        let old = old_g as usize;
+        let mapped = if remap[old] == u32::MAX {
+            let id = num_groups as u32;
             remap[old] = id;
             num_groups += 1;
             id
         } else {
             remap[old]
         };
-        tile_to_group[tile_idx] = mapped;
+        compacted[tile_idx] = mapped;
     }
 
-    if num_groups <= 1 {
+    if num_groups <= 1 || num_groups > usize::from(u16::MAX) {
         return None;
     }
+    let tile_to_group: Vec<u16> = compacted.into_iter().map(|id| id as u16).collect();
 
-    // Rebuild exact group histograms and Huffman trees strictly from the final tile assignments
-    // so every symbol emitted by every assigned tile is guaranteed present in its group's trees.
+    // Rebuild exact group histograms and Huffman trees from final tile assignments.
     let mut final_hists = vec![HistogramSet::new(cache_bits); num_groups];
     for (tile_idx, tile_hist) in tile_hists.iter().enumerate() {
         if tile_to_cluster[tile_idx] == u32::MAX {
@@ -514,8 +551,9 @@ pub(crate) fn build_meta_huffman_plan(
         }
         let g = usize::from(tile_to_group[tile_idx]);
         let dst = &mut final_hists[g];
-        for (d, &s) in dst.green.iter_mut().zip(tile_hist.green.iter()) {
-            *d += s;
+        let g_used = tile_green_used[tile_idx];
+        for i in 0..g_used {
+            dst.green[i] += tile_hist.green[i];
         }
         for i in 0..256 {
             dst.red[i] += tile_hist.red[i];
@@ -530,8 +568,8 @@ pub(crate) fn build_meta_huffman_plan(
     let mut groups = Vec::with_capacity(num_groups);
     let mut groups_exact_bits = 0u64;
     for hist in &final_hists {
-        let (trees, _) = hist.build_trees_with_exact_cost(cache_bits);
-        groups_exact_bits += exact_group_bits(hist, &trees);
+        let (trees, group_bits) = hist.build_trees_with_group_cost();
+        groups_exact_bits += group_bits;
         groups.push(trees);
     }
 
@@ -546,10 +584,6 @@ pub(crate) fn build_meta_huffman_plan(
         ENTROPY_SUBIMAGE_CACHE_BITS,
     );
 
-    // Exact bitstream bits:
-    //   1 (cache flag) + (4 if cache_bits > 0)
-    // + 1 (meta flag = 1) + 3 (huffman_bits - 2) + entropy_image_plan.exact_stream_bits
-    // + sum(group headers + payloads + extra bits)
     let cache_header_bits = 1 + if cache_bits > 0 { 4 } else { 0 };
     let meta_exact_bits =
         cache_header_bits + 1 + 3 + entropy_image_plan.exact_stream_bits + groups_exact_bits;
@@ -560,7 +594,7 @@ pub(crate) fn build_meta_huffman_plan(
 
     Some((
         MetaHuffmanPlan {
-            huffman_bits,
+            huffman_bits: grid.huffman_bits,
             block_width,
             tile_to_group,
             entropy_image_data,
@@ -1007,6 +1041,7 @@ mod tests {
         let mut cfg = EncodeConfig::balanced();
         cfg.use_meta_huffman = true;
         cfg.meta_huffman_bits = Some(3);
+        cfg.meta_huffman_max_tiles = 512;
         cfg.max_cache_bits = 0;
         cfg.lz77_chain_depth = 0;
 
@@ -1051,5 +1086,20 @@ mod tests {
             webp.push(0);
         }
         assert_dual_decode_rgb(&webp, w as u32, h as u32, &rgb);
+    }
+
+    #[test]
+    fn meta_tile_grid_coarsens_explicit_bits_on_huge_dimensions() {
+        let grid_max = MetaTileGrid::new(16384, 16384, Some(2), 256).unwrap();
+        assert_eq!(grid_max.huffman_bits, MAX_HUFFMAN_BITS);
+        assert_eq!(grid_max.block_width, 32);
+        assert_eq!(grid_max.block_height, 32);
+        assert!(grid_max.num_tiles() <= MAX_TILE_BUDGET);
+
+        let grid_4k = MetaTileGrid::new(4096, 4096, Some(2), 256).unwrap();
+        assert_eq!(grid_4k.huffman_bits, 8);
+        assert_eq!(grid_4k.num_tiles(), 256);
+
+        assert!(MetaTileGrid::new(4, 4, Some(2), 256).is_none());
     }
 }

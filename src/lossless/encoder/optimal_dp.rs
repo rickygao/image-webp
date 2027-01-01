@@ -4,18 +4,16 @@ use super::color_cache::ColorCache;
 use super::cost::{prefix_encode, prefix_extra_bits};
 use super::huffman::HuffmanCode;
 use super::lz77::{
-    argb_alpha, argb_blue, argb_green, argb_red, distance_to_plane_code, precompute_box_dists,
-    BackwardRefs, RefToken, SlidingHashChain, BOX_SINGLE_PIXEL_NEIGHBORS, MAX_MATCH_LENGTH,
-    NUM_DISTANCE_CODES, NUM_GREEN_AND_LENGTH_CODES,
+    argb_alpha, argb_blue, argb_green, argb_red, common_match_len, distance_to_plane_code,
+    precompute_box_dists, BackwardRefs, RefToken, SlidingHashChain, BOX_SINGLE_PIXEL_NEIGHBORS,
+    MAX_MATCH_LENGTH, NUM_DISTANCE_CODES, NUM_GREEN_AND_LENGTH_CODES,
 };
 use super::stream_plan::{EntropyCoding, HuffmanTreeGroup};
 
 /// Maximum pixels per DP segment (`256 Ki` -> ~2.5 MiB fixed scratch even on `16384x16384` images).
 pub(crate) const DP_SEGMENT_SIZE: usize = 262_144;
 
-/// Bit-cost penalty for symbols absent from the current iteration's Huffman tree
-/// (above VP8L's 15-bit maximum codeword length so DP avoids spurious unseen symbols while still
-/// permitting high-gain long copies).
+/// Bit-cost penalty for symbols absent from the current iteration's Huffman tree.
 const UNSEEN_SYMBOL_PENALTY: f32 = 16.0;
 
 /// Exact sub-length relaxation ceiling; lengths `> 24` sample VP8L prefix-code boundaries plus tail.
@@ -24,9 +22,10 @@ const EXACT_SUBLEN_LIMIT: usize = 24;
 /// Constant-run length threshold triggering the O(1) RLE fast path inside DP.
 const CONSTANT_RUN_FAST_THRESHOLD: usize = 64;
 
-/// VP8L length prefix boundaries strictly above `EXACT_SUBLEN_LIMIT`.
-const LONG_LEN_BOUNDARIES: [usize; 17] = [
-    25, 32, 33, 48, 49, 64, 65, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048,
+/// VP8L length prefix boundaries strictly above `EXACT_SUBLEN_LIMIT`, covering all 24 length
+/// prefix classes (`0..=23`, including symbol 22 upper bound `3072`).
+const LONG_LEN_BOUNDARIES: [usize; 18] = [
+    25, 32, 33, 48, 49, 64, 65, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072,
 ];
 
 /// Compact cache-friendly bit-cost tables for one VP8L Huffman tree group.
@@ -38,6 +37,7 @@ struct GroupCost {
     length_sym: [f32; 24],
     short_len: [f32; 65],
     dist_sym: [f32; NUM_DISTANCE_CODES],
+    min_dist_cost_from_sym: [f32; NUM_DISTANCE_CODES],
     plane_code_2d: [f32; 121],
 }
 
@@ -79,6 +79,15 @@ impl GroupCost {
             *slot = tree_sym_cost(&trees.dist, sym) + f32::from(prefix_extra_bits(sym as u8));
         }
 
+        let mut min_dist_cost_from_sym = [f32::INFINITY; NUM_DISTANCE_CODES];
+        let mut running = f32::INFINITY;
+        for sym in (0..NUM_DISTANCE_CODES).rev() {
+            if dist_sym[sym] < running {
+                running = dist_sym[sym];
+            }
+            min_dist_cost_from_sym[sym] = running;
+        }
+
         let mut plane_code_2d = [0.0f32; 121];
         for (pc, slot) in plane_code_2d.iter_mut().enumerate().skip(1) {
             let (sym, _, _) = prefix_encode(pc as u32);
@@ -93,6 +102,7 @@ impl GroupCost {
             length_sym,
             short_len,
             dist_sym,
+            min_dist_cost_from_sym,
             plane_code_2d,
         }
     }
@@ -293,6 +303,23 @@ pub(crate) fn optimal_dp_parse_segmented(
     };
     let box_dists = &box_dists_buf[..box_dists_len];
 
+    // Precompute the up-to-4 direct 2D neighbor distances for O(N) amortized extent tracking.
+    let mut direct_dists = [0usize; 4];
+    let mut direct_count = 0usize;
+    direct_dists[direct_count] = 1;
+    direct_count += 1;
+    if use_distance_map && width > 1 {
+        direct_dists[direct_count] = width;
+        direct_count += 1;
+        if width > 2 {
+            direct_dists[direct_count] = width - 1;
+            direct_count += 1;
+        }
+        direct_dists[direct_count] = width + 1;
+        direct_count += 1;
+    }
+    let mut direct_end = [0usize; 4];
+
     // Bounded reusable segment DP scratch (<= 2.5 MiB for default 262_144 segment).
     let mut dp_cost = vec![f32::INFINITY; seg_cap + 1];
     let mut dp_len = vec![0u16; seg_cap + 1];
@@ -374,38 +401,84 @@ pub(crate) fn optimal_dp_parse_segmented(
                 }
             }
 
-            // 3. Collect Pareto-optimal length >= 2 matches + cheap 1-pixel 2D neighbor copies.
+            // 3. O(N) amortized direct 2D neighbor matches + cost-aware hash-chain matches.
             let mut cands = [MatchCand::default(); 24];
             let mut cand_count = 0usize;
             let mut best_len1: Option<(u32, f32)> = None;
+            let mut best_overall_len = 0usize;
+            let mut best_far_len = 1usize;
+            let mut best_far_dc = f32::INFINITY;
+            let max_2d_dist = if use_distance_map {
+                (7 * width + 8).min(pos)
+            } else {
+                0
+            };
 
-            chain.for_each_dp_match(
+            let mut record_match = |mlen: usize, dist: usize| {
+                let pc = distance_to_plane_code(width, dist, use_distance_map);
+                let dc = group.dist_cost(pc);
+                if mlen == 1 {
+                    if pc <= 4 || cache_hit.is_none() {
+                        let c1 = dc + group.length_cost(1);
+                        if best_len1.map_or(true, |(_, prev)| c1 < prev) {
+                            best_len1 = Some((dist as u32, c1));
+                        }
+                    }
+                } else {
+                    insert_pareto(&mut cands, &mut cand_count, mlen as u16, dist as u32, dc);
+                }
+            };
+
+            for slot in 0..direct_count {
+                let d = direct_dists[slot];
+                if pos < d {
+                    continue;
+                }
+                let limit_end = (pos + MAX_MATCH_LENGTH).min(n);
+                let end = if direct_end[slot] > pos {
+                    let cur = direct_end[slot];
+                    if cur < limit_end {
+                        cur + common_match_len(argb, cur - d, cur, limit_end - cur)
+                    } else {
+                        cur
+                    }
+                } else if argb[pos - d] == pixel {
+                    pos + common_match_len(argb, pos - d, pos, limit_end - pos)
+                } else {
+                    pos
+                };
+                direct_end[slot] = end;
+                let mlen = (end - pos).min(seg_max_len);
+                if mlen > 0 {
+                    if mlen > best_overall_len {
+                        best_overall_len = mlen;
+                    }
+                    if d > max_2d_dist && mlen > best_far_len {
+                        let pc = distance_to_plane_code(width, d, use_distance_map);
+                        best_far_len = mlen;
+                        best_far_dc = group.dist_cost(pc);
+                    }
+                    record_match(mlen, d);
+                }
+            }
+
+            chain.for_each_dp_chain_match(
                 argb,
                 pos,
                 seg_max_len,
                 width,
                 use_distance_map,
                 max_chain,
-                |mlen, dist| {
-                    let pc = distance_to_plane_code(width, dist, use_distance_map);
-                    let dc = group.dist_cost(pc);
-                    if mlen == 1 {
-                        // Mirror `stream_refs_with_cache`: 1-pixel Copy emits Copy only if
-                        // `pc <= 4` or the pixel is not in cache.
-                        if pc <= 4 || cache_hit.is_none() {
-                            let c1 = dc + group.length_cost(1);
-                            if best_len1.map_or(true, |(_, prev)| c1 < prev) {
-                                best_len1 = Some((dist as u32, c1));
-                            }
-                        }
-                    } else {
-                        insert_pareto(&mut cands, &mut cand_count, mlen as u16, dist as u32, dc);
-                    }
-                },
+                best_overall_len,
+                best_far_len,
+                best_far_dc,
+                &group.dist_sym,
+                &group.min_dist_cost_from_sym,
+                record_match,
             );
 
-            // Check closest 1-pixel 2D neighbors when not covered above.
-            if use_distance_map && best_len1.is_none() && !box_dists.is_empty() {
+            // Inspect all matching 1-pixel 2D neighbors to find the minimum real distance cost.
+            if use_distance_map && !box_dists.is_empty() {
                 for &dist in box_dists {
                     if dist > pos || argb[pos - dist] != pixel {
                         continue;
@@ -418,7 +491,6 @@ pub(crate) fn optimal_dp_parse_segmented(
                     if best_len1.map_or(true, |(_, prev)| c1 < prev) {
                         best_len1 = Some((dist as u32, c1));
                     }
-                    break; // box_dists is ordered by ascending plane_code
                 }
             }
 
@@ -526,9 +598,9 @@ mod tests {
     use crate::lossless::encoder::bit_writer::BitWriter;
     use crate::lossless::encoder::config::EncodeConfig;
     use crate::lossless::encoder::encode_frame_lossless_with_config;
-    use crate::lossless::encoder::lz77::pack_argb;
+    use crate::lossless::encoder::lz77::{pack_argb, TokenSource};
     use crate::lossless::encoder::stream_plan::{
-        evaluate_refs_with_entropy, select_stream_plan_with_config, BestStreamPlan,
+        evaluate_tokens_with_entropy, select_stream_plan_with_config, BestStreamPlan,
     };
     use crate::lossless::encoder::write_image_stream_plan;
     use crate::{ColorType, WebPDecoder};
@@ -632,10 +704,11 @@ mod tests {
             "expected cross-segment backward copy with dist >= 64"
         );
 
+        let tokens = TokenSource::Explicit(refs);
         let (cb, coding, exact_bits) =
-            evaluate_refs_with_entropy(&argb, &refs, width, height, true, cfg);
+            evaluate_tokens_with_entropy(&argb, &tokens, width, height, true, cfg);
         let plan = BestStreamPlan {
-            refs,
+            tokens,
             cache_bits: cb,
             coding,
             exact_stream_bits: exact_bits,
@@ -748,6 +821,50 @@ mod tests {
         );
         assert_dual_decode_rgba(
             &wrap_vp8l_in_riff(&out_dp1),
+            width as u32,
+            height as u32,
+            &argb,
+        );
+    }
+
+    #[test]
+    fn dp_handles_periodic_1024_row_pattern_with_amortized_direct_extents() {
+        // 64x1024 repeating alternating-column stripes: without O(N) amortized `direct_end`,
+        // every pixel would re-scan 4096 pixels against `dist = width` (`268M` compares).
+        let width = 64usize;
+        let height = 1024usize;
+        let argb: Vec<u32> = (0..height)
+            .flat_map(|y| {
+                (0..width).map(move |x| {
+                    let stripe = ((x + (y & 1) * 0) & 3) as u8;
+                    pack_argb(255, stripe * 60, 255 - stripe * 50, stripe * 40)
+                })
+            })
+            .collect();
+
+        let mut cfg = EncodeConfig::high();
+        cfg.use_meta_huffman = false;
+        let plan = select_stream_plan_with_config(&argb, width, height, true, cfg);
+
+        let mut vp8l = Vec::new();
+        {
+            let mut bw = BitWriter::new(&mut vp8l);
+            bw.write_bits(0x2f, 8).unwrap();
+            bw.write_bits((width - 1) as u64, 14).unwrap();
+            bw.write_bits((height - 1) as u64, 14).unwrap();
+            bw.write_bit(true).unwrap();
+            bw.write_bits(0, 3).unwrap();
+            bw.write_bit(false).unwrap();
+            write_image_stream_plan(&mut bw, &argb, &plan, width, true, true).unwrap();
+            bw.flush().unwrap();
+        }
+        assert!(
+            vp8l.len() < 1024,
+            "periodic 64x1024 pattern should compress to < 1 KiB, got {} B",
+            vp8l.len()
+        );
+        assert_dual_decode_rgba(
+            &wrap_vp8l_in_riff(&vp8l),
             width as u32,
             height as u32,
             &argb,

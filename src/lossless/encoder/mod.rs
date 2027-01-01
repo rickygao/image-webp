@@ -22,7 +22,7 @@ use lz77::{
     NUM_GREEN_AND_LENGTH_CODES,
 };
 use stream_plan::{
-    stream_refs_with_cache, BestStreamPlan, EmittedToken, EntropyCoding, HuffmanTreeGroup,
+    stream_tokens_with_cache, BestStreamPlan, EmittedToken, EntropyCoding, HuffmanTreeGroup,
 };
 use transforms::{select_best_transform_plan, write_transforms};
 
@@ -146,9 +146,9 @@ pub(crate) fn write_image_stream_plan<W: Write>(
             }
 
             let mut cache = (plan.cache_bits > 0).then(|| ColorCache::new(plan.cache_bits));
-            stream_refs_with_cache(
+            stream_tokens_with_cache(
                 argb,
-                &plan.refs,
+                &plan.tokens,
                 plan.cache_bits,
                 width,
                 use_distance_map,
@@ -183,9 +183,9 @@ pub(crate) fn write_image_stream_plan<W: Write>(
             let mut y = 0usize;
             let mut cache = (plan.cache_bits > 0).then(|| ColorCache::new(plan.cache_bits));
 
-            stream_refs_with_cache(
+            stream_tokens_with_cache(
                 argb,
-                &plan.refs,
+                &plan.tokens,
                 plan.cache_bits,
                 width,
                 use_distance_map,
@@ -321,7 +321,7 @@ mod tests {
     use super::color_cache::MAX_COLOR_CACHE_BITS;
     use super::lz77::{
         find_lz77_refs_into, find_rle_refs_into, BackwardRefs, RefToken, SlidingHashChain,
-        BOX_MAX_CHAIN, STANDARD_MAX_CHAIN,
+        TokenSource, BOX_MAX_CHAIN, STANDARD_MAX_CHAIN,
     };
     use super::stream_plan::{select_best_stream_plan, HistogramSet};
     use super::*;
@@ -376,11 +376,12 @@ mod tests {
         width: usize,
         use_distance_map: bool,
     ) -> BestStreamPlan {
+        let tokens = TokenSource::Explicit(refs);
         let mut hist = HistogramSet::new(cache_bits);
         let mut cache = (cache_bits > 0).then(|| ColorCache::new(cache_bits));
-        let Ok(()) = stream_refs_with_cache::<Infallible, _>(
+        let Ok(()) = stream_tokens_with_cache::<Infallible, _>(
             argb,
-            &refs,
+            &tokens,
             cache_bits,
             width,
             use_distance_map,
@@ -392,7 +393,7 @@ mod tests {
         );
         let (trees, exact_bits) = hist.build_trees_with_exact_cost(cache_bits);
         BestStreamPlan {
-            refs,
+            tokens,
             cache_bits,
             coding: EntropyCoding::Single(Box::new(trees)),
             exact_stream_bits: exact_bits + 1 + u64::from(use_distance_map),
@@ -471,9 +472,10 @@ mod tests {
             // Confirm pixel 0 (0x0000_0000) is NEVER emitted as a cache lookup.
             let mut first_token = None;
             let mut cache = ColorCache::new(cache_bits);
-            let Ok(()) = stream_refs_with_cache::<Infallible, _>(
+            let base_tokens = TokenSource::Explicit(base_refs.clone());
+            let Ok(()) = stream_tokens_with_cache::<Infallible, _>(
                 &argb,
-                &base_refs,
+                &base_tokens,
                 cache_bits,
                 width,
                 true,
@@ -540,7 +542,7 @@ mod tests {
         let argb = vec![pack_argb(200, 17, 42, 99); (width * height) as usize];
         let plan = select_best_stream_plan(&argb, width as usize, true, MAX_COLOR_CACHE_BITS);
         assert_eq!(plan.cache_bits, 0);
-        assert_eq!(plan.refs.tokens, vec![RefToken::Literals(width * height)]);
+        assert_eq!(plan.tokens, TokenSource::Uniform);
         let webp = build_raw_vp8l_from_plan(&argb, width, height, &plan, true);
         assert_dual_decode_rgba(&webp, width, height, &argb);
     }
@@ -589,12 +591,17 @@ mod tests {
 
         // Confirm the sub-image plan actually emits unmapped backward copies (`dist + 120`).
         let pred_plan = select_best_stream_plan(&pred_argb, pred_w, false, 4);
+        let mut pred_has_copy = false;
+        let Ok(()) = pred_plan
+            .tokens
+            .for_each_token::<Infallible, _>(&pred_argb, |t| {
+                if matches!(t, RefToken::Copy { .. }) {
+                    pred_has_copy = true;
+                }
+                Ok(())
+            });
         assert!(
-            pred_plan
-                .refs
-                .tokens
-                .iter()
-                .any(|t| matches!(t, RefToken::Copy { .. })),
+            pred_has_copy,
             "expected repeating predictor sub-image to emit unmapped backward copies"
         );
 
@@ -699,10 +706,11 @@ mod tests {
                 let b = ((s >> 8) & 0xff) as u8;
                 // Half transparent with non-zero random RGB underneath to test `exact = false`.
                 let a = if (x + y) % 2 == 0 { 0u8 } else { 200u8 };
+                let la_l = if a == 0 { (s & 0xff) as u8 } else { g };
                 l8.push(g);
                 l8_expected_rgb.extend_from_slice(&[g, g, g]);
-                la8.extend_from_slice(&[g, a]);
-                la8_expected_rgba.extend_from_slice(&[g, g, g, a]);
+                la8.extend_from_slice(&[la_l, a]);
+                la8_expected_rgba.extend_from_slice(&[la_l, la_l, la_l, a]);
                 rgb8.extend_from_slice(&[r, g, b]);
                 rgba8.extend_from_slice(&[r, g, b, a]);
             }
@@ -715,6 +723,51 @@ mod tests {
             EncodeConfig::high(),
             EncodeConfig::best(),
         ];
+
+        let mut vp8_frame = Vec::new();
+        crate::lossy::encoder::encode_frame_lossy(
+            &mut vp8_frame,
+            &rgb8,
+            width,
+            height,
+            ColorType::Rgb8,
+            75,
+        )
+        .unwrap();
+
+        let wrap_vp8x_alph = |alph_payload: &[u8]| -> Vec<u8> {
+            let mut alph = Vec::with_capacity(1 + alph_payload.len());
+            alph.push(0x01); // lossless VP8L alpha, no filtering
+            alph.extend_from_slice(alph_payload);
+
+            let mut vp8x = [0u8; 10];
+            vp8x[0] = 1 << 4; // alpha flag
+            vp8x[4..7].copy_from_slice(&(width - 1).to_le_bytes()[..3]);
+            vp8x[7..10].copy_from_slice(&(height - 1).to_le_bytes()[..3]);
+
+            let chunk_total = |n: usize| 8 + n + (n & 1);
+            let riff_len = 4
+                + chunk_total(vp8x.len())
+                + chunk_total(alph.len())
+                + chunk_total(vp8_frame.len());
+            let mut webp = Vec::with_capacity(8 + riff_len);
+            webp.extend_from_slice(b"RIFF");
+            webp.extend_from_slice(&(riff_len as u32).to_le_bytes());
+            webp.extend_from_slice(b"WEBP");
+            for (tag, body) in [
+                (b"VP8X", &vp8x[..]),
+                (b"ALPH", alph.as_slice()),
+                (b"VP8 ", vp8_frame.as_slice()),
+            ] {
+                webp.extend_from_slice(tag);
+                webp.extend_from_slice(&(body.len() as u32).to_le_bytes());
+                webp.extend_from_slice(body);
+                if body.len() & 1 == 1 {
+                    webp.push(0);
+                }
+            }
+            webp
+        };
 
         for cfg in profiles {
             for (color, data, expected, has_alpha) in [
@@ -743,7 +796,8 @@ mod tests {
                 assert_eq!(&*lw, expected.as_slice());
             }
 
-            // Verify `implicit_dimensions = true` (VP8 ALPH chunk) roundtrip on L8 alpha plane.
+            // Verify `implicit_dimensions = true` (VP8 ALPH chunk) roundtrips bit-exact in BOTH
+            // image-webp and libwebp across all 5 internal profiles.
             let mut alph = Vec::new();
             encode_frame_lossless_with_config(
                 &mut alph,
@@ -755,65 +809,75 @@ mod tests {
                 true,
             )
             .unwrap();
-            let mut dec = crate::lossless::LosslessDecoder::new(Cursor::new(&alph));
-            let mut alph_out = vec![0u8; (width * height * 4) as usize];
-            dec.decode_frame(width, height, true, &mut alph_out)
-                .unwrap();
-            for (chunk, &expected_g) in alph_out.chunks_exact(4).zip(l8.iter()) {
-                assert_eq!(chunk[1], expected_g);
+            let webp_alph = wrap_vp8x_alph(&alph);
+            let mut dec = crate::WebPDecoder::new(Cursor::new(&webp_alph)).unwrap();
+            assert!(dec.has_alpha());
+            let mut ours_rgba = vec![0u8; (width * height * 4) as usize];
+            dec.read_image(&mut ours_rgba).unwrap();
+            let lw_alph = webp::Decoder::new(&webp_alph)
+                .decode()
+                .expect("libwebp failed to decode VP8X+ALPH");
+            for (i, &expected_a) in l8.iter().enumerate() {
+                assert_eq!(ours_rgba[i * 4 + 3], expected_a, "image-webp ALPH mismatch");
+                assert_eq!(lw_alph[i * 4 + 3], expected_a, "libwebp ALPH mismatch");
             }
         }
 
-        // Verify `exact = false` zeros RGB under A == 0, reduces size, preserves all A > 0 pixels
-        // bit-exact, and decodes identically in both image-webp and libwebp.
+        // Verify `exact = false` on BOTH Rgba8 and La8: zeros RGB/L under A == 0, reduces size,
+        // preserves all A > 0 pixels bit-exact, and decodes identically in image-webp and libwebp.
         let mut cfg_exact = EncodeConfig::high();
         cfg_exact.exact = true;
         let mut cfg_non_exact = cfg_exact;
         cfg_non_exact.exact = false;
 
-        let mut vp8l_ex = Vec::new();
-        encode_frame_lossless_with_config(
-            &mut vp8l_ex,
-            &rgba8,
-            width,
-            height,
-            ColorType::Rgba8,
-            cfg_exact,
-            false,
-        )
-        .unwrap();
-        let mut vp8l_nx = Vec::new();
-        encode_frame_lossless_with_config(
-            &mut vp8l_nx,
-            &rgba8,
-            width,
-            height,
-            ColorType::Rgba8,
-            cfg_non_exact,
-            false,
-        )
-        .unwrap();
+        for (color, input, expected_rgba) in [
+            (ColorType::Rgba8, rgba8.as_slice(), rgba8.as_slice()),
+            (ColorType::La8, la8.as_slice(), la8_expected_rgba.as_slice()),
+        ] {
+            let mut vp8l_ex = Vec::new();
+            encode_frame_lossless_with_config(
+                &mut vp8l_ex,
+                input,
+                width,
+                height,
+                color,
+                cfg_exact,
+                false,
+            )
+            .unwrap();
+            let mut vp8l_nx = Vec::new();
+            encode_frame_lossless_with_config(
+                &mut vp8l_nx,
+                input,
+                width,
+                height,
+                color,
+                cfg_non_exact,
+                false,
+            )
+            .unwrap();
 
-        assert!(
-            vp8l_nx.len() < vp8l_ex.len(),
-            "exact=false ({} B) must be smaller than exact=true ({} B) on noisy transparent RGBA",
-            vp8l_nx.len(),
-            vp8l_ex.len()
-        );
+            assert!(
+                vp8l_nx.len() < vp8l_ex.len(),
+                "exact=false ({} B) must be smaller than exact=true ({} B) for {color:?}",
+                vp8l_nx.len(),
+                vp8l_ex.len()
+            );
 
-        let webp_nx = wrap_vp8l_in_riff(&vp8l_nx);
-        let mut dec = crate::WebPDecoder::new(Cursor::new(&webp_nx)).unwrap();
-        let mut ours = vec![0u8; rgba8.len()];
-        dec.read_image(&mut ours).unwrap();
-        let lw = webp::Decoder::new(&webp_nx)
-            .decode()
-            .expect("libwebp failed on exact=false");
-        assert_eq!(ours.as_slice(), &*lw, "image-webp and libwebp must agree");
-        for (dec_px, orig_px) in ours.chunks_exact(4).zip(rgba8.chunks_exact(4)) {
-            if orig_px[3] > 0 {
-                assert_eq!(dec_px, orig_px, "visible pixel (A > 0) must be bit-exact");
-            } else {
-                assert_eq!(dec_px, [0, 0, 0, 0], "transparent pixel must be zeroed");
+            let webp_nx = wrap_vp8l_in_riff(&vp8l_nx);
+            let mut dec = crate::WebPDecoder::new(Cursor::new(&webp_nx)).unwrap();
+            let mut ours = vec![0u8; expected_rgba.len()];
+            dec.read_image(&mut ours).unwrap();
+            let lw = webp::Decoder::new(&webp_nx)
+                .decode()
+                .expect("libwebp failed on exact=false");
+            assert_eq!(ours.as_slice(), &*lw, "image-webp and libwebp must agree");
+            for (dec_px, orig_px) in ours.chunks_exact(4).zip(expected_rgba.chunks_exact(4)) {
+                if orig_px[3] > 0 {
+                    assert_eq!(dec_px, orig_px, "visible pixel (A > 0) must be bit-exact");
+                } else {
+                    assert_eq!(dec_px, [0, 0, 0, 0], "transparent pixel must be zeroed");
+                }
             }
         }
     }
@@ -854,6 +918,8 @@ mod tests {
         let mut best_nx = EncodeConfig::best();
         best_nx.exact = false;
         let profiles = [
+            ("Fastest", EncodeConfig::fastest()),
+            ("Fast", EncodeConfig::fast()),
             ("Balanced", EncodeConfig::balanced()),
             ("High", EncodeConfig::high()),
             ("Best", EncodeConfig::best()),
@@ -861,10 +927,17 @@ mod tests {
             ("Best(nx)", best_nx),
         ];
 
-        let mut totals_b = [0usize; 5];
-        let mut totals_ms = [0.0f64; 5];
-        let mut lw6_ex = 0usize;
-        let mut lw6_nx = 0usize;
+        let mut totals_b = [0usize; 7];
+        let mut totals_ms = [0.0f64; 7];
+        let lw_configs: [(&str, i32, f32, bool); 5] = [
+            ("z0(ex)", 0, 0.0, true),
+            ("z2(ex)", 2, 25.0, true),
+            ("z4(ex)", 4, 50.0, true),
+            ("z6(ex)", 4, 75.0, true),
+            ("z6(nx)", 4, 75.0, false),
+        ];
+        let mut lw_b = [0usize; 5];
+        let mut lw_ms = [0.0f64; 5];
         let mut total_mp = 0.0f64;
 
         for &rel in &refs {
@@ -885,6 +958,18 @@ mod tests {
             total_mp += f64::from(info.width) * f64::from(info.height) / 1e6;
 
             for (idx, &(_, cfg)) in profiles.iter().enumerate() {
+                // 1 warmup + 1 timed run (symmetric with libwebp below).
+                let mut warm = Vec::new();
+                encode_frame_lossless_with_config(
+                    &mut warm,
+                    &data,
+                    info.width,
+                    info.height,
+                    color,
+                    cfg,
+                    false,
+                )
+                .unwrap();
                 let mut vp8l = Vec::new();
                 let t0 = Instant::now();
                 encode_frame_lossless_with_config(
@@ -922,34 +1007,52 @@ mod tests {
                     .collect(),
                 ColorType::Rgb8 | ColorType::Rgba8 => data,
             };
-            for (exact, acc) in [(true, &mut lw6_ex), (false, &mut lw6_nx)] {
+            for (j, &(_, method, quality, exact)) in lw_configs.iter().enumerate() {
                 let mut cfg = webp::WebPConfig::new().unwrap();
                 cfg.lossless = 1;
                 cfg.exact = i32::from(exact);
-                cfg.method = 4;
-                cfg.quality = 75.0;
-                let enc = if has_alpha {
-                    webp::Encoder::from_rgba(&expanded, info.width, info.height)
-                } else {
-                    webp::Encoder::from_rgb(&expanded, info.width, info.height)
+                cfg.method = method;
+                cfg.quality = quality;
+                let enc_once = || {
+                    let enc = if has_alpha {
+                        webp::Encoder::from_rgba(&expanded, info.width, info.height)
+                    } else {
+                        webp::Encoder::from_rgb(&expanded, info.width, info.height)
+                    };
+                    enc.encode_advanced(&cfg).unwrap()
                 };
-                *acc += enc.encode_advanced(&cfg).unwrap().len();
+                let _ = enc_once();
+                let t0 = Instant::now();
+                let mem = enc_once();
+                lw_ms[j] += t0.elapsed().as_secs_f64() * 1000.0;
+                lw_b[j] += mem.len();
             }
         }
 
         println!("23-PNG Reference Corpus ({total_mp:.2} MP):");
         for (i, &(name, _)) in profiles.iter().enumerate() {
             let base = if name.ends_with("(nx)") {
-                lw6_nx
+                lw_b[4]
             } else {
-                lw6_ex
+                lw_b[3]
             };
             println!(
-                "- {name:<10}: {:>9} B ({:.4}x vs libwebp z6) | {:>7.1} ms ({:.2} MP/s)",
+                "- {name:<10}: {:>9} B | vs z0={:.4}x z2={:.4}x z4={:.4}x z6={:.4}x | {:>7.1} ms ({:>5.2} MP/s)",
                 totals_b[i],
+                totals_b[i] as f64 / lw_b[0] as f64,
+                totals_b[i] as f64 / lw_b[1] as f64,
+                totals_b[i] as f64 / lw_b[2] as f64,
                 totals_b[i] as f64 / base as f64,
                 totals_ms[i],
                 total_mp / (totals_ms[i] / 1000.0)
+            );
+        }
+        for (j, &(name, _, _, _)) in lw_configs.iter().enumerate() {
+            println!(
+                "- lw {name:<7}: {:>9} B | {:>7.1} ms ({:>5.2} MP/s)",
+                lw_b[j],
+                lw_ms[j],
+                total_mp / (lw_ms[j] / 1000.0)
             );
         }
     }

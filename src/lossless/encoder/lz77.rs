@@ -176,7 +176,7 @@ impl BackwardRefs {
         self.tokens.clear();
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn push_literal(&mut self) {
         if let Some(RefToken::Literals(count)) = self.tokens.last_mut() {
             *count += 1;
@@ -185,9 +185,93 @@ impl BackwardRefs {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn push_copy(&mut self, len: u16, dist: u32) {
         self.tokens.push(RefToken::Copy { len, dist });
+    }
+}
+
+/// Token stream source avoiding heap allocations for uniform and horizontal-RLE candidates.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum TokenSource {
+    /// Uniform stream (`argb.len()` identical literals, 0-byte allocation).
+    Uniform,
+    /// Horizontal RLE (`dist = 1` runs replayed directly from `argb`, 0-byte allocation).
+    Rle,
+    /// Explicit coalesced LZ77 or Optimal DP token sequence.
+    Explicit(BackwardRefs),
+}
+
+impl TokenSource {
+    /// Streams coalesced `RefToken`s for `argb` without allocating on `Uniform` or `Rle`.
+    pub(crate) fn for_each_token<E, F>(&self, argb: &[u32], mut f: F) -> Result<(), E>
+    where
+        F: FnMut(RefToken) -> Result<(), E>,
+    {
+        match self {
+            Self::Uniform => {
+                if !argb.is_empty() {
+                    f(RefToken::Literals(argb.len() as u32))?;
+                }
+                Ok(())
+            }
+            Self::Rle => {
+                let n = argb.len();
+                let mut pos = 0usize;
+                while pos < n {
+                    if pos >= 1 && argb[pos] == argb[pos - 1] {
+                        let max_len = (n - pos).min(MAX_MATCH_LENGTH);
+                        let len = match_len(argb, pos - 1, pos, max_len);
+                        f(RefToken::Copy {
+                            len: len as u16,
+                            dist: 1,
+                        })?;
+                        pos += len;
+                    } else {
+                        let lit_start = pos;
+                        pos += 1;
+                        while pos < n && argb[pos] != argb[pos - 1] {
+                            pos += 1;
+                        }
+                        f(RefToken::Literals((pos - lit_start) as u32))?;
+                    }
+                }
+                Ok(())
+            }
+            Self::Explicit(refs) => {
+                for &tok in &refs.tokens {
+                    f(tok)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Returns `true` if `self` emits the exact same `RefToken` sequence as `other` for `argb`.
+    pub(crate) fn eq_refs(&self, argb: &[u32], other: &BackwardRefs) -> bool {
+        match self {
+            Self::Explicit(refs) => refs == other,
+            Self::Uniform => {
+                if argb.is_empty() {
+                    other.tokens.is_empty()
+                } else {
+                    other.tokens.len() == 1
+                        && other.tokens[0] == RefToken::Literals(argb.len() as u32)
+                }
+            }
+            Self::Rle => {
+                let mut idx = 0usize;
+                let res = self.for_each_token(argb, |tok| {
+                    if other.tokens.get(idx) == Some(&tok) {
+                        idx += 1;
+                        Ok(())
+                    } else {
+                        Err(())
+                    }
+                });
+                res.is_ok() && idx == other.tokens.len()
+            }
+        }
     }
 }
 
@@ -436,10 +520,11 @@ impl SlidingHashChain {
         }
     }
 
-    /// Enumerates non-dominated `(match_len, dist)` candidates at `pos` for TraceBack Optimal DP
-    /// (`self.inserted_up_to` must be `<= pos`).
+    /// Enumerates hash-chain `(match_len, dist)` candidates at `pos` for TraceBack Optimal DP
+    /// (`self.inserted_up_to <= pos`), using real group distance costs (`dist_sym` and suffix-min
+    /// `min_dist_cost_from_sym`) so pruning never drops a farther distance with a cheaper Huffman code.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn for_each_dp_match<F: FnMut(usize, usize)>(
+    pub(crate) fn for_each_dp_chain_match<F: FnMut(usize, usize)>(
         &self,
         argb: &[u32],
         pos: usize,
@@ -447,9 +532,18 @@ impl SlidingHashChain {
         xsize: usize,
         use_distance_map: bool,
         max_chain: usize,
+        initial_best_len: usize,
+        initial_far_len: usize,
+        initial_far_dc: f32,
+        dist_sym_cost: &[f32; NUM_DISTANCE_CODES],
+        min_dist_cost_from_sym: &[f32; NUM_DISTANCE_CODES],
         mut emit: F,
     ) {
-        if pos == 0 || max_len == 0 {
+        if pos == 0
+            || max_len < 2
+            || initial_best_len >= GOOD_ENOUGH_MATCH_LEN
+            || initial_best_len == max_len
+        {
             return;
         }
         debug_assert!(self.inserted_up_to <= pos);
@@ -465,42 +559,10 @@ impl SlidingHashChain {
             0
         };
 
-        let mut best_far_len = 1usize;
-        let mut best_overall_len = 0usize;
+        let mut best_far_len = initial_far_len.max(1);
+        let mut best_far_dc = initial_far_dc;
+        let mut best_overall_len = initial_best_len;
 
-        // 1. Direct immediate 2D neighbors (catch len >= 1 and strong horizontal/vertical copies).
-        let mut check_direct = |dist: usize| {
-            if dist == 0 || dist > window_limit {
-                return;
-            }
-            let cand = pos - dist;
-            if argb[cand] != argb[pos] {
-                return;
-            }
-            let len = match_len(argb, cand, pos, max_len);
-            if dist > max_2d_dist && len > best_far_len {
-                best_far_len = len;
-            }
-            if len > best_overall_len {
-                best_overall_len = len;
-            }
-            emit(len, dist);
-        };
-
-        check_direct(1);
-        if use_distance_map && xsize > 1 {
-            check_direct(xsize);
-            if xsize > 2 {
-                check_direct(xsize - 1);
-            }
-            check_direct(xsize + 1);
-        }
-
-        if max_len < 2 || best_overall_len >= GOOD_ENOUGH_MATCH_LEN || best_overall_len == max_len {
-            return;
-        }
-
-        // 2. Walk 2-pixel hash chain in strictly increasing distance order.
         let p0 = argb[pos];
         let p1 = argb[pos + 1];
         let h = hash_pair(p0, p1);
@@ -532,37 +594,56 @@ impl SlidingHashChain {
             }
 
             if dist > max_2d_dist {
-                // Outside the 2D distance map, `plane_code = dist + 120` increases monotonically
-                // with `dist`, so any match with `len <= best_far_len` is strictly dominated.
-                if best_far_len >= max_len {
-                    break;
-                }
-                if argb[cand + best_far_len] != argb[pos + best_far_len] {
-                    continue;
-                }
-                let len = 2 + match_len(argb, cand + 2, pos + 2, max_len - 2);
-                if len > best_far_len {
-                    best_far_len = len;
+                let pc = (dist as u32) + 120;
+                let (sym, _, _) = super::cost::prefix_encode(pc);
+                let sym_idx = usize::from(sym);
+                let dc = dist_sym_cost[sym_idx];
+
+                if dc >= best_far_dc {
+                    if best_far_len >= max_len {
+                        if min_dist_cost_from_sym[sym_idx] >= best_far_dc {
+                            break;
+                        }
+                        continue;
+                    }
+                    if argb[cand + best_far_len] != argb[pos + best_far_len] {
+                        continue;
+                    }
+                    let len = 2 + match_len(argb, cand + 2, pos + 2, max_len - 2);
+                    if len > best_far_len {
+                        best_far_len = len;
+                        best_far_dc = dc;
+                        if len > best_overall_len {
+                            best_overall_len = len;
+                        }
+                        emit(len, dist);
+                        if (len >= GOOD_ENOUGH_MATCH_LEN || len == max_len)
+                            && min_dist_cost_from_sym[sym_idx] >= best_far_dc
+                        {
+                            break;
+                        }
+                        if best_overall_len >= 24 {
+                            chain_budget = chain_budget.min((max_chain / 2).max(8));
+                        }
+                    }
+                } else {
+                    // Cheaper distance Huffman code than `best_far_dc`: cannot prune by length.
+                    let len = 2 + match_len(argb, cand + 2, pos + 2, max_len - 2);
+                    if len >= best_far_len {
+                        best_far_len = len;
+                        best_far_dc = dc;
+                    }
                     if len > best_overall_len {
                         best_overall_len = len;
                     }
                     emit(len, dist);
-                    if best_far_len >= GOOD_ENOUGH_MATCH_LEN || best_far_len == max_len {
+                    if (len >= GOOD_ENOUGH_MATCH_LEN || len == max_len)
+                        && min_dist_cost_from_sym[sym_idx] >= best_far_dc
+                    {
                         break;
-                    }
-                    if best_overall_len >= 24 {
-                        chain_budget = chain_budget.min((max_chain / 2).max(8));
                     }
                 }
             } else {
-                // Inside the 2D map, check tail match once we already have a strong match so
-                // repeated UI spans do not repeatedly scan long non-improving matches.
-                if best_overall_len >= 16
-                    && best_overall_len < max_len
-                    && argb[cand + best_overall_len] != argb[pos + best_overall_len]
-                {
-                    continue;
-                }
                 let len = 2 + match_len(argb, cand + 2, pos + 2, max_len - 2);
                 if len > best_overall_len {
                     best_overall_len = len;
@@ -577,6 +658,12 @@ impl SlidingHashChain {
             }
         }
     }
+}
+
+/// Computes common prefix length between `argb[a..]` and `argb[b..]`, capped at `max_len`.
+#[inline]
+pub(crate) fn common_match_len(argb: &[u32], a: usize, b: usize, max_len: usize) -> usize {
+    match_len(argb, a, b, max_len)
 }
 
 #[inline(always)]
@@ -641,25 +728,13 @@ const fn is_match_worthwhile(len: usize, plane_code: u32, box_only: bool) -> boo
 }
 
 /// Pure horizontal RLE backward-reference matcher (`dist = 1` only), writing into `out`.
-///
-/// Guarantees a 1-symbol 0-bit distance tree (4-bit header), excelling on flat UI, masks,
-/// 1-bit palettes, and low-color graphics when paired with Color Cache.
+#[cfg(test)]
 pub(crate) fn find_rle_refs_into(argb: &[u32], out: &mut BackwardRefs) {
     out.clear();
-    let n = argb.len();
-    let mut pos = 0usize;
-
-    while pos < n {
-        if pos >= 1 && argb[pos] == argb[pos - 1] {
-            let max_len = (n - pos).min(MAX_MATCH_LENGTH);
-            let len = match_len(argb, pos - 1, pos, max_len);
-            out.push_copy(len as u16, 1);
-            pos += len;
-        } else {
-            out.push_literal();
-            pos += 1;
-        }
-    }
+    let Ok(()) = TokenSource::Rle.for_each_token::<std::convert::Infallible, _>(argb, |tok| {
+        out.tokens.push(tok);
+        Ok(())
+    });
 }
 
 /// Streaming hash-chain LZ77 matcher with distance-aware lazy matching, writing into `out`.

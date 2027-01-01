@@ -9,7 +9,8 @@ use super::config::{CrunchMode, EncodeConfig};
 use super::huffman::HuffmanCode;
 use super::lz77::{argb_alpha, argb_blue, argb_green, argb_red, pack_argb};
 use super::stream_plan::{
-    select_stream_plan_with_config, select_subimage_stream_plan, BestStreamPlan,
+    refine_stream_plan, select_greedy_stream_plan, select_stream_plan_with_config,
+    select_subimage_stream_plan, BestStreamPlan,
 };
 use super::write_image_stream_plan;
 
@@ -17,7 +18,7 @@ pub(crate) mod color;
 pub(crate) mod palette;
 pub(crate) mod predictor;
 
-use color::apply_cross_color_transform_if_profitable;
+use color::{apply_cross_color_in_place, select_cross_color_multipliers};
 use palette::{try_apply_color_indexing, MAX_PALETTE_SIZE};
 use predictor::{apply_predictor_in_place, select_predictor_modes};
 
@@ -258,8 +259,9 @@ fn exact_frame_bits(transforms: &[AppliedTransform], main_plan: &BestStreamPlan)
 }
 
 /// Updates `best` in place if `(transforms, main_plan)` achieves strictly fewer exact bits,
-/// cloning `pixels` only on improvement so peak memory stays bounded (`<= 2` full-res rasters).
-fn consider_candidate_cloned(
+/// reusing the incumbent's pixel buffer on updates so peak memory stays strictly `<= 2` full-res
+/// rasters across all crunch modes.
+fn consider_candidate_reusing_buf(
     best: &mut Option<TransformedFramePlan>,
     transforms: Vec<AppliedTransform>,
     width: usize,
@@ -267,29 +269,26 @@ fn consider_candidate_cloned(
     main_plan: BestStreamPlan,
 ) {
     let bits = exact_frame_bits(&transforms, &main_plan);
-    if best.as_ref().map_or(true, |b| bits < b.total_bits) {
-        *best = Some(TransformedFramePlan {
-            transforms,
-            width,
-            pixels: pixels.to_vec(),
-            main_plan,
-            total_bits: bits,
-        });
+    match best {
+        Some(incumbent) if bits < incumbent.total_bits => {
+            incumbent.transforms = transforms;
+            incumbent.width = width;
+            incumbent.pixels.clear();
+            incumbent.pixels.extend_from_slice(pixels);
+            incumbent.main_plan = main_plan;
+            incumbent.total_bits = bits;
+        }
+        None => {
+            *best = Some(TransformedFramePlan {
+                transforms,
+                width,
+                pixels: pixels.to_vec(),
+                main_plan,
+                total_bits: bits,
+            });
+        }
+        Some(_) => {}
     }
-}
-
-/// Fast screening config used in `MultiConfig` crunch to reject non-competitive no-predictor
-/// candidates (e.g. natural photos) without paying for Meta-Huffman or Optimal DP.
-const fn fast_screen_config(config: EncodeConfig) -> EncodeConfig {
-    let mut c = config;
-    c.use_meta_huffman = false;
-    c.dp_iterations = 0;
-    c.lz77_chain_depth = if config.lz77_chain_depth > 16 {
-        16
-    } else {
-        config.lz77_chain_depth
-    };
-    c
 }
 
 /// Evaluates the VP8L transform pipelines according to `config` and returns the exact bit-minimum
@@ -303,10 +302,10 @@ pub(crate) fn select_best_transform_plan(
 ) -> TransformedFramePlan {
     debug_assert_eq!(width * height, raw_argb.len());
 
-    // Fast path: uniform image needs zero transforms -> O(1) 5-singleton plan (no re-scan).
+    // Fast path: uniform image needs zero transforms -> O(1) 5-singleton plan.
     if let Some(&first) = raw_argb.first() {
         if raw_argb.iter().all(|&p| p == first) {
-            let main_plan = BestStreamPlan::uniform(first, raw_argb.len(), true);
+            let main_plan = BestStreamPlan::uniform(first, true);
             return TransformedFramePlan::from_parts(Vec::new(), width, raw_argb, main_plan);
         }
     }
@@ -419,22 +418,15 @@ pub(crate) fn select_best_transform_plan(
         best_plan = Some(pal_plan);
     }
 
-    // 2. Sequential in-place Spatial / Crunch cascade consuming `raw_argb`.
+    // 2. Sequential in-place Spatial / Crunch cascade consuming `raw_argb` (<= 2 rasters peak).
     let mut spatial_pixels = raw_argb;
     let mut spatial_transforms = Vec::with_capacity(3);
 
-    // Optional Raw (zero-transform) candidate in MultiConfig when RGB is uncorrelated with Green:
-    // SubtractGreen is a pixel bijection so LZ77 matches are identical; Raw can win only when
-    // raw literal R+B Huffman bits are lower than SubtractGreen's literal R+B bits.
-    let raw_rb_bits = if is_crunch && is_color && config.use_subtract_green {
-        Some(ChannelHistograms::from_argb(&spatial_pixels, true, false).rb_bits())
-    } else {
-        None
-    };
-
-    if config.use_subtract_green {
-        // If Raw's R+B cost is strictly cheaper before SubtractGreen, evaluate Raw first.
-        if let Some(raw_rb) = raw_rb_bits {
+    // SubtractGreen is the identity whenever every pixel has G == 0; skip it to save 3 header bits.
+    let all_green_zero = spatial_pixels.iter().all(|&p| argb_green(p) == 0);
+    if config.use_subtract_green && !all_green_zero {
+        if is_crunch && is_color {
+            let raw_rb = ChannelHistograms::from_argb(&spatial_pixels, true, false).rb_bits();
             let mut sg_rb_r = [0u32; 256];
             let mut sg_rb_b = [0u32; 256];
             for &p in &spatial_pixels {
@@ -444,10 +436,11 @@ pub(crate) fn select_best_transform_plan(
             }
             let sg_rb = HuffmanCode::build(&sg_rb_r).total_bits(&sg_rb_r)
                 + HuffmanCode::build(&sg_rb_b).total_bits(&sg_rb_b);
-            if raw_rb + 3 < sg_rb || (config.extra_crunch_candidates && raw_rb <= sg_rb + 128) {
+            // SubtractGreen costs 3 header bits, so Raw wins whenever raw_rb < sg_rb + 3.
+            if raw_rb < sg_rb + 3 || (config.extra_crunch_candidates && raw_rb <= sg_rb + 128) {
                 let raw_plan =
                     select_stream_plan_with_config(&spatial_pixels, width, height, true, config);
-                consider_candidate_cloned(
+                consider_candidate_reusing_buf(
                     &mut best_plan,
                     Vec::new(),
                     width,
@@ -472,25 +465,26 @@ pub(crate) fn select_best_transform_plan(
         let pred_bits = pred.residual_hists.exact_bits(is_color, is_alpha);
         let pred_total_est = pred_bits + pred_sub.plan.exact_stream_bits + 6;
 
-        // In MultiConfig crunch, also evaluate the no-Predictor stream (SubtractGreen-only or Raw)
-        // BEFORE mutating `spatial_pixels` whenever greedy LZ77+cache is competitive with Predictor
-        // residuals (crucial for sharp UI/screenshots/glyphs where Predictor breaks exact copies).
+        // In MultiConfig crunch, screen via `select_greedy_stream_plan` and feed that plan + hash
+        // chain directly into `refine_stream_plan` if competitive (zero duplicate greedy pass).
         if is_crunch && pred_total_est < orig_bits {
-            let screen = select_stream_plan_with_config(
-                &spatial_pixels,
-                width,
-                height,
-                true,
-                fast_screen_config(config),
-            );
-            let competitive_vs_pred = screen.exact_stream_bits * 100 <= pred_total_est * 125;
+            let (sg_greedy, sg_chain) =
+                select_greedy_stream_plan(&spatial_pixels, width, true, config);
+            let competitive_vs_pred = sg_greedy.exact_stream_bits * 100 <= pred_total_est * 125;
             let competitive_vs_best = best_plan.as_ref().map_or(true, |b| {
-                screen.exact_stream_bits * 100 <= b.total_bits * 160
+                sg_greedy.exact_stream_bits * 100 <= b.total_bits * 160
             });
             if competitive_vs_pred && competitive_vs_best {
-                let no_pred_plan =
-                    select_stream_plan_with_config(&spatial_pixels, width, height, true, config);
-                consider_candidate_cloned(
+                let no_pred_plan = refine_stream_plan(
+                    &spatial_pixels,
+                    width,
+                    height,
+                    true,
+                    config,
+                    sg_greedy,
+                    sg_chain,
+                );
+                consider_candidate_reusing_buf(
                     &mut best_plan,
                     spatial_transforms.clone(),
                     width,
@@ -517,67 +511,29 @@ pub(crate) fn select_best_transform_plan(
         }
     }
 
-    // In Best (`extra_crunch_candidates`), when both Predictor and Cross-Color are active,
-    // evaluate `SG + Predictor` (without Cross-Color) only when Cross-Color actually triggers,
-    // avoiding duplicate work when Cross-Color declines.
-    let mut pre_cc_plan: Option<BestStreamPlan> = None;
-    let mut pre_cc_transforms: Option<Vec<AppliedTransform>> = None;
-    let mut pre_cc_pixels: Option<Vec<u32>> = None;
-
     if is_color && config.use_cross_color {
-        if config.extra_crunch_candidates && predictor_applied {
-            // Snapshot only when Cross-Color is eligible to run (rb_bits > 64).
-            if current_hists.rb_bits() > 64 {
-                let snapshot = spatial_pixels.clone();
-                if let Some(cc) = apply_cross_color_transform_if_profitable(
-                    &mut spatial_pixels,
+        if let Some(cc) =
+            select_cross_color_multipliers(&spatial_pixels, width, height, &current_hists)
+        {
+            if config.extra_crunch_candidates && predictor_applied {
+                let no_cc_main =
+                    select_stream_plan_with_config(&spatial_pixels, width, height, true, config);
+                consider_candidate_reusing_buf(
+                    &mut best_plan,
+                    spatial_transforms.clone(),
                     width,
-                    height,
-                    &current_hists,
-                ) {
-                    // Cross-Color fired -> evaluate the pre-Cross-Color snapshot too.
-                    let no_cc_main =
-                        select_stream_plan_with_config(&snapshot, width, height, true, config);
-                    pre_cc_plan = Some(no_cc_main);
-                    pre_cc_transforms = Some(spatial_transforms.clone());
-                    pre_cc_pixels = Some(snapshot);
-
-                    let cc_sub = CompiledSubImage::compile(
-                        cc.data,
-                        cc.block_width,
-                        CROSS_COLOR_SUBIMAGE_CACHE_BITS,
-                    );
-                    spatial_transforms.push(AppliedTransform::CrossColor {
-                        size_bits: cc.size_bits,
-                        subimage: cc_sub,
-                    });
-                }
+                    &spatial_pixels,
+                    no_cc_main,
+                );
             }
-        } else if let Some(cc) = apply_cross_color_transform_if_profitable(
-            &mut spatial_pixels,
-            width,
-            height,
-            &current_hists,
-        ) {
+
+            apply_cross_color_in_place(&mut spatial_pixels, width, height, cc.size_bits, &cc.data);
             let cc_sub =
                 CompiledSubImage::compile(cc.data, cc.block_width, CROSS_COLOR_SUBIMAGE_CACHE_BITS);
             spatial_transforms.push(AppliedTransform::CrossColor {
                 size_bits: cc.size_bits,
                 subimage: cc_sub,
             });
-        }
-    }
-
-    if let (Some(no_cc_plan), Some(no_cc_transforms), Some(no_cc_pixels)) =
-        (pre_cc_plan, pre_cc_transforms, pre_cc_pixels)
-    {
-        let cand =
-            TransformedFramePlan::from_parts(no_cc_transforms, width, no_cc_pixels, no_cc_plan);
-        if best_plan
-            .as_ref()
-            .map_or(true, |b| cand.total_bits < b.total_bits)
-        {
-            best_plan = Some(cand);
         }
     }
 
