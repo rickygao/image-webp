@@ -9,10 +9,10 @@ use super::config::{CrunchMode, EncodeConfig, PredictorStrategy};
 use super::huffman::HuffmanCode;
 use super::lz77::{argb_alpha, argb_blue, argb_green, argb_red, pack_argb};
 use super::stream_plan::{
-    apply_optimal_dp, refine_stream_plan, select_greedy_stream_plan,
+    apply_meta_huffman, apply_optimal_dp, refine_stream_plan, select_greedy_stream_plan,
     select_stream_plan_with_config, select_subimage_stream_plan, BestStreamPlan,
 };
-use super::write_image_stream_plan;
+use super::{write_image_stream_plan, ImageView};
 
 pub(crate) mod color;
 pub(crate) mod palette;
@@ -34,6 +34,53 @@ const PALETTE_SUBIMAGE_CACHE_BITS: u8 = 4;
 
 /// Maximum unique colors considered for bit-packed Color Indexing on `ColorType::L8` (`pack_bits > 0`).
 const L8_BITPACK_MAX_COLORS: usize = 16;
+
+/// Active channel flags derived from the input [`ColorType`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(super) struct ChannelFlags {
+    pub(super) is_color: bool,
+    pub(super) is_alpha: bool,
+}
+
+impl ChannelFlags {
+    #[inline]
+    pub(super) const fn from_color_type(color: ColorType) -> Self {
+        match color {
+            ColorType::L8 => Self {
+                is_color: false,
+                is_alpha: false,
+            },
+            ColorType::La8 => Self {
+                is_color: false,
+                is_alpha: true,
+            },
+            ColorType::Rgb8 => Self {
+                is_color: true,
+                is_alpha: false,
+            },
+            ColorType::Rgba8 => Self {
+                is_color: true,
+                is_alpha: true,
+            },
+        }
+    }
+}
+
+/// Half-open tile bounds `[x_start, x_end) x [y_start, y_end)` within a raster.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(super) struct TileRect {
+    pub(super) x_start: usize,
+    pub(super) x_end: usize,
+    pub(super) y_start: usize,
+    pub(super) y_end: usize,
+}
+
+impl TileRect {
+    #[inline]
+    pub(super) const fn is_empty(self) -> bool {
+        self.x_start >= self.x_end || self.y_start >= self.y_end
+    }
+}
 
 /// Retained per-channel byte histograms (`[G, R, B, A]`) shared across Predictor analysis,
 /// profitability gating, and Cross-Color early bailout to avoid redundant full-raster recounts.
@@ -370,14 +417,15 @@ fn evaluate_palette_candidate(
     let fast_pred = config.predictor == PredictorStrategy::TiledFast;
 
     if pal_pack_bits == 0 && allow_pred && pal.pixels.len() >= 256 {
+        let channels = ChannelFlags {
+            is_color: false,
+            is_alpha: false,
+        };
         let orig_bits =
             ChannelHistograms::from_argb(&pal.pixels, false, false).exact_bits(false, false);
         let pred = select_predictor_modes(
-            &pal.pixels,
-            pal_width,
-            height,
-            false,
-            false,
+            ImageView::new(&pal.pixels, pal_width, height),
+            channels,
             fast_pred,
             true,
         );
@@ -444,6 +492,286 @@ fn evaluate_palette_candidate(
     )
 }
 
+enum PaletteSelection {
+    None,
+    Candidate(TransformedFramePlan),
+    EarlyWinner(TransformedFramePlan),
+}
+
+fn select_palette_pipeline(
+    raw_argb: &[u32],
+    width: usize,
+    height: usize,
+    color: ColorType,
+    config: EncodeConfig,
+    cand_cfg: EncodeConfig,
+) -> PaletteSelection {
+    if !config.use_color_indexing {
+        return PaletteSelection::None;
+    }
+    let palette_limit = if color == ColorType::L8 {
+        L8_BITPACK_MAX_COLORS
+    } else {
+        MAX_PALETTE_SIZE
+    };
+    let Some(entries) = extract_unique_colors(raw_argb, palette_limit) else {
+        return PaletteSelection::None;
+    };
+
+    let is_crunch = config.crunch == CrunchMode::MultiConfig;
+    let delta_palette = order_palette_color_delta(&entries);
+    let cooc_palette = if is_crunch && palette_pack_bits(entries.len()) == 0 {
+        let p = order_palette_cooccurrence(raw_argb, width, height, &entries);
+        (p != delta_palette).then_some(p)
+    } else {
+        None
+    };
+    // Retain the <= 1 KiB delta palette order when evaluating a rival co-occurrence palette so
+    // rolling back never recomputes the nearest-neighbor chain or holds 3 full-res rasters.
+    let delta_palette_backup = cooc_palette.is_some().then(|| delta_palette.clone());
+
+    let delta_out = materialize_color_indexing(raw_argb, width, height, delta_palette);
+    let (mut pal_plan, pal_pack_bits) = evaluate_palette_candidate(delta_out, height, cand_cfg);
+
+    if let Some(cooc_pal) = cooc_palette {
+        let delta_bits = pal_plan.total_bits;
+        let delta_transforms = pal_plan.transforms;
+        let delta_width = pal_plan.width;
+        let delta_main = pal_plan.main_plan;
+        drop(pal_plan.pixels);
+
+        let cooc_out = materialize_color_indexing(raw_argb, width, height, cooc_pal);
+        let (cooc_plan, _) = evaluate_palette_candidate(cooc_out, height, cand_cfg);
+        if cooc_plan.total_bits < delta_bits {
+            pal_plan = cooc_plan;
+        } else {
+            drop(cooc_plan);
+            let mut restored =
+                materialize_color_indexing(raw_argb, width, height, delta_palette_backup.unwrap());
+            if let Some(AppliedTransform::Predictor {
+                size_bits,
+                subimage,
+            }) = delta_transforms.get(1)
+            {
+                apply_predictor_in_place(
+                    &mut restored.pixels,
+                    delta_width,
+                    height,
+                    *size_bits,
+                    &subimage.data,
+                );
+            }
+            pal_plan = TransformedFramePlan {
+                transforms: delta_transforms,
+                width: delta_width,
+                pixels: FramePixels::Raster(restored.pixels),
+                main_plan: delta_main,
+                total_bits: delta_bits,
+            };
+        }
+    }
+
+    if !is_crunch
+        && pal_pack_bits > 0
+        && width >= 16
+        && height >= 16
+        && raw_argb.len() >= 4096
+        && pal_plan.total_bits * 2 < (raw_argb.len() as u64) * 3
+    {
+        return PaletteSelection::EarlyWinner(pal_plan);
+    }
+    PaletteSelection::Candidate(pal_plan)
+}
+
+fn screen_raw_before_subtract_green(
+    pixels: &[u32],
+    width: usize,
+    height: usize,
+    config: EncodeConfig,
+    cand_cfg: EncodeConfig,
+    best_plan: &mut Option<TransformedFramePlan>,
+) {
+    let raw_rb = ChannelHistograms::from_argb(pixels, true, false).rb_bits();
+    let mut sg_rb_r = [0u32; 256];
+    let mut sg_rb_b = [0u32; 256];
+    for &p in pixels {
+        let g = argb_green(p);
+        sg_rb_r[usize::from(argb_red(p).wrapping_sub(g))] += 1;
+        sg_rb_b[usize::from(argb_blue(p).wrapping_sub(g))] += 1;
+    }
+    let sg_rb = HuffmanCode::build(&sg_rb_r).total_bits(&sg_rb_r)
+        + HuffmanCode::build(&sg_rb_b).total_bits(&sg_rb_b);
+    // SubtractGreen costs 3 header bits, so Raw wins whenever raw_rb < sg_rb + 3.
+    if raw_rb < sg_rb + 3 || (config.extra_crunch_candidates && raw_rb <= sg_rb + 128) {
+        let raw_plan = select_stream_plan_with_config(pixels, width, height, true, cand_cfg);
+        consider_candidate_reusing_buf(best_plan, Vec::new(), width, pixels, raw_plan);
+    }
+}
+
+#[derive(Copy, Clone)]
+struct SpatialStageCtx {
+    width: usize,
+    height: usize,
+    channels: ChannelFlags,
+    config: EncodeConfig,
+    cand_cfg: EncodeConfig,
+}
+
+fn apply_spatial_predictor_stage(
+    pixels: &mut [u32],
+    ctx: SpatialStageCtx,
+    transforms: &mut Vec<AppliedTransform>,
+    best_plan: &mut Option<TransformedFramePlan>,
+) -> (bool, Option<ChannelHistograms>) {
+    let SpatialStageCtx {
+        width,
+        height,
+        channels,
+        config,
+        cand_cfg,
+    } = ctx;
+
+    match config.predictor {
+        PredictorStrategy::Disabled => (false, None),
+        PredictorStrategy::FixedAvg2 => {
+            if width <= 1 || height <= 1 {
+                return (false, None);
+            }
+            let (size_bits, block_width, modes) =
+                apply_fixed_avg2_predictor_in_place(pixels, width, height);
+            let pred_sub = CompiledSubImage {
+                width: block_width,
+                data: modes,
+                plan: BestStreamPlan::uniform(pack_argb(255, 0, 7, 0), false),
+            };
+            transforms.push(AppliedTransform::Predictor {
+                size_bits,
+                subimage: pred_sub,
+            });
+            (true, None)
+        }
+        PredictorStrategy::TiledFast | PredictorStrategy::TiledFull => {
+            let hists = ChannelHistograms::from_argb(pixels, channels.is_color, channels.is_alpha);
+            if !((width > 1 && height > 1) || pixels.len() >= 4) {
+                return (false, Some(hists));
+            }
+            let orig_bits = hists.exact_bits(channels.is_color, channels.is_alpha);
+            let fast_mode = config.predictor == PredictorStrategy::TiledFast;
+            let pred = select_predictor_modes(
+                ImageView::new(pixels, width, height),
+                channels,
+                fast_mode,
+                config.exact,
+            );
+            let pred_sub = CompiledSubImage::compile(
+                pred.modes,
+                pred.block_width,
+                PREDICTOR_SUBIMAGE_CACHE_BITS,
+                config,
+            );
+            let pred_bits = pred
+                .residual_hists
+                .exact_bits(channels.is_color, channels.is_alpha);
+            let pred_total_est = pred_bits + pred_sub.plan.exact_stream_bits + 6;
+
+            let is_crunch = config.crunch == CrunchMode::MultiConfig;
+            let try_no_pred = is_crunch
+                && pred_total_est < orig_bits
+                && (pred_total_est * 100 >= orig_bits * 92
+                    || has_spatial_repetition(pixels, width));
+            if try_no_pred {
+                let (sg_greedy, sg_chain) =
+                    select_greedy_stream_plan(pixels, width, true, cand_cfg);
+                let competitive_vs_pred = sg_greedy.exact_stream_bits * 100 <= pred_total_est * 125;
+                let competitive_vs_best = best_plan.as_ref().map_or(true, |b| {
+                    sg_greedy.exact_stream_bits * 100 <= b.total_bits * 160
+                });
+                if competitive_vs_pred && competitive_vs_best {
+                    let no_pred_plan = refine_stream_plan(
+                        pixels, width, height, true, cand_cfg, sg_greedy, sg_chain,
+                    );
+                    consider_candidate_reusing_buf(
+                        best_plan,
+                        transforms.clone(),
+                        width,
+                        pixels,
+                        no_pred_plan,
+                    );
+                }
+            }
+
+            if pred_total_est >= orig_bits {
+                return (false, Some(hists));
+            }
+            if !config.exact && channels.is_alpha {
+                smooth_transparent_for_predictor(
+                    pixels,
+                    width,
+                    height,
+                    pred.size_bits,
+                    &pred_sub.data,
+                );
+            }
+            apply_predictor_in_place(pixels, width, height, pred.size_bits, &pred_sub.data);
+            let next_hists = if !config.exact && channels.is_alpha {
+                ChannelHistograms::from_argb(pixels, channels.is_color, channels.is_alpha)
+            } else {
+                pred.residual_hists
+            };
+            transforms.push(AppliedTransform::Predictor {
+                size_bits: pred.size_bits,
+                subimage: pred_sub,
+            });
+            (true, Some(next_hists))
+        }
+    }
+}
+
+fn apply_spatial_cross_color_stage(
+    pixels: &mut [u32],
+    ctx: SpatialStageCtx,
+    predictor_applied: bool,
+    mut current_hists: Option<ChannelHistograms>,
+    transforms: &mut Vec<AppliedTransform>,
+    best_plan: &mut Option<TransformedFramePlan>,
+) {
+    let SpatialStageCtx {
+        width,
+        height,
+        channels,
+        config,
+        cand_cfg,
+    } = ctx;
+    if !channels.is_color || !config.use_cross_color {
+        return;
+    }
+
+    let hists = current_hists.get_or_insert_with(|| {
+        ChannelHistograms::from_argb(pixels, channels.is_color, channels.is_alpha)
+    });
+    let Some(cc) = select_cross_color_multipliers(ImageView::new(pixels, width, height), hists)
+    else {
+        return;
+    };
+
+    if config.extra_crunch_candidates && predictor_applied {
+        let no_cc_main = select_stream_plan_with_config(pixels, width, height, true, cand_cfg);
+        consider_candidate_reusing_buf(best_plan, transforms.clone(), width, pixels, no_cc_main);
+    }
+
+    apply_cross_color_in_place(pixels, width, height, cc.size_bits, &cc.data);
+    let cc_sub = CompiledSubImage::compile(
+        cc.data,
+        cc.block_width,
+        CROSS_COLOR_SUBIMAGE_CACHE_BITS,
+        config,
+    );
+    transforms.push(AppliedTransform::CrossColor {
+        size_bits: cc.size_bits,
+        subimage: cc_sub,
+    });
+}
+
 /// Evaluates the VP8L transform pipelines according to `config` and returns the exact bit-minimum
 /// `TransformedFramePlan`.
 pub(crate) fn select_best_transform_plan(
@@ -454,18 +782,11 @@ pub(crate) fn select_best_transform_plan(
     config: EncodeConfig,
 ) -> TransformedFramePlan {
     debug_assert_eq!(width * height, raw_argb.len());
+    let channels = ChannelFlags::from_color_type(color);
 
-    let (is_color, is_alpha) = match color {
-        ColorType::L8 => (false, false),
-        ColorType::La8 => (false, true),
-        ColorType::Rgb8 => (true, false),
-        ColorType::Rgba8 => (true, true),
-    };
-
-    // When `exact = false`, zeroing RGB under A == 0 collapses all transparent pixels for Uniform,
-    // Palette, Raw, and SubtractGreen-only paths; Predictor later smooths A == 0 RGB to exact
-    // predicted values so transparent boundaries also incur 0 RGB residual.
-    if !config.exact && is_alpha {
+    // Zero RGB under A == 0 when `exact = false` so Uniform, Palette, Raw, and SubtractGreen-only
+    // paths collapse fully transparent pixels; Predictor later smooths A == 0 RGB to predicted values.
+    if !config.exact && channels.is_alpha {
         for p in &mut raw_argb {
             if argb_alpha(*p) == 0 {
                 *p = 0;
@@ -473,15 +794,13 @@ pub(crate) fn select_best_transform_plan(
         }
     }
 
-    // Fast path: uniform image needs zero transforms -> O(1) 5-singleton plan.
     if let Some(&first) = raw_argb.first() {
         if raw_argb.iter().all(|&p| p == first) {
-            let main_plan = BestStreamPlan::uniform(first, true);
             return TransformedFramePlan::from_parts(
                 Vec::new(),
                 width,
                 FramePixels::Uniform,
-                main_plan,
+                BestStreamPlan::uniform(first, true),
             );
         }
     }
@@ -496,273 +815,61 @@ pub(crate) fn select_best_transform_plan(
         config
     };
 
-    // 1. Color Indexing candidacy: extract unique colors once, deduplicate orderings before
-    // materialization, and keep peak full-res rasters <= 2.
-    let mut best_plan: Option<TransformedFramePlan> = None;
-    if config.use_color_indexing {
-        let palette_limit = if color == ColorType::L8 {
-            L8_BITPACK_MAX_COLORS
-        } else {
-            MAX_PALETTE_SIZE
+    let mut best_plan =
+        match select_palette_pipeline(&raw_argb, width, height, color, config, cand_cfg) {
+            PaletteSelection::EarlyWinner(pal) => return pal,
+            PaletteSelection::Candidate(pal) => Some(pal),
+            PaletteSelection::None => None,
         };
-        if let Some(entries) = extract_unique_colors(&raw_argb, palette_limit) {
-            let delta_palette = order_palette_color_delta(&entries);
-            let cooc_palette = if is_crunch && palette_pack_bits(entries.len()) == 0 {
-                let p = order_palette_cooccurrence(&raw_argb, width, height, &entries);
-                (p != delta_palette).then_some(p)
-            } else {
-                None
-            };
 
-            let delta_out = materialize_color_indexing(&raw_argb, width, height, delta_palette);
-            let (mut pal_plan, pal_pack_bits) =
-                evaluate_palette_candidate(delta_out, height, cand_cfg);
-
-            if let Some(cooc_pal) = cooc_palette {
-                // Drop `pal_plan.pixels` before materializing the rival palette ONLY if we compare
-                // via a lean metadata check, or swap directly when rival wins (both hold 1 raster
-                // when `pal_plan` is kept, keeping total <= 3 only if raw+delta+cooc all live;
-                // drop `pal_plan` first? No - keep only the winning palette by re-materializing
-                // delta only if delta wins: 0 extra concurrent rasters!).
-                let delta_bits = pal_plan.total_bits;
-                let delta_transforms = pal_plan.transforms;
-                let delta_width = pal_plan.width;
-                let delta_main = pal_plan.main_plan;
-                drop(pal_plan.pixels);
-
-                let cooc_out = materialize_color_indexing(&raw_argb, width, height, cooc_pal);
-                let (cooc_plan, _) = evaluate_palette_candidate(cooc_out, height, cand_cfg);
-                if cooc_plan.total_bits < delta_bits {
-                    pal_plan = cooc_plan;
-                } else {
-                    drop(cooc_plan);
-                    let mut restored = materialize_color_indexing(
-                        &raw_argb,
-                        width,
-                        height,
-                        order_palette_color_delta(&entries),
-                    );
-                    if let Some(AppliedTransform::Predictor {
-                        size_bits,
-                        subimage,
-                    }) = delta_transforms.get(1)
-                    {
-                        apply_predictor_in_place(
-                            &mut restored.pixels,
-                            delta_width,
-                            height,
-                            *size_bits,
-                            &subimage.data,
-                        );
-                    }
-                    pal_plan = TransformedFramePlan {
-                        transforms: delta_transforms,
-                        width: delta_width,
-                        pixels: FramePixels::Raster(restored.pixels),
-                        main_plan: delta_main,
-                        total_bits: delta_bits,
-                    };
-                }
-            }
-
-            if !is_crunch
-                && pal_pack_bits > 0
-                && width >= 16
-                && height >= 16
-                && raw_argb.len() >= 4096
-                && pal_plan.total_bits * 2 < (raw_argb.len() as u64) * 3
-            {
-                return pal_plan;
-            }
-            best_plan = Some(pal_plan);
-        }
-    }
-
-    // 2. Sequential in-place Spatial / Crunch cascade consuming `raw_argb` (<= 2 rasters peak).
+    // Sequential in-place Spatial / Crunch cascade consuming `raw_argb` (<= 2 rasters peak).
     let mut spatial_pixels = raw_argb;
     let mut spatial_transforms = Vec::with_capacity(3);
 
     // SubtractGreen is the identity whenever every pixel has G == 0; skip it to save 3 header bits.
     let all_green_zero = spatial_pixels.iter().all(|&p| argb_green(p) == 0);
     if config.use_subtract_green && !all_green_zero {
-        if is_crunch && is_color {
-            let raw_rb = ChannelHistograms::from_argb(&spatial_pixels, true, false).rb_bits();
-            let mut sg_rb_r = [0u32; 256];
-            let mut sg_rb_b = [0u32; 256];
-            for &p in &spatial_pixels {
-                let g = argb_green(p);
-                sg_rb_r[usize::from(argb_red(p).wrapping_sub(g))] += 1;
-                sg_rb_b[usize::from(argb_blue(p).wrapping_sub(g))] += 1;
-            }
-            let sg_rb = HuffmanCode::build(&sg_rb_r).total_bits(&sg_rb_r)
-                + HuffmanCode::build(&sg_rb_b).total_bits(&sg_rb_b);
-            // SubtractGreen costs 3 header bits, so Raw wins whenever raw_rb < sg_rb + 3.
-            if raw_rb < sg_rb + 3 || (config.extra_crunch_candidates && raw_rb <= sg_rb + 128) {
-                let raw_plan =
-                    select_stream_plan_with_config(&spatial_pixels, width, height, true, cand_cfg);
-                consider_candidate_reusing_buf(
-                    &mut best_plan,
-                    Vec::new(),
-                    width,
-                    &spatial_pixels,
-                    raw_plan,
-                );
-            }
+        if is_crunch && channels.is_color {
+            screen_raw_before_subtract_green(
+                &spatial_pixels,
+                width,
+                height,
+                config,
+                cand_cfg,
+                &mut best_plan,
+            );
         }
-
         apply_subtract_green(&mut spatial_pixels);
         spatial_transforms.push(AppliedTransform::SubtractGreen);
     }
 
-    let mut predictor_applied = false;
-    let mut current_hists: Option<ChannelHistograms> = None;
-
-    match config.predictor {
-        PredictorStrategy::Disabled => {}
-        PredictorStrategy::FixedAvg2 => {
-            if width > 1 && height > 1 {
-                let (size_bits, block_width, modes) =
-                    apply_fixed_avg2_predictor_in_place(&mut spatial_pixels, width, height);
-                let pred_plan = BestStreamPlan::uniform(pack_argb(255, 0, 7, 0), false);
-                let pred_sub = CompiledSubImage {
-                    width: block_width,
-                    data: modes,
-                    plan: pred_plan,
-                };
-                spatial_transforms.push(AppliedTransform::Predictor {
-                    size_bits,
-                    subimage: pred_sub,
-                });
-                predictor_applied = true;
-            }
-        }
-        PredictorStrategy::TiledFast | PredictorStrategy::TiledFull => {
-            let hists = ChannelHistograms::from_argb(&spatial_pixels, is_color, is_alpha);
-            if (width > 1 && height > 1) || spatial_pixels.len() >= 4 {
-                let orig_bits = hists.exact_bits(is_color, is_alpha);
-                let fast_mode = config.predictor == PredictorStrategy::TiledFast;
-                let pred = select_predictor_modes(
-                    &spatial_pixels,
-                    width,
-                    height,
-                    is_color,
-                    is_alpha,
-                    fast_mode,
-                    config.exact,
-                );
-                let pred_sub = CompiledSubImage::compile(
-                    pred.modes,
-                    pred.block_width,
-                    PREDICTOR_SUBIMAGE_CACHE_BITS,
-                    config,
-                );
-                let pred_bits = pred.residual_hists.exact_bits(is_color, is_alpha);
-                let pred_total_est = pred_bits + pred_sub.plan.exact_stream_bits + 6;
-
-                let try_no_pred = is_crunch
-                    && pred_total_est < orig_bits
-                    && (pred_total_est * 100 >= orig_bits * 92
-                        || has_spatial_repetition(&spatial_pixels, width));
-                if try_no_pred {
-                    let (sg_greedy, sg_chain) =
-                        select_greedy_stream_plan(&spatial_pixels, width, true, cand_cfg);
-                    let competitive_vs_pred =
-                        sg_greedy.exact_stream_bits * 100 <= pred_total_est * 125;
-                    let competitive_vs_best = best_plan.as_ref().map_or(true, |b| {
-                        sg_greedy.exact_stream_bits * 100 <= b.total_bits * 160
-                    });
-                    if competitive_vs_pred && competitive_vs_best {
-                        let no_pred_plan = refine_stream_plan(
-                            &spatial_pixels,
-                            width,
-                            height,
-                            true,
-                            cand_cfg,
-                            sg_greedy,
-                            sg_chain,
-                        );
-                        consider_candidate_reusing_buf(
-                            &mut best_plan,
-                            spatial_transforms.clone(),
-                            width,
-                            &spatial_pixels,
-                            no_pred_plan,
-                        );
-                    }
-                }
-
-                if pred_total_est < orig_bits {
-                    if !config.exact && is_alpha {
-                        smooth_transparent_for_predictor(
-                            &mut spatial_pixels,
-                            width,
-                            height,
-                            pred.size_bits,
-                            &pred_sub.data,
-                        );
-                    }
-                    apply_predictor_in_place(
-                        &mut spatial_pixels,
-                        width,
-                        height,
-                        pred.size_bits,
-                        &pred_sub.data,
-                    );
-                    current_hists = Some(if !config.exact && is_alpha {
-                        ChannelHistograms::from_argb(&spatial_pixels, is_color, is_alpha)
-                    } else {
-                        pred.residual_hists
-                    });
-                    spatial_transforms.push(AppliedTransform::Predictor {
-                        size_bits: pred.size_bits,
-                        subimage: pred_sub,
-                    });
-                    predictor_applied = true;
-                } else {
-                    current_hists = Some(hists);
-                }
-            } else {
-                current_hists = Some(hists);
-            }
-        }
-    }
-
-    if is_color && config.use_cross_color {
-        let hists = current_hists.get_or_insert_with(|| {
-            ChannelHistograms::from_argb(&spatial_pixels, is_color, is_alpha)
-        });
-        if let Some(cc) = select_cross_color_multipliers(&spatial_pixels, width, height, hists) {
-            if config.extra_crunch_candidates && predictor_applied {
-                let no_cc_main =
-                    select_stream_plan_with_config(&spatial_pixels, width, height, true, cand_cfg);
-                consider_candidate_reusing_buf(
-                    &mut best_plan,
-                    spatial_transforms.clone(),
-                    width,
-                    &spatial_pixels,
-                    no_cc_main,
-                );
-            }
-
-            apply_cross_color_in_place(&mut spatial_pixels, width, height, cc.size_bits, &cc.data);
-            let cc_sub = CompiledSubImage::compile(
-                cc.data,
-                cc.block_width,
-                CROSS_COLOR_SUBIMAGE_CACHE_BITS,
-                config,
-            );
-            spatial_transforms.push(AppliedTransform::CrossColor {
-                size_bits: cc.size_bits,
-                subimage: cc_sub,
-            });
-        }
-    }
+    let stage_ctx = SpatialStageCtx {
+        width,
+        height,
+        channels,
+        config,
+        cand_cfg,
+    };
+    let (predictor_applied, current_hists) = apply_spatial_predictor_stage(
+        &mut spatial_pixels,
+        stage_ctx,
+        &mut spatial_transforms,
+        &mut best_plan,
+    );
+    apply_spatial_cross_color_stage(
+        &mut spatial_pixels,
+        stage_ctx,
+        predictor_applied,
+        current_hists,
+        &mut spatial_transforms,
+        &mut best_plan,
+    );
 
     let (spatial_greedy, spatial_chain) =
         select_greedy_stream_plan(&spatial_pixels, width, true, cand_cfg);
     let (spatial_main, spatial_chain) = if defer_dp_to_winner {
         (
-            super::stream_plan::apply_meta_huffman(
+            apply_meta_huffman(
                 &spatial_pixels,
                 width,
                 height,
@@ -799,7 +906,6 @@ pub(crate) fn select_best_transform_plan(
     };
 
     if defer_dp_to_winner {
-        // Run ONLY Optimal DP on the already Meta-Huffman-evaluated winner (reusing its hash chain).
         let refined = apply_optimal_dp(
             winner.pixels.as_slice(),
             winner.width,

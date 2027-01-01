@@ -14,6 +14,7 @@ use super::stream_plan::{
     HistogramSet, HuffmanTreeGroup,
 };
 use super::transforms::subsample_size;
+use super::ImageView;
 
 const MIN_HUFFMAN_BITS: u8 = 2;
 const MAX_HUFFMAN_BITS: u8 = 9;
@@ -42,7 +43,7 @@ pub(crate) struct MetaHuffmanPlan {
     pub(crate) tile_to_group: Vec<u16>,
     /// Entropy sub-image pixels packed as `pack_argb(255, (id >> 8) as u8, (id & 0xff) as u8, 0)`.
     pub(crate) entropy_image_data: Vec<u32>,
-    /// Compiled stream plan (`is_argb_img = false`, `use_distance_map = false`) for the entropy image.
+    /// Compiled stream plan (`is_argb_img = false`) for the entropy image.
     pub(crate) entropy_image_plan: Box<BestStreamPlan>,
     /// Compiled 5-tree groups (`groups.len() >= 2`).
     pub(crate) groups: Vec<HuffmanTreeGroup>,
@@ -446,68 +447,14 @@ impl SparseTileBins {
     }
 }
 
-/// Attempts Meta-Huffman spatial histogram clustering for `(argb, tokens, cache_bits)`.
-///
-/// Returns `Some((MetaHuffmanPlan, exact_stream_bits))` strictly when the exact serialized
-/// Meta-Huffman stream beats `single_exact_bits`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_meta_huffman_plan(
-    argb: &[u32],
-    tokens: &TokenSource,
-    width: usize,
-    height: usize,
-    cache_bits: u8,
-    single_exact_bits: u64,
-    parent_config: EncodeConfig,
-) -> Option<(MetaHuffmanPlan, u64)> {
-    let explicit_bits = parent_config.meta_huffman_bits;
-    let max_tiles = parent_config.meta_huffman_max_tiles;
-    if explicit_bits.is_none() && argb.len() < MIN_META_HUFFMAN_PIXELS {
-        return None;
-    }
-
-    let grid = MetaTileGrid::new(width, height, explicit_bits, max_tiles)?;
-    let num_tiles = grid.num_tiles();
-    let tile_hists = build_tile_histograms(argb, tokens, width, cache_bits, grid);
-
-    let mut tile_to_cluster = vec![u32::MAX; num_tiles];
-    let mut tile_green_used = vec![0usize; num_tiles];
-    let mut clusters: Vec<Cluster> = Vec::with_capacity(num_tiles);
-    for (tile_idx, hist) in tile_hists.iter().enumerate() {
-        let cluster = Cluster::from_histogram(hist.clone());
-        if cluster.token_count > 0 {
-            tile_green_used[tile_idx] = cluster.green_used;
-            tile_to_cluster[tile_idx] = clusters.len() as u32;
-            clusters.push(cluster);
-        }
-    }
-
-    if clusters.len() <= 1 {
-        return None;
-    }
-
-    if clusters.len() > BINNING_TILE_THRESHOLD {
-        bin_similar_clusters(&mut clusters);
-    }
-
-    agglomerative_merge(&mut clusters);
-
-    let alive_indices: Vec<usize> = clusters
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, c)| c.alive.then_some(idx))
-        .collect();
-    if alive_indices.len() <= 1 {
-        return None;
-    }
-
-    let initial_groups: Vec<ProvisionalGroup> = alive_indices
-        .iter()
-        .map(|&idx| ProvisionalGroup::from_histogram(&clusters[idx].hist))
-        .collect();
-
-    // Keep group IDs in `u32` (with `u32::MAX` sentinel) until compaction confirms `<= u16::MAX`.
-    let mut raw_tile_group = vec![u32::MAX; num_tiles];
+/// Assigns each non-empty tile to the provisional group minimizing its coded symbol cost.
+fn assign_tiles_to_groups(
+    tile_hists: &[HistogramSet],
+    tile_to_cluster: &[u32],
+    tile_green_used: &[usize],
+    initial_groups: &[ProvisionalGroup],
+) -> Vec<u32> {
+    let mut raw_tile_group = vec![u32::MAX; tile_hists.len()];
     for (tile_idx, tile_hist) in tile_hists.iter().enumerate() {
         if tile_to_cluster[tile_idx] == u32::MAX {
             continue;
@@ -524,32 +471,35 @@ pub(crate) fn build_meta_huffman_plan(
         }
         raw_tile_group[tile_idx] = best_g;
     }
+    raw_tile_group
+}
 
-    // Assign empty tiles (jumped across by multi-tile copies) to left/top neighbor for smooth
-    // entropy-image compression.
+/// Assigns empty tiles (jumped across by multi-tile copies) to their left/top neighbor for smooth
+/// entropy-image compression.
+fn fill_empty_tile_neighbors(raw_tile_group: &mut [u32], grid: MetaTileGrid) {
     let block_width = grid.block_width;
-    let block_height = grid.block_height;
-    for ty in 0..block_height {
+    for ty in 0..grid.block_height {
         for tx in 0..block_width {
             let idx = ty * block_width + tx;
             if raw_tile_group[idx] == u32::MAX {
-                let neighbor = if tx > 0 && raw_tile_group[idx - 1] != u32::MAX {
+                raw_tile_group[idx] = if tx > 0 && raw_tile_group[idx - 1] != u32::MAX {
                     raw_tile_group[idx - 1]
                 } else if ty > 0 && raw_tile_group[idx - block_width] != u32::MAX {
                     raw_tile_group[idx - block_width]
                 } else {
                     0
                 };
-                raw_tile_group[idx] = neighbor;
             }
         }
     }
+}
 
-    // Compact active group IDs contiguously to `0..num_groups` in first-seen raster order.
-    let mut remap = vec![u32::MAX; initial_groups.len()];
-    let mut compacted = vec![0u32; num_tiles];
+/// Compacts active group IDs contiguously to `0..num_groups` in first-seen raster order.
+fn compact_group_ids(raw_tile_group: &[u32], num_initial: usize) -> Option<(Vec<u16>, usize)> {
+    let mut remap = vec![u32::MAX; num_initial];
+    let mut compacted = Vec::with_capacity(raw_tile_group.len());
     let mut num_groups = 0usize;
-    for (tile_idx, &old_g) in raw_tile_group.iter().enumerate() {
+    for &old_g in raw_tile_group {
         let old = old_g as usize;
         let mapped = if remap[old] == u32::MAX {
             let id = num_groups as u32;
@@ -559,24 +509,31 @@ pub(crate) fn build_meta_huffman_plan(
         } else {
             remap[old]
         };
-        compacted[tile_idx] = mapped;
+        compacted.push(mapped);
     }
-
     if num_groups <= 1 || num_groups > usize::from(u16::MAX) {
         return None;
     }
-    let tile_to_group: Vec<u16> = compacted.into_iter().map(|id| id as u16).collect();
+    let tile_to_group = compacted.into_iter().map(|id| id as u16).collect();
+    Some((tile_to_group, num_groups))
+}
 
-    // Rebuild exact group histograms and Huffman trees from final tile assignments.
+/// Rebuilds exact per-group histograms and compiles the final Huffman tree groups.
+fn compile_final_groups(
+    tile_hists: &[HistogramSet],
+    tile_to_cluster: &[u32],
+    tile_green_used: &[usize],
+    tile_to_group: &[u16],
+    num_groups: usize,
+    cache_bits: u8,
+) -> (Vec<HuffmanTreeGroup>, u64) {
     let mut final_hists = vec![HistogramSet::new(cache_bits); num_groups];
     for (tile_idx, tile_hist) in tile_hists.iter().enumerate() {
         if tile_to_cluster[tile_idx] == u32::MAX {
             continue;
         }
-        let g = usize::from(tile_to_group[tile_idx]);
-        let dst = &mut final_hists[g];
-        let g_used = tile_green_used[tile_idx];
-        for i in 0..g_used {
+        let dst = &mut final_hists[usize::from(tile_to_group[tile_idx])];
+        for i in 0..tile_green_used[tile_idx] {
             dst.green[i] += tile_hist.green[i];
         }
         for i in 0..256 {
@@ -596,6 +553,81 @@ pub(crate) fn build_meta_huffman_plan(
         groups_exact_bits += group_bits;
         groups.push(trees);
     }
+    (groups, groups_exact_bits)
+}
+
+/// Attempts Meta-Huffman spatial histogram clustering for `(view, tokens, cache_bits)`.
+///
+/// Returns `Some((MetaHuffmanPlan, exact_stream_bits))` strictly when the exact serialized
+/// Meta-Huffman stream beats `single_exact_bits`.
+pub(crate) fn build_meta_huffman_plan(
+    view: ImageView<'_>,
+    tokens: &TokenSource,
+    cache_bits: u8,
+    single_exact_bits: u64,
+    parent_config: EncodeConfig,
+) -> Option<(MetaHuffmanPlan, u64)> {
+    let explicit_bits = parent_config.meta_huffman_bits;
+    let max_tiles = parent_config.meta_huffman_max_tiles;
+    if explicit_bits.is_none() && view.len() < MIN_META_HUFFMAN_PIXELS {
+        return None;
+    }
+
+    let grid = MetaTileGrid::new(view.width, view.height, explicit_bits, max_tiles)?;
+    let num_tiles = grid.num_tiles();
+    let tile_hists = build_tile_histograms(view.argb, tokens, view.width, cache_bits, grid);
+
+    let mut tile_to_cluster = vec![u32::MAX; num_tiles];
+    let mut tile_green_used = vec![0usize; num_tiles];
+    let mut clusters: Vec<Cluster> = Vec::with_capacity(num_tiles);
+    for (tile_idx, hist) in tile_hists.iter().enumerate() {
+        let cluster = Cluster::from_histogram(hist.clone());
+        if cluster.token_count > 0 {
+            tile_green_used[tile_idx] = cluster.green_used;
+            tile_to_cluster[tile_idx] = clusters.len() as u32;
+            clusters.push(cluster);
+        }
+    }
+
+    if clusters.len() <= 1 {
+        return None;
+    }
+    if clusters.len() > BINNING_TILE_THRESHOLD {
+        bin_similar_clusters(&mut clusters);
+    }
+    agglomerative_merge(&mut clusters);
+
+    let alive_indices: Vec<usize> = clusters
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, c)| c.alive.then_some(idx))
+        .collect();
+    if alive_indices.len() <= 1 {
+        return None;
+    }
+
+    let initial_groups: Vec<ProvisionalGroup> = alive_indices
+        .iter()
+        .map(|&idx| ProvisionalGroup::from_histogram(&clusters[idx].hist))
+        .collect();
+
+    let mut raw_tile_group = assign_tiles_to_groups(
+        &tile_hists,
+        &tile_to_cluster,
+        &tile_green_used,
+        &initial_groups,
+    );
+    fill_empty_tile_neighbors(&mut raw_tile_group, grid);
+    let (tile_to_group, num_groups) = compact_group_ids(&raw_tile_group, initial_groups.len())?;
+
+    let (groups, groups_exact_bits) = compile_final_groups(
+        &tile_hists,
+        &tile_to_cluster,
+        &tile_green_used,
+        &tile_to_group,
+        num_groups,
+        cache_bits,
+    );
 
     // Pack entropy image per RFC 9649 Section 3.5.3: A = 255, R = id >> 8, G = id & 0xff, B = 0.
     let entropy_image_data: Vec<u32> = tile_to_group
@@ -604,7 +636,7 @@ pub(crate) fn build_meta_huffman_plan(
         .collect();
     let entropy_image_plan = select_subimage_stream_plan(
         &entropy_image_data,
-        block_width,
+        grid.block_width,
         ENTROPY_SUBIMAGE_CACHE_BITS,
         parent_config,
     );
@@ -620,7 +652,7 @@ pub(crate) fn build_meta_huffman_plan(
     Some((
         MetaHuffmanPlan {
             huffman_bits: grid.huffman_bits,
-            block_width,
+            block_width: grid.block_width,
             tile_to_group,
             entropy_image_data,
             entropy_image_plan: Box::new(entropy_image_plan),
@@ -676,6 +708,75 @@ fn bin_similar_clusters(clusters: &mut [Cluster]) {
     }
 }
 
+#[inline]
+fn push_merge_candidate(
+    clusters: &[Cluster],
+    heap: &mut BinaryHeap<MergeCandidate>,
+    u: usize,
+    v: usize,
+) {
+    let (a, b) = if u < v { (u, v) } else { (v, u) };
+    let delta = cluster_merge_delta(&clusters[a], &clusters[b]);
+    if delta < MERGE_PROFIT_MARGIN_BITS {
+        heap.push(MergeCandidate {
+            delta,
+            a: a as u32,
+            b: b as u32,
+            gen_a: clusters[a].generation,
+            gen_b: clusters[b].generation,
+        });
+    }
+}
+
+fn reduce_by_neighbor_strides(clusters: &mut [Cluster], alive: &mut Vec<usize>) {
+    for &stride in &[1usize, 2, 5, 13] {
+        let mut pos = 0usize;
+        while pos + stride < alive.len() {
+            let a = alive[pos];
+            let b = alive[pos + stride];
+            if clusters[a].alive && clusters[b].alive {
+                let delta = cluster_merge_delta(&clusters[a], &clusters[b]);
+                if delta < MERGE_PROFIT_MARGIN_BITS {
+                    let (lo, hi) = clusters.split_at_mut(b);
+                    lo[a].merge_from(&hi[0]);
+                    hi[0].alive = false;
+                }
+            }
+            pos += 1;
+        }
+        alive.retain(|&i| clusters[i].alive);
+        if alive.len() <= EXACT_ALL_PAIRS_LIMIT {
+            break;
+        }
+    }
+}
+
+fn seed_merge_heap(clusters: &[Cluster], alive: &[usize]) -> BinaryHeap<MergeCandidate> {
+    let mut heap = BinaryHeap::new();
+    if alive.len() <= EXACT_ALL_PAIRS_LIMIT {
+        for (ii, &a) in alive.iter().enumerate() {
+            for &b in &alive[ii + 1..] {
+                push_merge_candidate(clusters, &mut heap, a, b);
+            }
+        }
+    } else {
+        let mut by_cost = alive.to_vec();
+        by_cost.sort_by(|&i, &j| {
+            let ci: f64 = clusters[i].ch_costs.iter().sum();
+            let cj: f64 = clusters[j].ch_costs.iter().sum();
+            ci.total_cmp(&cj).then_with(|| i.cmp(&j))
+        });
+        const WINDOW: usize = 16;
+        for (ii, &u) in by_cost.iter().enumerate() {
+            let end = (ii + 1 + WINDOW).min(by_cost.len());
+            for &v in &by_cost[ii + 1..end] {
+                push_merge_candidate(clusters, &mut heap, u, v);
+            }
+        }
+    }
+    heap
+}
+
 fn agglomerative_merge(clusters: &mut [Cluster]) {
     let mut alive: Vec<usize> = clusters
         .iter()
@@ -686,77 +787,12 @@ fn agglomerative_merge(clusters: &mut [Cluster]) {
         return;
     }
 
-    // When many clusters survive binning (e.g. high-entropy textures), run a fast deterministic
-    // neighbor-and-stride reduction pass before heap clustering so work stays O(N log N).
     if alive.len() > EXACT_ALL_PAIRS_LIMIT {
-        for &stride in &[1usize, 2, 5, 13] {
-            let mut pos = 0usize;
-            while pos + stride < alive.len() {
-                let a = alive[pos];
-                let b = alive[pos + stride];
-                if clusters[a].alive && clusters[b].alive {
-                    let delta = cluster_merge_delta(&clusters[a], &clusters[b]);
-                    if delta < MERGE_PROFIT_MARGIN_BITS {
-                        let (lo, hi) = clusters.split_at_mut(b);
-                        lo[a].merge_from(&hi[0]);
-                        hi[0].alive = false;
-                    }
-                }
-                pos += 1;
-            }
-            alive.retain(|&i| clusters[i].alive);
-            if alive.len() <= EXACT_ALL_PAIRS_LIMIT {
-                break;
-            }
-        }
+        reduce_by_neighbor_strides(clusters, &mut alive);
     }
 
-    // Seed min-heap with exact all-pairs (when <= 96) or deterministic sorted-cost window pairs.
-    let mut heap = BinaryHeap::new();
+    let mut heap = seed_merge_heap(clusters, &alive);
     let mut active_count = alive.len();
-
-    if active_count <= EXACT_ALL_PAIRS_LIMIT {
-        for ii in 0..alive.len() {
-            let a = alive[ii];
-            for &b in &alive[ii + 1..] {
-                let delta = cluster_merge_delta(&clusters[a], &clusters[b]);
-                if delta < MERGE_PROFIT_MARGIN_BITS {
-                    heap.push(MergeCandidate {
-                        delta,
-                        a: a as u32,
-                        b: b as u32,
-                        gen_a: clusters[a].generation,
-                        gen_b: clusters[b].generation,
-                    });
-                }
-            }
-        }
-    } else {
-        let mut by_cost = alive.clone();
-        by_cost.sort_by(|&i, &j| {
-            let ci: f64 = clusters[i].ch_costs.iter().sum();
-            let cj: f64 = clusters[j].ch_costs.iter().sum();
-            ci.total_cmp(&cj).then_with(|| i.cmp(&j))
-        });
-        const WINDOW: usize = 16;
-        for ii in 0..by_cost.len() {
-            let u = by_cost[ii];
-            let end = (ii + 1 + WINDOW).min(by_cost.len());
-            for &v in &by_cost[ii + 1..end] {
-                let (a, b) = if u < v { (u, v) } else { (v, u) };
-                let delta = cluster_merge_delta(&clusters[a], &clusters[b]);
-                if delta < MERGE_PROFIT_MARGIN_BITS {
-                    heap.push(MergeCandidate {
-                        delta,
-                        a: a as u32,
-                        b: b as u32,
-                        gen_a: clusters[a].generation,
-                        gen_b: clusters[b].generation,
-                    });
-                }
-            }
-        }
-    }
 
     while active_count > 1 {
         let Some(cand) = heap.pop() else {
@@ -784,64 +820,27 @@ fn agglomerative_merge(clusters: &mut [Cluster]) {
             break;
         }
 
-        // Re-evaluate `a` against remaining alive clusters (all when <= 32, local window otherwise).
         if active_count <= EXACT_ALL_PAIRS_LIMIT {
             for &c in &alive {
-                if c == a || !clusters[c].alive {
-                    continue;
-                }
-                let (x, y) = if a < c { (a, c) } else { (c, a) };
-                let delta = cluster_merge_delta(&clusters[x], &clusters[y]);
-                if delta < MERGE_PROFIT_MARGIN_BITS {
-                    heap.push(MergeCandidate {
-                        delta,
-                        a: x as u32,
-                        b: y as u32,
-                        gen_a: clusters[x].generation,
-                        gen_b: clusters[y].generation,
-                    });
+                if c != a && clusters[c].alive {
+                    push_merge_candidate(clusters, &mut heap, a, c);
                 }
             }
         } else if let Ok(pos) = alive.binary_search(&a) {
-            let mut checked = 0usize;
-            for &c in alive[..pos].iter().rev() {
-                if !clusters[c].alive {
-                    continue;
-                }
-                let delta = cluster_merge_delta(&clusters[c], &clusters[a]);
-                if delta < MERGE_PROFIT_MARGIN_BITS {
-                    heap.push(MergeCandidate {
-                        delta,
-                        a: c as u32,
-                        b: a as u32,
-                        gen_a: clusters[c].generation,
-                        gen_b: clusters[a].generation,
-                    });
-                }
-                checked += 1;
-                if checked >= 12 {
-                    break;
-                }
+            for &c in alive[..pos]
+                .iter()
+                .rev()
+                .filter(|&&c| clusters[c].alive)
+                .take(12)
+            {
+                push_merge_candidate(clusters, &mut heap, c, a);
             }
-            checked = 0;
-            for &c in &alive[pos + 1..] {
-                if !clusters[c].alive {
-                    continue;
-                }
-                let delta = cluster_merge_delta(&clusters[a], &clusters[c]);
-                if delta < MERGE_PROFIT_MARGIN_BITS {
-                    heap.push(MergeCandidate {
-                        delta,
-                        a: a as u32,
-                        b: c as u32,
-                        gen_a: clusters[a].generation,
-                        gen_b: clusters[c].generation,
-                    });
-                }
-                checked += 1;
-                if checked >= 12 {
-                    break;
-                }
+            for &c in alive[pos + 1..]
+                .iter()
+                .filter(|&&c| clusters[c].alive)
+                .take(12)
+            {
+                push_merge_candidate(clusters, &mut heap, a, c);
             }
         }
     }

@@ -19,7 +19,7 @@ pub(crate) struct ColorIndexingOutput {
     pub(crate) packed_width: usize,
     /// Delta-encoded palette sub-image (`table_size x 1`, `1..=256`).
     pub(crate) delta_palette: Vec<u32>,
-    /// Transformed pixels (`packed_width * height`), packed index byte stored in Green (`A=R=B=0`).
+    /// Transformed pixels (`packed_width * height`), packed index byte stored in Green (`A=255, R=B=0`).
     pub(crate) pixels: Vec<u32>,
 }
 
@@ -41,6 +41,48 @@ pub(crate) const fn palette_pack_bits(table_size: usize) -> u8 {
 #[inline]
 const fn palette_hash(argb: u32) -> usize {
     (argb.wrapping_mul(0x9e37_79b1) >> 23) as usize & PALETTE_HASH_MASK
+}
+
+/// Fixed 512-slot open-addressing lookup mapping `<= 256` unique ARGB colors to palette indices.
+struct PaletteLookup {
+    slots: [Option<(u32, u8)>; PALETTE_HASH_SIZE],
+}
+
+impl PaletteLookup {
+    fn from_colors(colors: impl IntoIterator<Item = u32>) -> Self {
+        let mut slots = [None; PALETTE_HASH_SIZE];
+        for (idx, color) in colors.into_iter().enumerate() {
+            debug_assert!(idx < MAX_PALETTE_SIZE);
+            let mut slot = palette_hash(color);
+            while slots[slot].is_some() {
+                slot = (slot + 1) & PALETTE_HASH_MASK;
+            }
+            slots[slot] = Some((color, idx as u8));
+        }
+        Self { slots }
+    }
+
+    #[inline]
+    fn index_of(&self, color: u32) -> u8 {
+        let mut slot = palette_hash(color);
+        loop {
+            match self.slots[slot] {
+                Some((c, idx)) if c == color => return idx,
+                Some(_) => slot = (slot + 1) & PALETTE_HASH_MASK,
+                None => unreachable!("every image pixel must exist in its palette"),
+            }
+        }
+    }
+}
+
+/// Returns the index of the highest-frequency palette entry (tie-breaking by smallest ARGB).
+fn most_frequent_index(entries: &[(u32, u32)]) -> usize {
+    entries
+        .iter()
+        .enumerate()
+        .max_by(|(_, &(ca, fa)), (_, &(cb, fb))| fa.cmp(&fb).then_with(|| cb.cmp(&ca)))
+        .map(|(i, _)| i)
+        .unwrap()
 }
 
 /// Scans `argb` for unique colors, returning `None` immediately upon seeing more than
@@ -95,13 +137,7 @@ pub(crate) fn order_palette_color_delta(entries: &[(u32, u32)]) -> Vec<u32> {
     debug_assert!((1..=MAX_PALETTE_SIZE).contains(&n));
 
     let mut remaining: Vec<(u32, u32)> = entries.to_vec();
-    // Pick highest-frequency color first (tie-break deterministically by smallest ARGB).
-    let start_pos = remaining
-        .iter()
-        .enumerate()
-        .max_by(|(_, &(ca, fa)), (_, &(cb, fb))| fa.cmp(&fb).then_with(|| cb.cmp(&ca)))
-        .map(|(i, _)| i)
-        .unwrap();
+    let start_pos = most_frequent_index(&remaining);
 
     let mut ordered = Vec::with_capacity(n);
     let mut current = remaining.swap_remove(start_pos).0;
@@ -138,68 +174,53 @@ pub(crate) fn order_palette_cooccurrence(
     let n = entries.len();
     debug_assert!((1..=MAX_PALETTE_SIZE).contains(&n));
 
-    let mut lookup: [Option<(u32, u8)>; PALETTE_HASH_SIZE] = [None; PALETTE_HASH_SIZE];
-    for (idx, &(color, _)) in entries.iter().enumerate() {
-        let mut slot = palette_hash(color);
-        while lookup[slot].is_some() {
-            slot = (slot + 1) & PALETTE_HASH_MASK;
-        }
-        lookup[slot] = Some((color, idx as u8));
-    }
-    let raw_idx = |color: u32| -> usize {
-        let mut slot = palette_hash(color);
-        loop {
-            match lookup[slot] {
-                Some((c, idx)) if c == color => return usize::from(idx),
-                Some(_) => slot = (slot + 1) & PALETTE_HASH_MASK,
-                None => unreachable!(),
-            }
-        }
-    };
+    let lookup = PaletteLookup::from_colors(entries.iter().map(|&(color, _)| color));
 
     // Symmetric n x n adjacency count matrix (<= 256 KiB).
     let mut cooc = vec![0u32; n * n];
-    let mut prev_row: Vec<u8> = Vec::with_capacity(width);
-    for y in 0..height {
-        let row = &argb[y * width..(y + 1) * width];
-        let mut left = raw_idx(row[0]);
-        if y > 0 {
-            let top = usize::from(prev_row[0]);
-            if top != left {
-                cooc[top * n + left] += 1;
-                cooc[left * n + top] += 1;
-            }
-            prev_row[0] = left as u8;
-        } else {
-            prev_row.push(left as u8);
-        }
-        for (x, &pixel) in row.iter().enumerate().skip(1) {
-            let cur = raw_idx(pixel);
+    let mut prev_row = Vec::with_capacity(width);
+
+    if height > 0 && width > 0 {
+        let first_row = &argb[..width];
+        let mut left = usize::from(lookup.index_of(first_row[0]));
+        prev_row.push(left as u8);
+        for &pixel in &first_row[1..] {
+            let cur = usize::from(lookup.index_of(pixel));
             if cur != left {
                 cooc[left * n + cur] += 1;
                 cooc[cur * n + left] += 1;
             }
-            if y > 0 {
+            prev_row.push(cur as u8);
+            left = cur;
+        }
+
+        for row in argb[width..].chunks_exact(width) {
+            let mut left = usize::from(lookup.index_of(row[0]));
+            let top0 = usize::from(prev_row[0]);
+            if top0 != left {
+                cooc[top0 * n + left] += 1;
+                cooc[left * n + top0] += 1;
+            }
+            prev_row[0] = left as u8;
+
+            for (x, &pixel) in row.iter().enumerate().skip(1) {
+                let cur = usize::from(lookup.index_of(pixel));
+                if cur != left {
+                    cooc[left * n + cur] += 1;
+                    cooc[cur * n + left] += 1;
+                }
                 let top = usize::from(prev_row[x]);
                 if cur != top {
                     cooc[top * n + cur] += 1;
                     cooc[cur * n + top] += 1;
                 }
                 prev_row[x] = cur as u8;
-            } else {
-                prev_row.push(cur as u8);
+                left = cur;
             }
-            left = cur;
         }
     }
 
-    let start = entries
-        .iter()
-        .enumerate()
-        .max_by(|(_, &(ca, fa)), (_, &(cb, fb))| fa.cmp(&fb).then_with(|| cb.cmp(&ca)))
-        .map(|(i, _)| i)
-        .unwrap();
-
+    let start = most_frequent_index(entries);
     let mut used = vec![false; n];
     used[start] = true;
     let mut ordered = Vec::with_capacity(n);
@@ -255,32 +276,13 @@ pub(crate) fn materialize_color_indexing(
     let table_size = palette.len();
     let pack_bits = palette_pack_bits(table_size);
     let packed_width = subsample_size(width, pack_bits);
-
-    let mut lookup: [Option<(u32, u8)>; PALETTE_HASH_SIZE] = [None; PALETTE_HASH_SIZE];
-    for (idx, &color) in palette.iter().enumerate() {
-        let mut slot = palette_hash(color);
-        while lookup[slot].is_some() {
-            slot = (slot + 1) & PALETTE_HASH_MASK;
-        }
-        lookup[slot] = Some((color, idx as u8));
-    }
-
-    let find_index = |color: u32| -> u8 {
-        let mut slot = palette_hash(color);
-        loop {
-            match lookup[slot] {
-                Some((c, idx)) if c == color => return idx,
-                Some(_) => slot = (slot + 1) & PALETTE_HASH_MASK,
-                None => unreachable!("every image pixel must exist in its palette"),
-            }
-        }
-    };
+    let lookup = PaletteLookup::from_colors(palette.iter().copied());
 
     // RFC 9649 Section 3.5.4: pack indices into Green with opaque carrier Alpha = 255, R = 0, B = 0.
     let mut pixels = Vec::with_capacity(packed_width * height);
     if pack_bits == 0 {
         for &p in argb {
-            pixels.push(pack_argb(255, 0, find_index(p), 0));
+            pixels.push(pack_argb(255, 0, lookup.index_of(p), 0));
         }
     } else {
         let pixels_per_byte = 1usize << pack_bits;
@@ -292,7 +294,7 @@ pub(crate) fn materialize_color_indexing(
                 for sub in 0..pixels_per_byte {
                     let x = x_base + sub;
                     if x < width {
-                        byte |= find_index(row[x]) << ((sub as u8) * bits_per_pixel);
+                        byte |= lookup.index_of(row[x]) << ((sub as u8) * bits_per_pixel);
                     }
                 }
                 pixels.push(pack_argb(255, 0, byte, 0));

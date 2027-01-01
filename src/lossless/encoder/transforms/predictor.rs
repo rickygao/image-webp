@@ -2,8 +2,9 @@
 
 use crate::lossless::encoder::cost::{slog2_table, x_log2_x_u64, SLOG2_TABLE_SIZE};
 use crate::lossless::encoder::lz77::{argb_alpha, argb_blue, argb_green, argb_red, pack_argb};
+use crate::lossless::encoder::ImageView;
 
-use super::{sub_pixels, subsample_size, ChannelHistograms};
+use super::{sub_pixels, subsample_size, ChannelFlags, ChannelHistograms, TileRect};
 
 /// Number of valid RFC 9649 predictor modes (`0..=13`; modes 14 and 15 are never emitted).
 #[cfg(test)]
@@ -186,22 +187,24 @@ impl SparseHist {
 /// evaluated by [`PredictorStrategy::TiledFast`].
 const FAST_PREDICTOR_MODES: [u8; 6] = [0, 1, 2, 7, 11, 12];
 
-/// Analyzes `argb` and selects per-tile Predictor modes (`0..=13`) minimizing combined
+/// Analyzes `view` and selects per-tile Predictor modes (`0..=13`) minimizing combined
 /// accumulated + tile channel entropy, without allocating a full-resolution residual buffer.
 ///
 /// When `fast_mode` is `true`, searches only the 6 core modes on coarser tiles.
-/// When `exact` is `false` and `is_alpha` is `true`, RGB residuals of `alpha == 0` pixels are
-/// treated as `0` (matching [`smooth_transparent_for_predictor`]).
+/// When `exact` is `false` and `channels.is_alpha` is `true`, RGB residuals of `alpha == 0` pixels
+/// are treated as `0` (matching [`smooth_transparent_for_predictor`]).
 pub(crate) fn select_predictor_modes(
-    argb: &[u32],
-    width: usize,
-    height: usize,
-    is_color: bool,
-    is_alpha: bool,
+    view: ImageView<'_>,
+    channels: ChannelFlags,
     fast_mode: bool,
     exact: bool,
 ) -> PredictorPlan {
-    debug_assert_eq!(width * height, argb.len());
+    let ImageView {
+        argb,
+        width,
+        height,
+    } = view;
+    let ChannelFlags { is_color, is_alpha } = channels;
 
     let base_bits = choose_predictor_size_bits(width, height);
     let size_bits = if fast_mode {
@@ -263,35 +266,35 @@ pub(crate) fn select_predictor_modes(
         let y_end = ((ty + 1) * tile_size).min(height);
 
         for tx in 0..block_width {
-            let x_start = (tx * tile_size).max(1);
-            let x_end = ((tx + 1) * tile_size).min(width);
+            let tile = TileRect {
+                x_start: (tx * tile_size).max(1),
+                x_end: ((tx + 1) * tile_size).min(width),
+                y_start,
+                y_end,
+            };
 
             let left_mode = (tx > 0).then(|| argb_green(modes[ty * block_width + tx - 1]));
             let top_mode = (ty > 0).then(|| argb_green(modes[(ty - 1) * block_width + tx]));
 
-            if y_start >= y_end || x_start >= x_end {
+            if tile.is_empty() {
                 let fallback = left_mode.or(top_mode).unwrap_or(0);
                 // RFC 9649 Section 3.5.1: opaque carrier alpha A = 255.
                 modes[ty * block_width + tx] = pack_argb(255, 0, fallback, 0);
                 continue;
             }
 
+            let tile_ctx = TileScoreCtx {
+                view,
+                tile,
+                channels,
+                zero_transparent_rgb,
+            };
             let mut best_mode = 0u8;
             let mut best_gain = f64::NEG_INFINITY;
 
             for &mode in candidate_modes {
                 let tile_hists = &mut hist_pair[cur_slot];
-                dispatch_score_tile_mode(
-                    mode,
-                    argb,
-                    width,
-                    x_start..x_end,
-                    y_start..y_end,
-                    is_color,
-                    is_alpha,
-                    zero_transparent_rgb,
-                    tile_hists,
-                );
+                dispatch_score_tile_mode(mode, tile_ctx, tile_hists);
 
                 let mut gain =
                     tile_hists[0].combined_entropy_gain(&residual_hists.channels[0], table);
@@ -543,22 +546,19 @@ fn dispatch_apply_row_span_in_place(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn dispatch_score_tile_mode(
-    mode: u8,
-    argb: &[u32],
-    width: usize,
-    xs: std::ops::Range<usize>,
-    ys: std::ops::Range<usize>,
-    is_color: bool,
-    is_alpha: bool,
+#[derive(Copy, Clone)]
+struct TileScoreCtx<'a> {
+    view: ImageView<'a>,
+    tile: TileRect,
+    channels: ChannelFlags,
     zero_transparent_rgb: bool,
-    hists: &mut [SparseHist; 4],
-) {
+}
+
+fn dispatch_score_tile_mode(mode: u8, ctx: TileScoreCtx<'_>, hists: &mut [SparseHist; 4]) {
     macro_rules! dispatch {
         ($($m:literal),+) => {
             match mode {
-                $($m => score_tile_mode::<$m>(argb, width, xs, ys, is_color, is_alpha, zero_transparent_rgb, hists),)+
+                $($m => score_tile_mode::<$m>(ctx, hists),)+
                 _ => unreachable!(),
             }
         };
@@ -566,20 +566,19 @@ fn dispatch_score_tile_mode(
     dispatch!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn score_tile_mode<const MODE: u8>(
-    argb: &[u32],
-    width: usize,
-    xs: std::ops::Range<usize>,
-    ys: std::ops::Range<usize>,
-    is_color: bool,
-    is_alpha: bool,
-    zero_transparent_rgb: bool,
-    hists: &mut [SparseHist; 4],
-) {
-    for y in ys {
+fn score_tile_mode<const MODE: u8>(ctx: TileScoreCtx<'_>, hists: &mut [SparseHist; 4]) {
+    let ImageView { argb, width, .. } = ctx.view;
+    let TileRect {
+        x_start,
+        x_end,
+        y_start,
+        y_end,
+    } = ctx.tile;
+    let ChannelFlags { is_color, is_alpha } = ctx.channels;
+
+    for y in y_start..y_end {
         let row_off = y * width;
-        for x in xs.clone() {
+        for x in x_start..x_end {
             let idx = row_off + x;
             let orig = argb[idx];
             let l = argb[idx - 1];
@@ -589,7 +588,7 @@ fn score_tile_mode<const MODE: u8>(
             let tr = argb[idx - width + 1];
             let pred = predict_pixel(MODE, l, t, tl, tr);
             let mut res = sub_pixels(orig, pred);
-            if zero_transparent_rgb && argb_alpha(orig) == 0 {
+            if ctx.zero_transparent_rgb && argb_alpha(orig) == 0 {
                 res &= 0xff00_0000;
             }
 
@@ -725,7 +724,15 @@ mod tests {
             }
 
             // 2. Test mixed multi-tile selected modes and verify residual_hists + A=255 carrier.
-            let plan = select_predictor_modes(&orig, width, height, true, true, false, true);
+            let plan = select_predictor_modes(
+                ImageView::new(&orig, width, height),
+                ChannelFlags {
+                    is_color: true,
+                    is_alpha: true,
+                },
+                false,
+                true,
+            );
             for &m in &plan.modes {
                 assert!(argb_green(m) < NUM_PREDICTOR_MODES);
                 assert_eq!(argb_alpha(m), 255);

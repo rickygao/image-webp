@@ -4,12 +4,13 @@ use super::color_cache::ColorCache;
 use super::cost::{prefix_encode, prefix_extra_bits};
 use super::huffman::HuffmanCode;
 use super::lz77::{
-    argb_alpha, argb_blue, argb_green, argb_red, common_match_len, distance_to_plane_code,
-    BackwardRefs, BoxNeighborDists, DistExtentCache, RefToken, SlidingHashChain,
+    argb_alpha, argb_blue, argb_green, argb_red, distance_to_plane_code, extend_match_end,
+    BackwardRefs, BoxNeighborDists, DistExtentCache, DpChainQuery, RefToken, SlidingHashChain,
     BOX_MAX_PLANE_CODE, BOX_SINGLE_PIXEL_NEIGHBORS, MAX_MATCH_LENGTH, NUM_DISTANCE_CODES,
     NUM_GREEN_AND_LENGTH_CODES,
 };
 use super::stream_plan::{EntropyCoding, HuffmanTreeGroup};
+use super::ImageView;
 
 /// Maximum pixels per DP segment (`256 Ki` -> ~2.5 MiB fixed scratch even on `16384x16384` images).
 pub(crate) const DP_SEGMENT_SIZE: usize = 262_144;
@@ -257,379 +258,71 @@ fn insert_pareto(cands: &mut [MatchCand; 24], count: &mut usize, len: u16, dist:
     *count += 1;
 }
 
-/// Computes the minimum-cost backward-reference parse for `argb` under `cost_model` using
-/// bounded-memory segmented TraceBack DP, writing coalesced tokens into `out`.
-///
-/// Returns `false` (clearing `out`) if the emitted token count would exceed `max_tokens`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn optimal_dp_parse_into(
-    argb: &[u32],
-    width: usize,
-    box_only: bool,
-    cache_bits: u8,
-    cost_model: &CostModel,
-    max_chain: usize,
-    max_tokens: usize,
-    chain: Option<&mut SlidingHashChain>,
-    out: &mut BackwardRefs,
-) -> bool {
-    optimal_dp_parse_segmented(
-        argb,
-        width,
-        box_only,
-        cache_bits,
-        cost_model,
-        max_chain,
-        DP_SEGMENT_SIZE,
-        max_tokens,
-        chain,
-        out,
-    )
+/// Configuration for one TraceBack Optimal DP pass.
+#[derive(Copy, Clone)]
+pub(crate) struct DpConfig<'a> {
+    pub(crate) box_only: bool,
+    pub(crate) cache_bits: u8,
+    pub(crate) cost_model: &'a CostModel,
+    pub(crate) max_chain: usize,
+    pub(crate) max_tokens: usize,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn optimal_dp_parse_segmented(
-    argb: &[u32],
-    width: usize,
-    box_only: bool,
-    cache_bits: u8,
-    cost_model: &CostModel,
-    max_chain: usize,
-    segment_size: usize,
-    max_tokens: usize,
-    mut chain: Option<&mut SlidingHashChain>,
-    out: &mut BackwardRefs,
-) -> bool {
-    out.clear();
-    let n = argb.len();
-    if n == 0 {
-        return true;
-    }
-    let seg_cap = segment_size.max(1).min(n);
+/// Reusable bounded DP arrays (`<= 2.5 MiB` for the default 262_144-pixel segment).
+struct SegmentDpScratch {
+    cost: Vec<f32>,
+    len: Vec<u16>,
+    dist: Vec<u32>,
+    tokens: Vec<RefToken>,
+}
 
-    if let Some(c) = chain.as_deref_mut() {
-        c.reset();
-    }
-    let mut cache = (cache_bits > 0).then(|| ColorCache::new(cache_bits));
-
-    // Shared disjoint `(direct, box_only)` 2D neighborhood distances for `width`.
-    let dists = BoxNeighborDists::for_width(width);
-    let active_direct = dists.direct_slice();
-    let box_only_dists = dists.box_only_slice();
-    let box_single_dists = dists.box_single_slice();
-    let mut direct_end = [0usize; 4];
-    let mut box_end = [0usize; BOX_MAX_PLANE_CODE as usize];
-    let mut extent_cache = DistExtentCache::default();
-
-    // Bounded reusable segment DP scratch (<= 2.5 MiB for default 262_144 segment).
-    let mut dp_cost = vec![f32::INFINITY; seg_cap + 1];
-    let mut dp_len = vec![0u16; seg_cap + 1];
-    let mut dp_dist = vec![0u32; seg_cap + 1];
-    let mut seg_tokens: Vec<RefToken> = Vec::with_capacity(seg_cap.min(4096));
-
-    let mut x = 0usize;
-    let mut y = 0usize;
-    let mut run_end = 0usize;
-
-    let mut seg_start = 0usize;
-    while seg_start < n {
-        let seg_end = (seg_start + seg_cap).min(n);
-        let seg_len = seg_end - seg_start;
-
-        dp_cost[..=seg_len].fill(f32::INFINITY);
-        dp_cost[0] = 0.0;
-        dp_len[0] = 0;
-
-        for rel in 0..seg_len {
-            let pos = seg_start + rel;
-            let base = dp_cost[rel];
-            let pixel = argb[pos];
-
-            if let Some(c) = chain.as_deref_mut() {
-                c.advance_to(argb, pos);
-            }
-            let cache_hit = cache.as_mut().and_then(|c| c.lookup_or_insert(pixel));
-
-            if !base.is_finite() {
-                x += 1;
-                if x == width {
-                    x = 0;
-                    y += 1;
-                }
-                continue;
-            }
-
-            let group = cost_model.group_at(x, y);
-
-            // 1. Single-pixel Literal or Color Cache hit transition (`rel -> rel + 1`).
-            let single_cost = match cache_hit {
-                Some(idx) => group.cache_cost(idx),
-                None => group.literal_cost(pixel),
-            };
-            let next_single = base + single_cost;
-            if next_single < dp_cost[rel + 1] {
-                dp_cost[rel + 1] = next_single;
-                dp_len[rel + 1] = 0;
-            }
-
-            let seg_max_len = (seg_end - pos).min(MAX_MATCH_LENGTH);
-
-            // 2. O(1) fast path inside long constant runs (`argb[pos - 1] == argb[pos] == ...`).
-            if pos >= 1 && pixel == argb[pos - 1] {
-                if pos >= run_end {
-                    let mut r = pos + 1;
-                    while r < n && argb[r] == pixel {
-                        r += 1;
-                    }
-                    run_end = r;
-                }
-                let rem = (run_end - pos).min(seg_max_len);
-                if rem >= CONSTANT_RUN_FAST_THRESHOLD {
-                    let pc1 = distance_to_plane_code(width, 1);
-                    let dc1 = group.dist_cost(pc1);
-                    let c = base + dc1 + group.length_cost(rem);
-                    let dst = rel + rem;
-                    if c < dp_cost[dst] {
-                        dp_cost[dst] = c;
-                        dp_len[dst] = rem as u16;
-                        dp_dist[dst] = 1;
-                    }
-                    x += 1;
-                    if x == width {
-                        x = 0;
-                        y += 1;
-                    }
-                    continue;
-                }
-            }
-
-            // 3. Collect Pareto-optimal length >= 2 matches + cheap 1-pixel 2D neighbor copies.
-            let mut cands = [MatchCand::default(); 24];
-            let mut cand_count = 0usize;
-            let mut best_len1: Option<(u32, f32)> = None;
-            let mut best_overall_len = 0usize;
-            let mut best_far_len = 1usize;
-            let mut best_far_dc = f32::INFINITY;
-            let max_2d_dist = (7 * width + 8).min(pos);
-
-            let mut consider_len1 = |dist: usize, pc: u32, dc: f32| {
-                if pc <= 4 || cache_hit.is_none() {
-                    let c1 = dc + group.length_cost(1);
-                    if best_len1.map_or(true, |(_, prev)| c1 < prev) {
-                        best_len1 = Some((dist as u32, c1));
-                    }
-                }
-            };
-
-            for (slot, &d) in active_direct.iter().enumerate() {
-                if pos < d {
-                    continue;
-                }
-                let limit_end = (pos + MAX_MATCH_LENGTH).min(n);
-                let end = if direct_end[slot] > pos {
-                    let cur = direct_end[slot];
-                    if cur < limit_end {
-                        cur + common_match_len(argb, cur - d, cur, limit_end - cur)
-                    } else {
-                        cur
-                    }
-                } else if argb[pos - d] == pixel {
-                    pos + common_match_len(argb, pos - d, pos, limit_end - pos)
-                } else {
-                    pos
-                };
-                direct_end[slot] = end;
-                let mlen = (end - pos).min(seg_max_len);
-                if mlen > 0 {
-                    if mlen > best_overall_len {
-                        best_overall_len = mlen;
-                    }
-                    let pc = dists.direct_pc[slot];
-                    let dc = group.dist_cost(pc);
-                    if !box_only && d > max_2d_dist && mlen > best_far_len {
-                        best_far_len = mlen;
-                        best_far_dc = dc;
-                    }
-                    // Always score the 1-pixel prefix alongside multi-pixel direct matches.
-                    consider_len1(d, pc, dc);
-                    if mlen >= 2 {
-                        insert_pareto(&mut cands, &mut cand_count, mlen as u16, d as u32, dc);
-                    }
-                }
-            }
-
-            if box_only {
-                // Direct zero-hash-chain scan over all remaining `<= 28` offsets with plane_code <= 32,
-                // reusing O(N) amortized `box_end[i]` extents just like `direct_end`.
-                for (i, &dist) in box_only_dists.iter().enumerate() {
-                    if dist > pos {
-                        continue;
-                    }
-                    let limit_end = (pos + MAX_MATCH_LENGTH).min(n);
-                    let end = if box_end[i] > pos {
-                        let cur = box_end[i];
-                        if cur < limit_end {
-                            cur + common_match_len(argb, cur - dist, cur, limit_end - cur)
-                        } else {
-                            cur
-                        }
-                    } else if argb[pos - dist] == pixel {
-                        pos + common_match_len(argb, pos - dist, pos, limit_end - pos)
-                    } else {
-                        pos
-                    };
-                    box_end[i] = end;
-                    let mlen = (end - pos).min(seg_max_len);
-                    if mlen == 0 {
-                        continue;
-                    }
-                    let pc = dists.box_only_pc[i];
-                    let dc = group.dist_cost(pc);
-                    if i < dists.box_single_len {
-                        consider_len1(dist, pc, dc);
-                    }
-                    if mlen >= 2 {
-                        insert_pareto(&mut cands, &mut cand_count, mlen as u16, dist as u32, dc);
-                    }
-                }
-            } else {
-                if let Some(c) = chain.as_deref() {
-                    c.for_each_dp_chain_match(
-                        argb,
-                        pos,
-                        seg_max_len,
-                        width,
-                        max_chain,
-                        best_overall_len,
-                        best_far_len,
-                        best_far_dc,
-                        &group.dist_sym,
-                        &group.min_dist_cost_from_sym,
-                        &mut extent_cache,
-                        |mlen, dist| {
-                            let pc = distance_to_plane_code(width, dist);
-                            let dc = group.dist_cost(pc);
-                            if mlen == 1 {
-                                consider_len1(dist, pc, dc);
-                            } else {
-                                insert_pareto(
-                                    &mut cands,
-                                    &mut cand_count,
-                                    mlen as u16,
-                                    dist as u32,
-                                    dc,
-                                );
-                            }
-                        },
-                    );
-                }
-
-                // Inspect remaining 1-pixel 2D neighbors only when a box copy can beat `single_cost`
-                // and `best_len1`.
-                let len1_floor = best_len1.map_or(single_cost, |(_, c)| c.min(single_cost));
-                if !box_single_dists.is_empty() && group.min_box1_cost < len1_floor {
-                    for (i, &dist) in box_single_dists.iter().enumerate() {
-                        if dist > pos || argb[pos - dist] != pixel {
-                            continue;
-                        }
-                        let pc = dists.box_only_pc[i];
-                        if pc > 4 && cache_hit.is_some() {
-                            continue;
-                        }
-                        let c1 = group.dist_cost(pc) + group.length_cost(1);
-                        if best_len1.map_or(true, |(_, prev)| c1 < prev) {
-                            best_len1 = Some((dist as u32, c1));
-                        }
-                    }
-                }
-            }
-
-            if let Some((dist1, c1)) = best_len1 {
-                let total = base + c1;
-                if total < dp_cost[rel + 1] {
-                    dp_cost[rel + 1] = total;
-                    dp_len[rel + 1] = 1;
-                    dp_dist[rel + 1] = dist1;
-                }
-            }
-
-            // 4. Relax Pareto-optimal matches across sub-lengths.
-            let mut prev_max_len = 1usize;
-            for cand in &cands[..cand_count] {
-                let max_m = usize::from(cand.len);
-                let dist = cand.dist;
-                let base_dc = base + cand.dist_cost;
-
-                let lo = prev_max_len + 1;
-                let exact_hi = max_m.min(EXACT_SUBLEN_LIMIT);
-                for len in lo..=exact_hi {
-                    let c = base_dc + group.length_cost(len);
-                    let dst = rel + len;
-                    if c < dp_cost[dst] {
-                        dp_cost[dst] = c;
-                        dp_len[dst] = len as u16;
-                        dp_dist[dst] = dist;
-                    }
-                }
-
-                if max_m > EXACT_SUBLEN_LIMIT {
-                    for &b in &LONG_LEN_BOUNDARIES {
-                        if b >= lo && b < max_m {
-                            let c = base_dc + group.length_cost(b);
-                            let dst = rel + b;
-                            if c < dp_cost[dst] {
-                                dp_cost[dst] = c;
-                                dp_len[dst] = b as u16;
-                                dp_dist[dst] = dist;
-                            }
-                        }
-                    }
-                    if max_m > lo && max_m - 1 > EXACT_SUBLEN_LIMIT {
-                        let lm1 = max_m - 1;
-                        let c = base_dc + group.length_cost(lm1);
-                        let dst = rel + lm1;
-                        if c < dp_cost[dst] {
-                            dp_cost[dst] = c;
-                            dp_len[dst] = lm1 as u16;
-                            dp_dist[dst] = dist;
-                        }
-                    }
-                    let c = base_dc + group.length_cost(max_m);
-                    let dst = rel + max_m;
-                    if c < dp_cost[dst] {
-                        dp_cost[dst] = c;
-                        dp_len[dst] = max_m as u16;
-                        dp_dist[dst] = dist;
-                    }
-                }
-
-                prev_max_len = max_m;
-            }
-
-            x += 1;
-            if x == width {
-                x = 0;
-                y += 1;
-            }
+impl SegmentDpScratch {
+    fn new(seg_cap: usize) -> Self {
+        Self {
+            cost: vec![f32::INFINITY; seg_cap + 1],
+            len: vec![0u16; seg_cap + 1],
+            dist: vec![0u32; seg_cap + 1],
+            tokens: Vec::with_capacity(seg_cap.min(4096)),
         }
+    }
 
-        // Backward trace for this segment and append coalesced tokens into `out`.
-        seg_tokens.clear();
+    fn reset(&mut self, seg_len: usize) {
+        self.cost[..=seg_len].fill(f32::INFINITY);
+        self.cost[0] = 0.0;
+        self.len[0] = 0;
+    }
+
+    #[inline]
+    fn relax(&mut self, dst: usize, cost: f32, len: u16, dist: u32) {
+        if cost < self.cost[dst] {
+            self.cost[dst] = cost;
+            self.len[dst] = len;
+            self.dist[dst] = dist;
+        }
+    }
+
+    fn traceback_into(
+        &mut self,
+        seg_len: usize,
+        max_tokens: usize,
+        out: &mut BackwardRefs,
+    ) -> bool {
+        self.tokens.clear();
         let mut cur = seg_len;
         while cur > 0 {
-            let len = dp_len[cur];
+            let len = self.len[cur];
             if len == 0 {
-                seg_tokens.push(RefToken::Literals(1));
+                self.tokens.push(RefToken::Literals(1));
                 cur -= 1;
             } else {
-                seg_tokens.push(RefToken::Copy {
+                self.tokens.push(RefToken::Copy {
                     len,
-                    dist: dp_dist[cur],
+                    dist: self.dist[cur],
                 });
                 cur -= usize::from(len);
             }
         }
-        for &tok in seg_tokens.iter().rev() {
+        for &tok in self.tokens.iter().rev() {
             let ok = match tok {
                 RefToken::Literals(_) => out.try_push_literal(max_tokens),
                 RefToken::Copy { len, dist } => out.try_push_copy(len, dist, max_tokens),
@@ -638,7 +331,347 @@ pub(crate) fn optimal_dp_parse_segmented(
                 return false;
             }
         }
+        true
+    }
+}
 
+/// Amortized O(N) extent trackers and 2D neighbor tables persisted monotonically across segments.
+struct MatchTrackers {
+    dists: BoxNeighborDists,
+    direct_end: [usize; 4],
+    box_end: [usize; BOX_MAX_PLANE_CODE as usize],
+    extent_cache: DistExtentCache,
+    run_end: usize,
+}
+
+impl MatchTrackers {
+    fn new(width: usize) -> Self {
+        Self {
+            dists: BoxNeighborDists::for_width(width),
+            direct_end: [0; 4],
+            box_end: [0; BOX_MAX_PLANE_CODE as usize],
+            extent_cache: DistExtentCache::default(),
+            run_end: 0,
+        }
+    }
+
+    /// Collects Pareto-optimal length `>= 2` matches and the cheapest 1-pixel 2D neighbor copy
+    /// at `step.pos`.
+    fn collect_matches_at(
+        &mut self,
+        view: ImageView<'_>,
+        step: &PosStep,
+        cfg: DpConfig<'_>,
+        group: &GroupCost,
+        chain: Option<&SlidingHashChain>,
+        cands: &mut [MatchCand; 24],
+    ) -> (usize, Option<(u32, f32)>) {
+        let argb = view.argb;
+        let width = view.width;
+        let pos = step.pos;
+        let seg_max_len = step.seg_max_len;
+        let pixel = argb[pos];
+
+        let mut cand_count = 0usize;
+        let mut best_len1: Option<(u32, f32)> = None;
+        let mut best_overall_len = 0usize;
+        let mut best_far_len = 1usize;
+        let mut best_far_dc = f32::INFINITY;
+        let max_2d_dist = (7 * width + 8).min(pos);
+
+        let mut consider_len1 = |dist: usize, pc: u32, dc: f32| {
+            if pc <= 4 || step.cache_hit.is_none() {
+                let c1 = dc + group.length_cost(1);
+                if best_len1.map_or(true, |(_, prev)| c1 < prev) {
+                    best_len1 = Some((dist as u32, c1));
+                }
+            }
+        };
+
+        for (slot, &d) in self.dists.direct_slice().iter().enumerate() {
+            if pos < d {
+                continue;
+            }
+            let mlen = extend_match_end(argb, pos, d, &mut self.direct_end[slot]).min(seg_max_len);
+            if mlen > 0 {
+                if mlen > best_overall_len {
+                    best_overall_len = mlen;
+                }
+                let pc = self.dists.direct_pc[slot];
+                let dc = group.dist_cost(pc);
+                if !cfg.box_only && d > max_2d_dist && mlen > best_far_len {
+                    best_far_len = mlen;
+                    best_far_dc = dc;
+                }
+                consider_len1(d, pc, dc);
+                if mlen >= 2 {
+                    insert_pareto(cands, &mut cand_count, mlen as u16, d as u32, dc);
+                }
+            }
+        }
+
+        if cfg.box_only {
+            // Direct zero-hash-chain scan over remaining `<= 28` offsets with `plane_code <= 32`.
+            for (i, &dist) in self.dists.box_only_slice().iter().enumerate() {
+                if dist > pos {
+                    continue;
+                }
+                let mlen = extend_match_end(argb, pos, dist, &mut self.box_end[i]).min(seg_max_len);
+                if mlen == 0 {
+                    continue;
+                }
+                let pc = self.dists.box_only_pc[i];
+                let dc = group.dist_cost(pc);
+                if i < self.dists.box_single_len {
+                    consider_len1(dist, pc, dc);
+                }
+                if mlen >= 2 {
+                    insert_pareto(cands, &mut cand_count, mlen as u16, dist as u32, dc);
+                }
+            }
+        } else {
+            if let Some(c) = chain {
+                c.for_each_dp_chain_match(
+                    argb,
+                    DpChainQuery {
+                        pos,
+                        max_len: seg_max_len,
+                        width,
+                        max_chain: cfg.max_chain,
+                        best_len: best_overall_len,
+                        far_len: best_far_len,
+                        far_dist_cost: best_far_dc,
+                        dist_sym_cost: &group.dist_sym,
+                        min_dist_cost_from_sym: &group.min_dist_cost_from_sym,
+                    },
+                    &mut self.extent_cache,
+                    |mlen, dist| {
+                        let pc = distance_to_plane_code(width, dist);
+                        let dc = group.dist_cost(pc);
+                        if mlen == 1 {
+                            consider_len1(dist, pc, dc);
+                        } else {
+                            insert_pareto(cands, &mut cand_count, mlen as u16, dist as u32, dc);
+                        }
+                    },
+                );
+            }
+
+            let box_single_dists = self.dists.box_single_slice();
+            let len1_floor = best_len1.map_or(step.single_cost, |(_, c)| c.min(step.single_cost));
+            if !box_single_dists.is_empty() && group.min_box1_cost < len1_floor {
+                for (i, &dist) in box_single_dists.iter().enumerate() {
+                    if dist > pos || argb[pos - dist] != pixel {
+                        continue;
+                    }
+                    let pc = self.dists.box_only_pc[i];
+                    if pc > 4 && step.cache_hit.is_some() {
+                        continue;
+                    }
+                    let c1 = group.dist_cost(pc) + group.length_cost(1);
+                    if best_len1.map_or(true, |(_, prev)| c1 < prev) {
+                        best_len1 = Some((dist as u32, c1));
+                    }
+                }
+            }
+        }
+
+        (cand_count, best_len1)
+    }
+}
+
+#[inline]
+fn advance_xy(x: &mut usize, y: &mut usize, width: usize) {
+    *x += 1;
+    if *x == width {
+        *x = 0;
+        *y += 1;
+    }
+}
+
+struct PosStep {
+    pos: usize,
+    rel: usize,
+    seg_max_len: usize,
+    base: f32,
+    single_cost: f32,
+    cache_hit: Option<u16>,
+}
+
+/// O(1) fast path inside long constant runs (`argb[pos - 1] == argb[pos] == ...`).
+fn try_relax_constant_run(
+    dp: &mut SegmentDpScratch,
+    view: ImageView<'_>,
+    step: &PosStep,
+    group: &GroupCost,
+    run_end: &mut usize,
+) -> bool {
+    let pixel = view.argb[step.pos];
+    if step.pos == 0 || pixel != view.argb[step.pos - 1] {
+        return false;
+    }
+    if step.pos >= *run_end {
+        let mut r = step.pos + 1;
+        while r < view.argb.len() && view.argb[r] == pixel {
+            r += 1;
+        }
+        *run_end = r;
+    }
+    let rem = (*run_end - step.pos).min(step.seg_max_len);
+    if rem < CONSTANT_RUN_FAST_THRESHOLD {
+        return false;
+    }
+    let pc1 = distance_to_plane_code(view.width, 1);
+    let cost = step.base + group.dist_cost(pc1) + group.length_cost(rem);
+    dp.relax(step.rel + rem, cost, rem as u16, 1);
+    true
+}
+
+/// Relaxes DP states along every Pareto-optimal match candidate's sub-lengths.
+fn relax_pareto_candidates(
+    dp: &mut SegmentDpScratch,
+    rel: usize,
+    base: f32,
+    cands: &[MatchCand],
+    group: &GroupCost,
+) {
+    let mut prev_max_len = 1usize;
+    for cand in cands {
+        let max_m = usize::from(cand.len);
+        let dist = cand.dist;
+        let base_dc = base + cand.dist_cost;
+
+        let lo = prev_max_len + 1;
+        let exact_hi = max_m.min(EXACT_SUBLEN_LIMIT);
+        for len in lo..=exact_hi {
+            dp.relax(
+                rel + len,
+                base_dc + group.length_cost(len),
+                len as u16,
+                dist,
+            );
+        }
+
+        if max_m > EXACT_SUBLEN_LIMIT {
+            for &b in &LONG_LEN_BOUNDARIES {
+                if b >= lo && b < max_m {
+                    dp.relax(rel + b, base_dc + group.length_cost(b), b as u16, dist);
+                }
+            }
+            if max_m > lo && max_m - 1 > EXACT_SUBLEN_LIMIT {
+                let lm1 = max_m - 1;
+                dp.relax(
+                    rel + lm1,
+                    base_dc + group.length_cost(lm1),
+                    lm1 as u16,
+                    dist,
+                );
+            }
+            dp.relax(
+                rel + max_m,
+                base_dc + group.length_cost(max_m),
+                max_m as u16,
+                dist,
+            );
+        }
+
+        prev_max_len = max_m;
+    }
+}
+
+/// Computes the minimum-cost backward-reference parse for `view` under `cfg` using
+/// bounded-memory segmented TraceBack DP, writing coalesced tokens into `out`.
+///
+/// Returns `false` (clearing `out`) if the emitted token count would exceed `cfg.max_tokens`.
+pub(crate) fn optimal_dp_parse_into(
+    view: ImageView<'_>,
+    cfg: DpConfig<'_>,
+    chain: Option<&mut SlidingHashChain>,
+    out: &mut BackwardRefs,
+) -> bool {
+    optimal_dp_parse_segmented(view, cfg, DP_SEGMENT_SIZE, chain, out)
+}
+
+pub(crate) fn optimal_dp_parse_segmented(
+    view: ImageView<'_>,
+    cfg: DpConfig<'_>,
+    segment_size: usize,
+    mut chain: Option<&mut SlidingHashChain>,
+    out: &mut BackwardRefs,
+) -> bool {
+    out.clear();
+    let n = view.len();
+    if n == 0 {
+        return true;
+    }
+    let seg_cap = segment_size.max(1).min(n);
+
+    if let Some(c) = chain.as_deref_mut() {
+        c.reset();
+    }
+    let mut cache = (cfg.cache_bits > 0).then(|| ColorCache::new(cfg.cache_bits));
+    let mut trackers = MatchTrackers::new(view.width);
+    let mut dp = SegmentDpScratch::new(seg_cap);
+
+    let mut x = 0usize;
+    let mut y = 0usize;
+    let mut seg_start = 0usize;
+
+    while seg_start < n {
+        let seg_end = (seg_start + seg_cap).min(n);
+        let seg_len = seg_end - seg_start;
+        dp.reset(seg_len);
+
+        for rel in 0..seg_len {
+            let pos = seg_start + rel;
+            let base = dp.cost[rel];
+            let pixel = view.argb[pos];
+
+            if let Some(c) = chain.as_deref_mut() {
+                c.advance_to(view.argb, pos);
+            }
+            let cache_hit = cache.as_mut().and_then(|c| c.lookup_or_insert(pixel));
+
+            if !base.is_finite() {
+                advance_xy(&mut x, &mut y, view.width);
+                continue;
+            }
+
+            let group = cfg.cost_model.group_at(x, y);
+            let single_cost = match cache_hit {
+                Some(idx) => group.cache_cost(idx),
+                None => group.literal_cost(pixel),
+            };
+            dp.relax(rel + 1, base + single_cost, 0, 0);
+
+            let step = PosStep {
+                pos,
+                rel,
+                seg_max_len: (seg_end - pos).min(MAX_MATCH_LENGTH),
+                base,
+                single_cost,
+                cache_hit,
+            };
+
+            if try_relax_constant_run(&mut dp, view, &step, group, &mut trackers.run_end) {
+                advance_xy(&mut x, &mut y, view.width);
+                continue;
+            }
+
+            let mut cands = [MatchCand::default(); 24];
+            let (cand_count, best_len1) =
+                trackers.collect_matches_at(view, &step, cfg, group, chain.as_deref(), &mut cands);
+
+            if let Some((dist1, c1)) = best_len1 {
+                dp.relax(rel + 1, base + c1, 1, dist1);
+            }
+            relax_pareto_candidates(&mut dp, rel, base, &cands[..cand_count], group);
+            advance_xy(&mut x, &mut y, view.width);
+        }
+
+        if !dp.traceback_into(seg_len, cfg.max_tokens, out) {
+            return false;
+        }
         seg_start = seg_end;
     }
 
@@ -739,15 +772,17 @@ mod tests {
 
         let mut chain = SlidingHashChain::new(argb.len());
         let mut refs = BackwardRefs::default();
+        let dp_cfg = DpConfig {
+            box_only: false,
+            cache_bits: 6,
+            cost_model: &cost_model,
+            max_chain: 32,
+            max_tokens: crate::lossless::encoder::lz77::MAX_SPECULATIVE_TOKENS,
+        };
         assert!(optimal_dp_parse_segmented(
-            &argb,
-            width,
-            false,
-            6,
-            &cost_model,
-            32,
+            ImageView::new(&argb, width, height),
+            dp_cfg,
             64,
-            crate::lossless::encoder::lz77::MAX_SPECULATIVE_TOKENS,
             Some(&mut chain),
             &mut refs,
         ));
@@ -762,15 +797,14 @@ mod tests {
 
         // Verify DP token-budget abort returns `false` and leaves `out` empty cleanly.
         let mut aborted = BackwardRefs::default();
+        let tight_cfg = DpConfig {
+            max_tokens: 2,
+            ..dp_cfg
+        };
         assert!(!optimal_dp_parse_segmented(
-            &argb,
-            width,
-            false,
-            6,
-            &cost_model,
-            32,
+            ImageView::new(&argb, width, height),
+            tight_cfg,
             64,
-            2,
             Some(&mut chain),
             &mut aborted,
         ));
@@ -1006,14 +1040,16 @@ mod tests {
         let cost_model = CostModel::from_coding(&initial.coding, initial.cache_bits);
 
         let mut refs = BackwardRefs::default();
+        let dp_cfg = DpConfig {
+            box_only: true,
+            cache_bits: initial.cache_bits,
+            cost_model: &cost_model,
+            max_chain: 16,
+            max_tokens: crate::lossless::encoder::lz77::MAX_SPECULATIVE_TOKENS,
+        };
         assert!(optimal_dp_parse_into(
-            &argb,
-            width,
-            true,
-            initial.cache_bits,
-            &cost_model,
-            16,
-            crate::lossless::encoder::lz77::MAX_SPECULATIVE_TOKENS,
+            ImageView::new(&argb, width, height),
+            dp_cfg,
             None,
             &mut refs,
         ));

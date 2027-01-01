@@ -41,9 +41,9 @@ pub(crate) const BOX_MAX_PLANE_CODE: u32 = 32;
 /// Hard upper bound on speculative LZ77/Box/DP token vectors (`<= 256 MiB` even on `16384x16384`).
 pub(crate) const MAX_SPECULATIVE_TOKENS: usize = 33_554_432;
 
-/// Precomputed disjoint 2D neighborhood distances for a stream width `xsize`:
-/// - `direct[..direct_len]`: the exact distinct subset of `[1, xsize, xsize - 1, xsize + 1]` valid
-///   for `xsize` (tracked with O(N) amortized match extents in Box and DP).
+/// Precomputed disjoint 2D neighborhood distances for a stream `width`:
+/// - `direct[..direct_len]`: the exact distinct subset of `[1, width, width - 1, width + 1]` valid
+///   for `width` (tracked with O(N) amortized match extents in Box and DP).
 /// - `box_only[..box_only_len]`: all remaining distinct positive distances from `DISTANCE_MAP[..32]`
 ///   in ascending `plane_code` order, strictly disjoint from `direct`.
 /// - `box_single_len`: prefix of `box_only` belonging to `DISTANCE_MAP[..16]` for 1-pixel copies.
@@ -58,7 +58,7 @@ pub(crate) struct BoxNeighborDists {
 }
 
 impl BoxNeighborDists {
-    pub(crate) fn for_width(xsize: usize) -> Self {
+    pub(crate) fn for_width(width: usize) -> Self {
         let mut direct = [0usize; 4];
         let mut direct_pc = [0u32; 4];
         let mut direct_len = 0usize;
@@ -66,31 +66,31 @@ impl BoxNeighborDists {
         let mut push_direct = |d: usize| {
             if d >= 1 && !direct[..direct_len].contains(&d) {
                 direct[direct_len] = d;
-                direct_pc[direct_len] = distance_to_plane_code(xsize, d);
+                direct_pc[direct_len] = distance_to_plane_code(width, d);
                 direct_len += 1;
             }
         };
         push_direct(1);
-        if xsize > 1 {
-            push_direct(xsize);
-            if xsize > 2 {
-                push_direct(xsize - 1);
+        if width > 1 {
+            push_direct(width);
+            if width > 2 {
+                push_direct(width - 1);
             }
-            push_direct(xsize + 1);
+            push_direct(width + 1);
         }
 
         let mut box_only = [0usize; BOX_MAX_PLANE_CODE as usize];
         let mut box_only_pc = [0u32; BOX_MAX_PLANE_CODE as usize];
         let mut box_only_len = 0usize;
         let mut box_single_len = 0usize;
-        let xsize_i = xsize as i32;
+        let width_i = width as i32;
 
         for (i, &(xi, yi)) in DISTANCE_MAP
             .iter()
             .take(BOX_MAX_PLANE_CODE as usize)
             .enumerate()
         {
-            let d_i = i32::from(xi) + i32::from(yi) * xsize_i;
+            let d_i = i32::from(xi) + i32::from(yi) * width_i;
             if d_i < 1 {
                 continue;
             }
@@ -99,7 +99,7 @@ impl BoxNeighborDists {
                 continue;
             }
             box_only[box_only_len] = d;
-            box_only_pc[box_only_len] = distance_to_plane_code(xsize, d);
+            box_only_pc[box_only_len] = distance_to_plane_code(width, d);
             box_only_len += 1;
             if i < BOX_SINGLE_PIXEL_NEIGHBORS {
                 box_single_len = box_only_len;
@@ -189,25 +189,25 @@ const INV_DISTANCE_MAP: [[u8; 16]; 8] = {
 /// Both `libwebp` and `image-webp` decoders apply `plane_code_to_distance(width, code)` on every
 /// VP8L image stream (main ARGB and transform/entropy sub-images alike).
 #[inline]
-pub(crate) fn distance_to_plane_code(xsize: usize, dist: usize) -> u32 {
+pub(crate) fn distance_to_plane_code(width: usize, dist: usize) -> u32 {
     debug_assert!((1..=MAX_WINDOW_SIZE).contains(&dist));
-    debug_assert!(xsize >= 1);
+    debug_assert!(width >= 1);
 
-    if dist > 7 * xsize + 8 {
+    if dist > 7 * width + 8 {
         return (dist as u32) + 120;
     }
 
-    // For `xsize >= 16`, positive `xi in 0..=8` and negative `xi in -7..=-1` cannot alias.
-    if xsize >= 16 {
-        let yoffset = dist / xsize;
-        let xoffset = dist - yoffset * xsize;
+    // For `width >= 16`, positive `xi in 0..=8` and negative `xi in -7..=-1` cannot alias.
+    if width >= 16 {
+        let yoffset = dist / width;
+        let xoffset = dist - yoffset * width;
         if xoffset <= 8 {
             let code = INV_DISTANCE_MAP[yoffset][xoffset + 7];
             debug_assert!(code != 0);
             return u32::from(code);
         }
-        if yoffset < 7 && xsize - xoffset <= 7 {
-            let x_idx = 7 - (xsize - xoffset);
+        if yoffset < 7 && width - xoffset <= 7 {
+            let x_idx = 7 - (width - xoffset);
             let code = INV_DISTANCE_MAP[yoffset + 1][x_idx];
             debug_assert!(code != 0);
             return u32::from(code);
@@ -215,12 +215,12 @@ pub(crate) fn distance_to_plane_code(xsize: usize, dist: usize) -> u32 {
         return (dist as u32) + 120;
     }
 
-    // Narrow images (`xsize <= 15`) can have multiple `(xi, yi)` entries aliasing to the same
+    // Narrow images (`width <= 15`) can have multiple `(xi, yi)` entries aliasing to the same
     // linear distance; scan in ascending order so we always pick the smallest `plane_code`.
-    let xsize_i = xsize as i32;
+    let width_i = width as i32;
     let dist_i = dist as i32;
     for (i, &(xi, yi)) in DISTANCE_MAP.iter().enumerate() {
-        let mapped = (i32::from(xi) + i32::from(yi) * xsize_i).max(1);
+        let mapped = (i32::from(xi) + i32::from(yi) * width_i).max(1);
         if mapped == dist_i {
             return (i + 1) as u32;
         }
@@ -381,6 +381,20 @@ pub(crate) struct SlidingHashChain {
     inserted_up_to: usize,
 }
 
+/// Parameters for querying [`SlidingHashChain::for_each_dp_chain_match`] at one DP position.
+#[derive(Copy, Clone)]
+pub(crate) struct DpChainQuery<'a> {
+    pub(crate) pos: usize,
+    pub(crate) max_len: usize,
+    pub(crate) width: usize,
+    pub(crate) max_chain: usize,
+    pub(crate) best_len: usize,
+    pub(crate) far_len: usize,
+    pub(crate) far_dist_cost: f32,
+    pub(crate) dist_sym_cost: &'a [f32; NUM_DISTANCE_CODES],
+    pub(crate) min_dist_cost_from_sym: &'a [f32; NUM_DISTANCE_CODES],
+}
+
 impl SlidingHashChain {
     /// Allocates a `SlidingHashChain` sized for `argb_len` pixels with default `1 << 20` ring cap.
     pub(crate) fn new(argb_len: usize) -> Self {
@@ -440,12 +454,11 @@ impl SlidingHashChain {
     }
 
     /// Finds the highest-scoring backward match at `pos` (`self.inserted_up_to` must be `== pos`).
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn find_best_match(
         &self,
         argb: &[u32],
         pos: usize,
-        xsize: usize,
+        width: usize,
         max_chain: usize,
     ) -> Option<(u16, u32)> {
         let n = argb.len();
@@ -455,7 +468,7 @@ impl SlidingHashChain {
         debug_assert!(self.inserted_up_to <= pos);
 
         let max_len = (n - pos).min(MAX_MATCH_LENGTH);
-        let max_2d_dist = (7 * xsize + 8).min(self.max_window);
+        let max_2d_dist = (7 * width + 8).min(self.max_window);
         let window_limit = self.max_window.min(pos);
         if window_limit == 0 {
             return None;
@@ -475,8 +488,8 @@ impl SlidingHashChain {
                 return;
             }
             let len = match_len(argb, cand, pos, max_len);
-            let pc = distance_to_plane_code(xsize, dist);
-            if !is_match_worthwhile(len, pc, false) {
+            let pc = distance_to_plane_code(width, dist);
+            if len < min_worthwhile_len(pc) {
                 return;
             }
             let score = match_score(len, pc);
@@ -488,12 +501,12 @@ impl SlidingHashChain {
         };
 
         consider_direct(1);
-        if xsize > 1 {
-            consider_direct(xsize);
-            if xsize > 2 {
-                consider_direct(xsize - 1);
+        if width > 1 {
+            consider_direct(width);
+            if width > 2 {
+                consider_direct(width - 1);
             }
-            consider_direct(xsize + 1);
+            consider_direct(width + 1);
         }
 
         if best_len >= GOOD_ENOUGH_MATCH_LEN || best_len == max_len {
@@ -534,9 +547,9 @@ impl SlidingHashChain {
                     continue;
                 }
 
-                let pc = distance_to_plane_code(xsize, dist);
+                let pc = distance_to_plane_code(width, dist);
 
-                // Minimum length required by BOTH `is_match_worthwhile` and beating `best_score`.
+                // Minimum length required both to be worthwhile and to beat `best_score`.
                 let min_worth = min_worthwhile_len(pc);
                 let mut min_needed = min_worth;
                 if best_len >= 2 {
@@ -582,43 +595,43 @@ impl SlidingHashChain {
         }
     }
 
-    /// Enumerates hash-chain `(match_len, dist)` candidates at `pos` for TraceBack Optimal DP
-    /// (`self.inserted_up_to <= pos`), using real group distance costs (`dist_sym` and suffix-min
-    /// `min_dist_cost_from_sym`) so pruning never drops a farther distance with a cheaper Huffman code.
-    #[allow(clippy::too_many_arguments)]
+    /// Enumerates hash-chain `(match_len, dist)` candidates at `query.pos` for TraceBack Optimal DP
+    /// (`self.inserted_up_to <= query.pos`), using real group distance costs (`dist_sym_cost` and
+    /// suffix-min `min_dist_cost_from_sym`) so pruning never drops a farther distance with a
+    /// cheaper Huffman code.
     pub(crate) fn for_each_dp_chain_match<F: FnMut(usize, usize)>(
         &self,
         argb: &[u32],
-        pos: usize,
-        max_len: usize,
-        xsize: usize,
-        max_chain: usize,
-        initial_best_len: usize,
-        initial_far_len: usize,
-        initial_far_dc: f32,
-        dist_sym_cost: &[f32; NUM_DISTANCE_CODES],
-        min_dist_cost_from_sym: &[f32; NUM_DISTANCE_CODES],
+        query: DpChainQuery<'_>,
         extent_cache: &mut DistExtentCache,
         mut emit: F,
     ) {
-        if pos == 0
-            || max_len < 2
-            || initial_best_len >= GOOD_ENOUGH_MATCH_LEN
-            || initial_best_len == max_len
-        {
+        let DpChainQuery {
+            pos,
+            max_len,
+            width,
+            max_chain,
+            best_len,
+            far_len,
+            far_dist_cost,
+            dist_sym_cost,
+            min_dist_cost_from_sym,
+        } = query;
+
+        if pos == 0 || max_len < 2 || best_len >= GOOD_ENOUGH_MATCH_LEN || best_len == max_len {
             return;
         }
         debug_assert!(self.inserted_up_to <= pos);
 
-        let max_2d_dist = (7 * xsize + 8).min(self.max_window);
+        let max_2d_dist = (7 * width + 8).min(self.max_window);
         let window_limit = self.max_window.min(pos);
         if window_limit == 0 {
             return;
         }
 
-        let mut best_far_len = initial_far_len.max(1);
-        let mut best_far_dc = initial_far_dc;
-        let mut best_overall_len = initial_best_len;
+        let mut best_far_len = far_len.max(1);
+        let mut best_far_dc = far_dist_cost;
+        let mut best_overall_len = best_len;
 
         let p0 = argb[pos];
         let p1 = argb[pos + 1];
@@ -755,10 +768,30 @@ impl DistExtentCache {
     }
 }
 
-/// Computes common prefix length between `argb[a..]` and `argb[b..]`, capped at `max_len`.
+/// Extends or computes the verified match length for backward offset `dist` at `pos`, updating
+/// `verified_end` in O(1) amortized time across monotonically advancing positions.
 #[inline]
-pub(crate) fn common_match_len(argb: &[u32], a: usize, b: usize, max_len: usize) -> usize {
-    match_len(argb, a, b, max_len)
+pub(crate) fn extend_match_end(
+    argb: &[u32],
+    pos: usize,
+    dist: usize,
+    verified_end: &mut usize,
+) -> usize {
+    let limit_end = (pos + MAX_MATCH_LENGTH).min(argb.len());
+    let end = if *verified_end > pos {
+        let cur = *verified_end;
+        if cur < limit_end {
+            cur + match_len(argb, cur - dist, cur, limit_end - cur)
+        } else {
+            cur
+        }
+    } else if argb[pos - dist] == argb[pos] {
+        pos + match_len(argb, pos - dist, pos, limit_end - pos)
+    } else {
+        pos
+    };
+    *verified_end = end;
+    end - pos
 }
 
 #[inline]
@@ -813,15 +846,6 @@ const fn min_worthwhile_len(plane_code: u32) -> usize {
     }
 }
 
-#[inline]
-const fn is_match_worthwhile(len: usize, plane_code: u32, box_only: bool) -> bool {
-    match len {
-        0 => false,
-        1 => box_only && plane_code <= 16,
-        _ => len >= min_worthwhile_len(plane_code),
-    }
-}
-
 /// Pure horizontal RLE backward-reference matcher (`dist = 1` only), writing into `out`.
 #[cfg(test)]
 pub(crate) fn find_rle_refs_into(argb: &[u32], out: &mut BackwardRefs) {
@@ -832,21 +856,21 @@ pub(crate) fn find_rle_refs_into(argb: &[u32], out: &mut BackwardRefs) {
     });
 }
 
-/// Streaming hash-chain LZ77 matcher with distance-aware lazy matching, writing into `out`.
+/// Shared distance-aware lazy-matching loop driving both Standard hash-chain LZ77 and Box mode.
 ///
-/// Reuses `chain` by resetting it at entry. Aborts early and returns `false` (clearing `out`) if
-/// token count would exceed `max_tokens`, bounding peak memory on pathological inputs.
-pub(crate) fn find_lz77_refs_into(
+/// Lazy lookahead only probes `pos + 1` when `len0 >= 2`, so any stateful matcher advancing its
+/// tracking cursor to `pos + 1` is safe because `pos` always advances to `>= pos + 1` next.
+fn collect_lazy_refs<F>(
     argb: &[u32],
-    xsize: usize,
-    chain: &mut SlidingHashChain,
-    max_chain: usize,
+    width: usize,
     max_tokens: usize,
     out: &mut BackwardRefs,
-) -> bool {
+    mut find_match: F,
+) -> bool
+where
+    F: FnMut(usize) -> Option<(u16, u32)>,
+{
     out.clear();
-    chain.reset();
-
     let n = argb.len();
     let mut pos = 0usize;
     let mut pending: Option<(u16, u32)> = None;
@@ -854,20 +878,15 @@ pub(crate) fn find_lz77_refs_into(
     while pos < n {
         let current = match pending.take() {
             Some(m) => Some(m),
-            None => {
-                chain.advance_to(argb, pos);
-                chain.find_best_match(argb, pos, xsize, max_chain)
-            }
+            None => find_match(pos),
         };
 
         if let Some((len0, dist0)) = current {
             let len0_usize = usize::from(len0);
             if (2..LAZY_MAX_LEN).contains(&len0_usize) && pos + 1 < n {
-                chain.advance_to(argb, pos + 1);
-                if let Some((len1, dist1)) = chain.find_best_match(argb, pos + 1, xsize, max_chain)
-                {
-                    let pc0 = distance_to_plane_code(xsize, dist0 as usize);
-                    let pc1 = distance_to_plane_code(xsize, dist1 as usize);
+                if let Some((len1, dist1)) = find_match(pos + 1) {
+                    let pc0 = distance_to_plane_code(width, dist0 as usize);
+                    let pc1 = distance_to_plane_code(width, dist1 as usize);
                     if match_score(usize::from(len1), pc1)
                         > match_score(len0_usize, pc0) + LAZY_SCORE_MARGIN
                     {
@@ -894,6 +913,25 @@ pub(crate) fn find_lz77_refs_into(
     }
 
     true
+}
+
+/// Streaming hash-chain LZ77 matcher with distance-aware lazy matching, writing into `out`.
+///
+/// Reuses `chain` by resetting it at entry. Aborts early and returns `false` (clearing `out`) if
+/// token count would exceed `max_tokens`, bounding peak memory on pathological inputs.
+pub(crate) fn find_lz77_refs_into(
+    argb: &[u32],
+    width: usize,
+    chain: &mut SlidingHashChain,
+    max_chain: usize,
+    max_tokens: usize,
+    out: &mut BackwardRefs,
+) -> bool {
+    chain.reset();
+    collect_lazy_refs(argb, width, max_tokens, out, |pos| {
+        chain.advance_to(argb, pos);
+        chain.find_best_match(argb, pos, width, max_chain)
+    })
 }
 
 /// Evaluates the highest-scoring Box local-2D match (`plane_code <= 32`) at `pos` without a hash
@@ -923,27 +961,12 @@ fn find_best_box_match(
         if d > pos {
             continue;
         }
-        let limit_end = (pos + MAX_MATCH_LENGTH).min(n);
-        let end = if direct_end[slot] > pos {
-            let cur = direct_end[slot];
-            if cur < limit_end {
-                cur + match_len(argb, cur - d, cur, limit_end - cur)
-            } else {
-                cur
-            }
-        } else if argb[pos - d] == p0 {
-            pos + match_len(argb, pos - d, pos, limit_end - pos)
-        } else {
-            pos
-        };
-        direct_end[slot] = end;
-
-        let len = (end - pos).min(max_len);
+        let len = extend_match_end(argb, pos, d, &mut direct_end[slot]).min(max_len);
         if len == 0 {
             continue;
         }
         let pc = dists.direct_pc[slot];
-        if !is_match_worthwhile(len, pc, true) {
+        if len == 1 && pc > 16 {
             continue;
         }
         let score = match_score(len, pc);
@@ -961,7 +984,7 @@ fn find_best_box_match(
     // 2. Remaining disjoint 2D offsets in `DISTANCE_MAP[..32]`.
     let has_p1 = max_len >= 2;
     let p1 = if has_p1 { argb[pos + 1] } else { 0 };
-    let mut best_single: Option<(usize, i32)> = None;
+    let mut best_single: Option<usize> = None;
 
     for i in 0..dists.box_only_len {
         let d = dists.box_only[i];
@@ -985,14 +1008,14 @@ fn find_best_box_match(
                 }
             }
         } else if best_len == 0 && i < dists.box_single_len && best_single.is_none() {
-            best_single = Some((d, match_score(1, pc)));
+            best_single = Some(d);
         }
     }
 
     if best_len > 0 {
         Some((best_len as u16, best_dist as u32))
     } else {
-        best_single.map(|(d, _)| (1, d as u32))
+        best_single.map(|d| (1, d as u32))
     }
 }
 
@@ -1002,58 +1025,15 @@ fn find_best_box_match(
 /// collapsing the distance alphabet to `<= 10` prefix codes for UI/graphics/sprite streams.
 pub(crate) fn find_box_lz77_refs_into(
     argb: &[u32],
-    xsize: usize,
+    width: usize,
     max_tokens: usize,
     out: &mut BackwardRefs,
 ) -> bool {
-    out.clear();
-    let dists = BoxNeighborDists::for_width(xsize);
+    let dists = BoxNeighborDists::for_width(width);
     let mut direct_end = [0usize; 4];
-
-    let n = argb.len();
-    let mut pos = 0usize;
-    let mut pending: Option<(u16, u32)> = None;
-
-    while pos < n {
-        let current = match pending.take() {
-            Some(m) => Some(m),
-            None => find_best_box_match(argb, pos, &dists, &mut direct_end),
-        };
-
-        if let Some((len0, dist0)) = current {
-            let len0_usize = usize::from(len0);
-            if (2..LAZY_MAX_LEN).contains(&len0_usize) && pos + 1 < n {
-                if let Some((len1, dist1)) =
-                    find_best_box_match(argb, pos + 1, &dists, &mut direct_end)
-                {
-                    let pc0 = distance_to_plane_code(xsize, dist0 as usize);
-                    let pc1 = distance_to_plane_code(xsize, dist1 as usize);
-                    if match_score(usize::from(len1), pc1)
-                        > match_score(len0_usize, pc0) + LAZY_SCORE_MARGIN
-                    {
-                        if !out.try_push_literal(max_tokens) {
-                            return false;
-                        }
-                        pos += 1;
-                        pending = Some((len1, dist1));
-                        continue;
-                    }
-                }
-            }
-
-            if !out.try_push_copy(len0, dist0, max_tokens) {
-                return false;
-            }
-            pos += len0_usize;
-        } else {
-            if !out.try_push_literal(max_tokens) {
-                return false;
-            }
-            pos += 1;
-        }
-    }
-
-    true
+    collect_lazy_refs(argb, width, max_tokens, out, |pos| {
+        find_best_box_match(argb, pos, &dists, &mut direct_end)
+    })
 }
 
 #[cfg(test)]
@@ -1061,18 +1041,18 @@ mod tests {
     use super::*;
     use crate::lossless::encoder::cost::prefix_encode;
 
-    fn plane_code_to_distance_ref(xsize: usize, plane_code: u32) -> usize {
+    fn plane_code_to_distance_ref(width: usize, plane_code: u32) -> usize {
         if plane_code > 120 {
             (plane_code - 120) as usize
         } else {
             let (xi, yi) = DISTANCE_MAP[(plane_code - 1) as usize];
-            (i32::from(xi) + i32::from(yi) * (xsize as i32)).max(1) as usize
+            (i32::from(xi) + i32::from(yi) * (width as i32)).max(1) as usize
         }
     }
 
-    fn brute_force_min_plane_code(xsize: usize, dist: usize) -> u32 {
+    fn brute_force_min_plane_code(width: usize, dist: usize) -> u32 {
         for pc in 1..=120u32 {
-            if plane_code_to_distance_ref(xsize, pc) == dist {
+            if plane_code_to_distance_ref(width, pc) == dist {
                 return pc;
             }
         }
@@ -1102,41 +1082,41 @@ mod tests {
 
     #[test]
     fn distance_to_plane_code_matches_brute_force_and_inverts_exactly() {
-        for xsize in 1..=32usize {
+        for width in 1..=32usize {
             for dist in 1..=512usize {
-                let pc = distance_to_plane_code(xsize, dist);
+                let pc = distance_to_plane_code(width, dist);
                 assert_eq!(
-                    plane_code_to_distance_ref(xsize, pc),
+                    plane_code_to_distance_ref(width, pc),
                     dist,
-                    "roundtrip mismatch for xsize={xsize}, dist={dist}, pc={pc}"
+                    "roundtrip mismatch for width={width}, dist={dist}, pc={pc}"
                 );
                 assert_eq!(
                     pc,
-                    brute_force_min_plane_code(xsize, dist),
-                    "non-minimal plane_code for xsize={xsize}, dist={dist}"
+                    brute_force_min_plane_code(width, dist),
+                    "non-minimal plane_code for width={width}, dist={dist}"
                 );
             }
         }
 
-        for &xsize in &[64usize, 256, 1024, 16384] {
+        for &width in &[64usize, 256, 1024, 16384] {
             let boundary_dists = [
                 1,
                 2,
                 7,
                 8,
                 9,
-                xsize - 8,
-                xsize - 7,
-                xsize - 1,
-                xsize,
-                xsize + 1,
-                xsize + 8,
-                xsize + 9,
-                7 * xsize - 7,
-                7 * xsize,
-                7 * xsize + 8,
-                7 * xsize + 9,
-                8 * xsize,
+                width - 8,
+                width - 7,
+                width - 1,
+                width,
+                width + 1,
+                width + 8,
+                width + 9,
+                7 * width - 7,
+                7 * width,
+                7 * width + 8,
+                7 * width + 9,
+                8 * width,
                 65_536,
                 MAX_WINDOW_SIZE - 1,
                 MAX_WINDOW_SIZE,
@@ -1145,8 +1125,8 @@ mod tests {
                 if dist < 1 || dist > MAX_WINDOW_SIZE {
                     continue;
                 }
-                let pc = distance_to_plane_code(xsize, dist);
-                assert_eq!(plane_code_to_distance_ref(xsize, pc), dist);
+                let pc = distance_to_plane_code(width, dist);
+                assert_eq!(plane_code_to_distance_ref(width, pc), dist);
                 let (dist_sym, _, _) = prefix_encode(pc);
                 assert!(usize::from(dist_sym) < NUM_DISTANCE_CODES);
             }

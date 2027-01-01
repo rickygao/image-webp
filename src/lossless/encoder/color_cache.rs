@@ -55,6 +55,23 @@ impl ColorCache {
         }
     }
 
+    /// Inserts pixels emitted by a backward copy `(pos, len, dist)` into the cache.
+    ///
+    /// Overlapping copies (`len >= dist`) repeat `argb[pos - dist .. pos]`, which was already
+    /// inserted in raster order immediately prior to `pos`. Full periods are idempotent on the
+    /// cache state, so only the trailing `rem = len % dist` pixels can update any slot.
+    #[inline]
+    pub(crate) fn insert_copy(&mut self, argb: &[u32], pos: usize, len: usize, dist: usize) {
+        if len >= dist {
+            let rem = len % dist;
+            if rem > 0 {
+                self.insert_slice(&argb[pos + len - rem..pos + len]);
+            }
+        } else {
+            self.insert_slice(&argb[pos..pos + len]);
+        }
+    }
+
     /// Returns `Some(slot_index)` if `argb` is already stored in its initialized slot;
     /// otherwise inserts `argb` into that slot and returns `None` (single hash & slot access).
     #[inline]

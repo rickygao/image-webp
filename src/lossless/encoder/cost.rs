@@ -104,51 +104,6 @@ pub(crate) fn extra_bits_cost(freqs: &[u32], prefix_offset: usize, num_codes: us
     bits
 }
 
-/// Computes the ideal Shannon entropy in bits for a symbol frequency histogram:
-/// `S * log2(S) - sum(f_i * log2(f_i))`.
-#[allow(dead_code)]
-pub(crate) fn shannon_entropy(freqs: &[u32]) -> f64 {
-    let table = slog2_table();
-    let mut total = 0u64;
-    let mut sum_x_log2_x = 0.0f64;
-
-    for &f in freqs {
-        if f > 0 {
-            let f64_u = u64::from(f);
-            total += f64_u;
-            sum_x_log2_x += x_log2_x_u64(f64_u, table);
-        }
-    }
-
-    if total == 0 {
-        return 0.0;
-    }
-    (x_log2_x_u64(total, table) - sum_x_log2_x).max(0.0)
-}
-
-/// Computes the Shannon entropy of the element-wise sum of two equal-length histograms
-/// without allocating a temporary combined buffer.
-#[allow(dead_code)]
-pub(crate) fn combined_shannon_entropy(a: &[u32], b: &[u32]) -> f64 {
-    debug_assert_eq!(a.len(), b.len());
-    let table = slog2_table();
-    let mut total = 0u64;
-    let mut sum_x_log2_x = 0.0f64;
-
-    for (&fa, &fb) in a.iter().zip(b.iter()) {
-        let f = u64::from(fa) + u64::from(fb);
-        if f > 0 {
-            total += f;
-            sum_x_log2_x += x_log2_x_u64(f, table);
-        }
-    }
-
-    if total == 0 {
-        return 0.0;
-    }
-    (x_log2_x_u64(total, table) - sum_x_log2_x).max(0.0)
-}
-
 /// Fast estimate of the total VP8L bit cost (prefix tree header + coded payload) for `freqs`.
 ///
 /// Accounts for exact 0/1/2-symbol prefix code costs (including normal-code scaling for symbols
@@ -309,33 +264,18 @@ mod tests {
     }
 
     #[test]
-    fn shannon_entropy_exact_cases() {
-        assert_eq!(shannon_entropy(&[]), 0.0);
-        assert_eq!(shannon_entropy(&[0, 0, 0]), 0.0);
-        assert_eq!(shannon_entropy(&[0, 500, 0]), 0.0);
-
-        // Uniform 2 symbols -> 1 bit/symbol
-        assert!((shannon_entropy(&[50, 50]) - 100.0).abs() < 1e-9);
-        // Uniform 256 symbols -> 8 bits/symbol
-        let uniform = [10u32; 256];
-        assert!((shannon_entropy(&uniform) - 2560.0 * 8.0).abs() < 1e-6);
-        // Large counts exceeding SLOG2_TABLE_SIZE
-        assert!((shannon_entropy(&[5000, 5000]) - 10_000.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn combined_entropy_matches_merged_histogram_and_handles_u32_max() {
+    fn combined_population_cost_matches_merged_histogram_and_handles_u32_max() {
         let a = [10, 0, 5, 1200, 3, 0, 42, 7];
         let b = [0, 8, 5, 300, 0, 19, 0, 7];
         let merged: Vec<u32> = a.iter().zip(b.iter()).map(|(x, y)| x + y).collect();
-        let diff = (combined_shannon_entropy(&a, &b) - shannon_entropy(&merged)).abs();
+        let diff = (combined_population_cost(&a, &b) - population_cost(&merged)).abs();
         assert!(diff < 1e-9, "diff={diff}");
 
-        // Must not overflow when fa + fb > u32::MAX (uniform 2 symbols => total * 1.0 bits).
+        // Must not overflow when fa + fb > u32::MAX (uniform 2 symbols => 12 + total bits).
         let max_a = [u32::MAX, u32::MAX];
         let max_b = [u32::MAX, u32::MAX];
-        let expected = 4.0 * f64::from(u32::MAX);
-        let got = combined_shannon_entropy(&max_a, &max_b);
+        let expected = 12.0 + 4.0 * f64::from(u32::MAX);
+        let got = combined_population_cost(&max_a, &max_b);
         assert!((got - expected).abs() / expected < 1e-12);
     }
 

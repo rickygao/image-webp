@@ -3,9 +3,10 @@
 use crate::lossless::encoder::cost::{population_cost, slog2_table, SLOG2_TABLE_SIZE};
 use crate::lossless::encoder::huffman::HuffmanCode;
 use crate::lossless::encoder::lz77::{argb_alpha, argb_blue, argb_green, argb_red, pack_argb};
+use crate::lossless::encoder::ImageView;
 
 use super::predictor::SparseHist;
-use super::{subsample_size, ChannelHistograms};
+use super::{subsample_size, ChannelHistograms, TileRect};
 
 /// Minimum image pixel count below which Cross-Color transform overhead is rarely worthwhile.
 const MIN_CROSS_COLOR_PIXELS: usize = 64;
@@ -70,16 +71,24 @@ fn choose_color_size_bits(width: usize, height: usize) -> u8 {
     }
 }
 
-/// Searches for profitable per-tile Cross-Color multipliers on `argb` without mutating pixels.
+#[derive(Copy, Clone)]
+struct NeighborMultipliers<T> {
+    left: Option<T>,
+    top: Option<T>,
+}
+
+/// Searches for profitable per-tile Cross-Color multipliers on `view` without mutating pixels.
 ///
 /// Reuses `baseline_hists` to bail out in O(1) when Red + Blue are already trivially cheap.
 pub(crate) fn select_cross_color_multipliers(
-    argb: &[u32],
-    width: usize,
-    height: usize,
+    view: ImageView<'_>,
     baseline_hists: &ChannelHistograms,
 ) -> Option<CrossColorPlan> {
-    debug_assert_eq!(width * height, argb.len());
+    let ImageView {
+        argb,
+        width,
+        height,
+    } = view;
     if argb.len() < MIN_CROSS_COLOR_PIXELS {
         return None;
     }
@@ -117,52 +126,54 @@ pub(crate) fn select_cross_color_multipliers(
         let y_end = ((ty + 1) * tile_size).min(height);
 
         for tx in 0..block_width {
-            let x_start = tx * tile_size;
-            let x_end = ((tx + 1) * tile_size).min(width);
+            let tile = TileRect {
+                x_start: tx * tile_size,
+                x_end: ((tx + 1) * tile_size).min(width),
+                y_start,
+                y_end,
+            };
 
             let left_m = (tx > 0).then(|| data[ty * block_width + tx - 1]);
             let top_m = (ty > 0).then(|| data[(ty - 1) * block_width + tx]);
 
-            let (g2r_ols, g2b_ols, r2b_ols) =
-                estimate_tile_multipliers_ols(argb, width, x_start..x_end, y_start..y_end);
+            let (g2r_ols, g2b_ols, r2b_ols) = estimate_tile_multipliers_ols(view, tile);
 
             let g2r = if g_zero {
                 0
             } else {
-                let m = search_green_to_red(
-                    argb,
-                    width,
-                    x_start..x_end,
-                    y_start..y_end,
-                    &accum_r,
-                    g2r_ols,
-                    left_m.map(|p| argb_blue(p) as i8),
-                    top_m.map(|p| argb_blue(p) as i8),
-                    &mut best_hist,
-                    &mut cand_hist,
+                let red_ctx = RedTileCtx {
+                    view,
+                    tile,
+                    accum_r: &accum_r,
+                    neighbors: NeighborMultipliers {
+                        left: left_m.map(|p| argb_blue(p) as i8),
+                        top: top_m.map(|p| argb_blue(p) as i8),
+                    },
                     table,
-                );
+                };
+                let m = red_ctx.search(g2r_ols, &mut best_hist, &mut cand_hist);
                 best_hist.commit_into(&mut accum_r);
                 m
             };
 
-            let (g2b, r2b) = search_blue_multipliers(
-                argb,
-                width,
-                x_start..x_end,
-                y_start..y_end,
-                &accum_b,
+            let blue_ctx = BlueTileCtx {
+                view,
+                tile,
+                accum_b: &accum_b,
+                neighbors: NeighborMultipliers {
+                    left: left_m.map(|p| (argb_green(p) as i8, argb_red(p) as i8)),
+                    top: top_m.map(|p| (argb_green(p) as i8, argb_red(p) as i8)),
+                },
+                table,
+            };
+            let (g2b, r2b) = blue_ctx.search(
                 (
                     if g_zero { 0 } else { g2b_ols },
                     if r_zero { 0 } else { r2b_ols },
                 ),
-                left_m.map(|p| (argb_green(p) as i8, argb_red(p) as i8)),
-                top_m.map(|p| (argb_green(p) as i8, argb_red(p) as i8)),
-                !g_zero,
-                !r_zero,
+                (!g_zero, !r_zero),
                 &mut best_hist,
                 &mut cand_hist,
-                table,
             );
             best_hist.commit_into(&mut accum_b);
 
@@ -248,50 +259,17 @@ fn estimate_color_subimage_bits(data: &[u32]) -> f64 {
         + population_cost(&b_hist)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn score_red_candidate(
-    argb: &[u32],
-    width: usize,
-    xs: std::ops::Range<usize>,
-    ys: std::ops::Range<usize>,
-    accum_r: &[u32; 256],
-    g2r: i8,
-    left_g2r: Option<i8>,
-    top_g2r: Option<i8>,
-    hist: &mut SparseHist,
-    table: &[f64; SLOG2_TABLE_SIZE],
-) -> f64 {
-    hist.clear();
-    for y in ys {
-        let row = &argb[y * width + xs.start..y * width + xs.end];
-        for &p in row {
-            let r_new = argb_red(p).wrapping_sub(color_transform_delta(g2r, argb_green(p) as i8));
-            hist.add(r_new);
-        }
-    }
-    let mut gain = hist.combined_entropy_gain(accum_r, table);
-    if g2r == 0 || left_g2r == Some(g2r) || top_g2r == Some(g2r) {
-        gain += MULTIPLIER_COHERENCE_BONUS_BITS;
-    }
-    gain
-}
-
 /// Computes analytical ordinary-least-squares initial multiplier estimates `(g2r, g2b, r2b)`
 /// in a single linear pass over the tile's signed residuals.
-fn estimate_tile_multipliers_ols(
-    argb: &[u32],
-    width: usize,
-    xs: std::ops::Range<usize>,
-    ys: std::ops::Range<usize>,
-) -> (i8, i8, i8) {
+fn estimate_tile_multipliers_ols(view: ImageView<'_>, tile: TileRect) -> (i8, i8, i8) {
     let mut sum_gg = 0i64;
     let mut sum_rr = 0i64;
     let mut sum_gr = 0i64;
     let mut sum_gb = 0i64;
     let mut sum_rb = 0i64;
 
-    for y in ys {
-        let row = &argb[y * width + xs.start..y * width + xs.end];
+    for y in tile.y_start..tile.y_end {
+        let row = &view.argb[y * view.width + tile.x_start..y * view.width + tile.x_end];
         for &p in row {
             let g = i64::from(argb_green(p) as i8);
             let r = i64::from(argb_red(p) as i8);
@@ -331,251 +309,179 @@ fn estimate_tile_multipliers_ols(
     (g2r, g2b, r2b)
 }
 
-/// Searches `green_to_red` for one tile, leaving the winning residual histogram in `best_hist`
-/// so the caller commits directly into `accum_r` without rescanning the tile.
-#[allow(clippy::too_many_arguments)]
-fn search_green_to_red(
-    argb: &[u32],
-    width: usize,
-    xs: std::ops::Range<usize>,
-    ys: std::ops::Range<usize>,
-    accum_r: &[u32; 256],
-    ols_g2r: i8,
-    left_g2r: Option<i8>,
-    top_g2r: Option<i8>,
-    best_hist: &mut SparseHist,
-    cand_hist: &mut SparseHist,
-    table: &[f64; SLOG2_TABLE_SIZE],
-) -> i8 {
-    let mut best_m = 0i8;
-    let mut best_gain = score_red_candidate(
-        argb,
-        width,
-        xs.clone(),
-        ys.clone(),
-        accum_r,
-        0,
-        left_g2r,
-        top_g2r,
-        best_hist,
-        table,
-    );
-
-    // Seed with OLS estimate + neighbor hints.
-    for hint in [Some(ols_g2r), left_g2r, top_g2r].into_iter().flatten() {
-        if hint != best_m {
-            let g = score_red_candidate(
-                argb,
-                width,
-                xs.clone(),
-                ys.clone(),
-                accum_r,
-                hint,
-                left_g2r,
-                top_g2r,
-                cand_hist,
-                table,
-            );
-            if g > best_gain {
-                best_gain = g;
-                best_m = hint;
-                std::mem::swap(best_hist, cand_hist);
-            }
-        }
-    }
-
-    // Local binary-halving entropy refinement around the best seed.
-    for step in [8i16, 4, 2, 1] {
-        let center = i16::from(best_m);
-        for delta in [-step, step] {
-            let cand = (center + delta).clamp(-128, 127) as i8;
-            if cand == best_m {
-                continue;
-            }
-            let g = score_red_candidate(
-                argb,
-                width,
-                xs.clone(),
-                ys.clone(),
-                accum_r,
-                cand,
-                left_g2r,
-                top_g2r,
-                cand_hist,
-                table,
-            );
-            if g > best_gain {
-                best_gain = g;
-                best_m = cand;
-                std::mem::swap(best_hist, cand_hist);
-            }
-        }
-    }
-
-    best_m
+struct RedTileCtx<'a> {
+    view: ImageView<'a>,
+    tile: TileRect,
+    accum_r: &'a [u32; 256],
+    neighbors: NeighborMultipliers<i8>,
+    table: &'a [f64; SLOG2_TABLE_SIZE],
 }
 
-#[allow(clippy::too_many_arguments)]
-fn score_blue_candidate(
-    argb: &[u32],
-    width: usize,
-    xs: std::ops::Range<usize>,
-    ys: std::ops::Range<usize>,
-    accum_b: &[u32; 256],
-    g2b: i8,
-    r2b: i8,
-    left_m: Option<(i8, i8)>,
-    top_m: Option<(i8, i8)>,
-    hist: &mut SparseHist,
-    table: &[f64; SLOG2_TABLE_SIZE],
-) -> f64 {
-    hist.clear();
-    for y in ys {
-        let row = &argb[y * width + xs.start..y * width + xs.end];
-        for &p in row {
-            let b_new = argb_blue(p)
-                .wrapping_sub(color_transform_delta(g2b, argb_green(p) as i8))
-                .wrapping_sub(color_transform_delta(r2b, argb_red(p) as i8));
-            hist.add(b_new);
-        }
-    }
-    let mut gain = hist.combined_entropy_gain(accum_b, table);
-    if g2b == 0 || left_m.map(|v| v.0) == Some(g2b) || top_m.map(|v| v.0) == Some(g2b) {
-        gain += MULTIPLIER_COHERENCE_BONUS_BITS;
-    }
-    if r2b == 0 || left_m.map(|v| v.1) == Some(r2b) || top_m.map(|v| v.1) == Some(r2b) {
-        gain += MULTIPLIER_COHERENCE_BONUS_BITS;
-    }
-    gain
-}
-
-/// Searches `(green_to_blue, red_to_blue)` for one tile, leaving the winning residual histogram
-/// in `best_hist` for direct commit into `accum_b` without rescanning the tile.
-#[allow(clippy::too_many_arguments)]
-fn search_blue_multipliers(
-    argb: &[u32],
-    width: usize,
-    xs: std::ops::Range<usize>,
-    ys: std::ops::Range<usize>,
-    accum_b: &[u32; 256],
-    ols_pair: (i8, i8),
-    left_m: Option<(i8, i8)>,
-    top_m: Option<(i8, i8)>,
-    search_g: bool,
-    search_r: bool,
-    best_hist: &mut SparseHist,
-    cand_hist: &mut SparseHist,
-    table: &[f64; SLOG2_TABLE_SIZE],
-) -> (i8, i8) {
-    let mut best_g2b = 0i8;
-    let mut best_r2b = 0i8;
-    let mut best_gain = score_blue_candidate(
-        argb,
-        width,
-        xs.clone(),
-        ys.clone(),
-        accum_b,
-        0,
-        0,
-        left_m,
-        top_m,
-        best_hist,
-        table,
-    );
-
-    let mask_pair = |(g, r): (i8, i8)| (if search_g { g } else { 0 }, if search_r { r } else { 0 });
-
-    // Seed with 2x2 OLS estimate, single-axis OLS projections, and neighbor tile pairs.
-    let seeds = [
-        Some(mask_pair(ols_pair)),
-        search_g.then_some((ols_pair.0, 0)),
-        search_r.then_some((0, ols_pair.1)),
-        left_m.map(mask_pair),
-        top_m.map(mask_pair),
-    ];
-    for (hg, hr) in seeds.into_iter().flatten() {
-        if (hg, hr) != (best_g2b, best_r2b) {
-            let g = score_blue_candidate(
-                argb,
-                width,
-                xs.clone(),
-                ys.clone(),
-                accum_b,
-                hg,
-                hr,
-                left_m,
-                top_m,
-                cand_hist,
-                table,
-            );
-            if g > best_gain {
-                best_gain = g;
-                best_g2b = hg;
-                best_r2b = hr;
-                std::mem::swap(best_hist, cand_hist);
+impl RedTileCtx<'_> {
+    fn score(&self, g2r: i8, hist: &mut SparseHist) -> f64 {
+        hist.clear();
+        for y in self.tile.y_start..self.tile.y_end {
+            let row = &self.view.argb
+                [y * self.view.width + self.tile.x_start..y * self.view.width + self.tile.x_end];
+            for &p in row {
+                let r_new =
+                    argb_red(p).wrapping_sub(color_transform_delta(g2r, argb_green(p) as i8));
+                hist.add(r_new);
             }
         }
+        let mut gain = hist.combined_entropy_gain(self.accum_r, self.table);
+        if g2r == 0 || self.neighbors.left == Some(g2r) || self.neighbors.top == Some(g2r) {
+            gain += MULTIPLIER_COHERENCE_BONUS_BITS;
+        }
+        gain
     }
 
-    // Joint coordinate refinement around the best seed down to exact 1-step precision.
-    for step in [8i16, 4, 2, 1] {
-        if search_g {
-            let c_g = i16::from(best_g2b);
-            for delta in [-step, step] {
-                let cand = (c_g + delta).clamp(-128, 127) as i8;
-                if cand == best_g2b {
-                    continue;
-                }
-                let g = score_blue_candidate(
-                    argb,
-                    width,
-                    xs.clone(),
-                    ys.clone(),
-                    accum_b,
-                    cand,
-                    best_r2b,
-                    left_m,
-                    top_m,
-                    cand_hist,
-                    table,
-                );
+    /// Searches `green_to_red` for one tile, leaving the winning residual histogram in `best_hist`.
+    fn search(&self, ols_g2r: i8, best_hist: &mut SparseHist, cand_hist: &mut SparseHist) -> i8 {
+        let mut best_m = 0i8;
+        let mut best_gain = self.score(0, best_hist);
+
+        for hint in [Some(ols_g2r), self.neighbors.left, self.neighbors.top]
+            .into_iter()
+            .flatten()
+        {
+            if hint != best_m {
+                let g = self.score(hint, cand_hist);
                 if g > best_gain {
                     best_gain = g;
-                    best_g2b = cand;
+                    best_m = hint;
                     std::mem::swap(best_hist, cand_hist);
                 }
             }
         }
-        if search_r {
-            let c_r = i16::from(best_r2b);
+
+        for step in [8i16, 4, 2, 1] {
+            let center = i16::from(best_m);
             for delta in [-step, step] {
-                let cand = (c_r + delta).clamp(-128, 127) as i8;
-                if cand == best_r2b {
+                let cand = (center + delta).clamp(-128, 127) as i8;
+                if cand == best_m {
                     continue;
                 }
-                let g = score_blue_candidate(
-                    argb,
-                    width,
-                    xs.clone(),
-                    ys.clone(),
-                    accum_b,
-                    best_g2b,
-                    cand,
-                    left_m,
-                    top_m,
-                    cand_hist,
-                    table,
-                );
+                let g = self.score(cand, cand_hist);
                 if g > best_gain {
                     best_gain = g;
-                    best_r2b = cand;
+                    best_m = cand;
                     std::mem::swap(best_hist, cand_hist);
                 }
             }
         }
+
+        best_m
+    }
+}
+
+struct BlueTileCtx<'a> {
+    view: ImageView<'a>,
+    tile: TileRect,
+    accum_b: &'a [u32; 256],
+    neighbors: NeighborMultipliers<(i8, i8)>,
+    table: &'a [f64; SLOG2_TABLE_SIZE],
+}
+
+impl BlueTileCtx<'_> {
+    fn score(&self, g2b: i8, r2b: i8, hist: &mut SparseHist) -> f64 {
+        hist.clear();
+        for y in self.tile.y_start..self.tile.y_end {
+            let row = &self.view.argb
+                [y * self.view.width + self.tile.x_start..y * self.view.width + self.tile.x_end];
+            for &p in row {
+                let b_new = argb_blue(p)
+                    .wrapping_sub(color_transform_delta(g2b, argb_green(p) as i8))
+                    .wrapping_sub(color_transform_delta(r2b, argb_red(p) as i8));
+                hist.add(b_new);
+            }
+        }
+        let mut gain = hist.combined_entropy_gain(self.accum_b, self.table);
+        if g2b == 0
+            || self.neighbors.left.map(|v| v.0) == Some(g2b)
+            || self.neighbors.top.map(|v| v.0) == Some(g2b)
+        {
+            gain += MULTIPLIER_COHERENCE_BONUS_BITS;
+        }
+        if r2b == 0
+            || self.neighbors.left.map(|v| v.1) == Some(r2b)
+            || self.neighbors.top.map(|v| v.1) == Some(r2b)
+        {
+            gain += MULTIPLIER_COHERENCE_BONUS_BITS;
+        }
+        gain
     }
 
-    (best_g2b, best_r2b)
+    /// Searches `(green_to_blue, red_to_blue)` for one tile, leaving the winning residual histogram
+    /// in `best_hist`.
+    fn search(
+        &self,
+        ols_pair: (i8, i8),
+        (search_g, search_r): (bool, bool),
+        best_hist: &mut SparseHist,
+        cand_hist: &mut SparseHist,
+    ) -> (i8, i8) {
+        let mut best_g2b = 0i8;
+        let mut best_r2b = 0i8;
+        let mut best_gain = self.score(0, 0, best_hist);
+
+        let mask_pair =
+            |(g, r): (i8, i8)| (if search_g { g } else { 0 }, if search_r { r } else { 0 });
+
+        let seeds = [
+            Some(mask_pair(ols_pair)),
+            search_g.then_some((ols_pair.0, 0)),
+            search_r.then_some((0, ols_pair.1)),
+            self.neighbors.left.map(mask_pair),
+            self.neighbors.top.map(mask_pair),
+        ];
+        for (hg, hr) in seeds.into_iter().flatten() {
+            if (hg, hr) != (best_g2b, best_r2b) {
+                let g = self.score(hg, hr, cand_hist);
+                if g > best_gain {
+                    best_gain = g;
+                    best_g2b = hg;
+                    best_r2b = hr;
+                    std::mem::swap(best_hist, cand_hist);
+                }
+            }
+        }
+
+        for step in [8i16, 4, 2, 1] {
+            if search_g {
+                let c_g = i16::from(best_g2b);
+                for delta in [-step, step] {
+                    let cand = (c_g + delta).clamp(-128, 127) as i8;
+                    if cand == best_g2b {
+                        continue;
+                    }
+                    let g = self.score(cand, best_r2b, cand_hist);
+                    if g > best_gain {
+                        best_gain = g;
+                        best_g2b = cand;
+                        std::mem::swap(best_hist, cand_hist);
+                    }
+                }
+            }
+            if search_r {
+                let c_r = i16::from(best_r2b);
+                for delta in [-step, step] {
+                    let cand = (c_r + delta).clamp(-128, 127) as i8;
+                    if cand == best_r2b {
+                        continue;
+                    }
+                    let g = self.score(best_g2b, cand, cand_hist);
+                    if g > best_gain {
+                        best_gain = g;
+                        best_r2b = cand;
+                        std::mem::swap(best_hist, cand_hist);
+                    }
+                }
+            }
+        }
+
+        (best_g2b, best_r2b)
+    }
 }
 
 #[cfg(test)]
@@ -650,7 +556,7 @@ mod tests {
             .collect();
 
         let hists = ChannelHistograms::from_argb(&orig, true, false);
-        let plan = select_cross_color_multipliers(&orig, width, height, &hists)
+        let plan = select_cross_color_multipliers(ImageView::new(&orig, width, height), &hists)
             .expect("strongly correlated channels must trigger cross-color transform");
         assert!(
             plan.data.iter().all(|&p| argb_alpha(p) == 255),
@@ -684,7 +590,9 @@ mod tests {
             .collect();
 
         let hists = ChannelHistograms::from_argb(&orig, true, false);
-        assert!(select_cross_color_multipliers(&orig, width, height, &hists).is_none());
+        assert!(
+            select_cross_color_multipliers(ImageView::new(&orig, width, height), &hists).is_none()
+        );
 
         // Grayscale stored in Rgb8 after SubtractGreen has R == 0 and B == 0 -> O(1) early bailout.
         let gray_in_rgb: Vec<u32> = (0..width * height)
@@ -692,14 +600,18 @@ mod tests {
             .collect();
         let gray_hists = ChannelHistograms::from_argb(&gray_in_rgb, true, false);
         assert!(gray_hists.rb_bits() <= MIN_CROSS_COLOR_BASELINE_RB_BITS);
-        assert!(select_cross_color_multipliers(&gray_in_rgb, width, height, &gray_hists).is_none());
+        assert!(select_cross_color_multipliers(
+            ImageView::new(&gray_in_rgb, width, height),
+            &gray_hists
+        )
+        .is_none());
     }
 
     #[test]
     fn cross_color_triggers_on_nonzero_constant_green_multi_tile_offsets() {
         // Constant non-zero G = 32 across 4 distinct 32x32 tiles with different Blue offsets
         // (and R = 0): `color_transform_delta(m, 32) == m`, so Cross-Color collapses all 4 tiles'
-        // Blue values to 0 despite G being constant!
+        // Blue values to 0 despite G being constant.
         let width = 64usize;
         let height = 64usize;
         let tile_blue = [0u8, 40, 80, 120];
@@ -713,7 +625,7 @@ mod tests {
         let hists = ChannelHistograms::from_argb(&orig, true, false);
         assert!(!hists.is_all_zero(0));
         assert!(hists.is_all_zero(1));
-        let plan = select_cross_color_multipliers(&orig, width, height, &hists)
+        let plan = select_cross_color_multipliers(ImageView::new(&orig, width, height), &hists)
             .expect("nonzero constant G must still enable per-tile Blue offsets");
 
         let mut work = orig.clone();

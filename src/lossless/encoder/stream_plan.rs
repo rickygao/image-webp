@@ -1,7 +1,9 @@
 //! VP8L 5-channel histograms, adaptive Color Cache selection, and stream-plan evaluation.
 
 use std::convert::Infallible;
+use std::io::{self, Write};
 
+use super::bit_writer::BitWriter;
 use super::color_cache::{ColorCache, MAX_COLOR_CACHE_BITS};
 use super::config::EncodeConfig;
 use super::cost::{extra_bits_cost, population_cost, prefix_encode};
@@ -12,7 +14,8 @@ use super::lz77::{
     MAX_SPECULATIVE_TOKENS, NUM_DISTANCE_CODES, NUM_GREEN_AND_LENGTH_CODES,
 };
 use super::meta_huffman::{build_meta_huffman_plan, MetaHuffmanPlan};
-use super::optimal_dp::{optimal_dp_parse_into, CostModel};
+use super::optimal_dp::{optimal_dp_parse_into, CostModel, DpConfig};
+use super::ImageView;
 
 /// A concrete stream token yielded during histogram accumulation or bitstream emission.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -54,6 +57,15 @@ impl HuffmanTreeGroup {
             && self.red.is_single_literal()
             && self.blue.is_single_literal()
             && self.alpha.is_single_literal()
+    }
+
+    /// Writes all 5 prefix-code headers in RFC 9649 order (`green, red, blue, alpha, dist`).
+    pub(crate) fn write_headers<W: Write>(&self, w: &mut BitWriter<W>) -> io::Result<()> {
+        self.green.write_header(w)?;
+        self.red.write_header(w)?;
+        self.blue.write_header(w)?;
+        self.alpha.write_header(w)?;
+        self.dist.write_header(w)
     }
 }
 
@@ -103,7 +115,7 @@ impl HistogramSet {
 
     /// Accumulates one emitted token into the 5 histograms.
     #[inline]
-    pub(crate) fn add_emitted(&mut self, token: EmittedToken, xsize: usize) {
+    pub(crate) fn add_emitted(&mut self, token: EmittedToken, width: usize) {
         match token {
             EmittedToken::Literal(argb) => self.add_literal(argb),
             EmittedToken::CacheIdx(idx) => {
@@ -112,7 +124,7 @@ impl HistogramSet {
             EmittedToken::Copy { len, dist } => {
                 let (len_code, _, _) = prefix_encode(u32::from(len));
                 self.green[256 + usize::from(len_code)] += 1;
-                let plane_code = distance_to_plane_code(xsize, dist as usize);
+                let plane_code = distance_to_plane_code(width, dist as usize);
                 let (dist_code, _, _) = prefix_encode(plane_code);
                 self.dist[usize::from(dist_code)] += 1;
             }
@@ -175,7 +187,7 @@ pub(crate) fn stream_tokens_with_cache<E, F>(
     argb: &[u32],
     tokens: &TokenSource,
     cache_bits: u8,
-    xsize: usize,
+    width: usize,
     cache: Option<&mut ColorCache>,
     mut emit: F,
 ) -> Result<(), E>
@@ -222,7 +234,7 @@ where
         }
         RefToken::Copy { len: 1, dist } => {
             let pixel = argb[pos];
-            let pc = distance_to_plane_code(xsize, dist as usize);
+            let pc = distance_to_plane_code(width, dist as usize);
             if pc > 4 {
                 if let Some(idx) = cache.lookup_or_insert(pixel) {
                     emit(EmittedToken::CacheIdx(idx))?;
@@ -240,18 +252,7 @@ where
             let len_usize = usize::from(len);
             let dist_usize = dist as usize;
             emit(EmittedToken::Copy { len, dist })?;
-            // Overlapping copies (`len >= dist`) repeat `argb[pos - dist .. pos]`, which was
-            // already inserted in raster order immediately prior to `pos`. Full periods are
-            // idempotent on the cache state; only the trailing `rem = len % dist` pixels can
-            // update any slot.
-            if len_usize >= dist_usize {
-                let rem = len_usize % dist_usize;
-                if rem > 0 {
-                    cache.insert_slice(&argb[pos + len_usize - rem..pos + len_usize]);
-                }
-            } else {
-                cache.insert_slice(&argb[pos..pos + len_usize]);
-            }
+            cache.insert_copy(argb, pos, len_usize, dist_usize);
             pos += len_usize;
             Ok(())
         }
@@ -269,7 +270,7 @@ struct ShortlistSlot {
 struct CacheProbeState<'a> {
     argb: &'a [u32],
     tokens: &'a TokenSource,
-    xsize: usize,
+    width: usize,
     effective_max_bits: u8,
     base_est: f64,
     long_copy_hist: &'a HistogramSet,
@@ -289,25 +290,25 @@ impl<'a> CacheProbeState<'a> {
         self.hist
             .copy_base_with_cache_bits(self.long_copy_hist, bits);
 
-        let xsize = self.xsize;
+        let width = self.width;
         let hist = &mut self.hist;
         let mut hits = 0u32;
         let Ok(()) = stream_tokens_with_cache::<Infallible, _>(
             self.argb,
             self.tokens,
             bits,
-            xsize,
+            width,
             Some(&mut self.cache),
             |tok| {
                 match tok {
                     EmittedToken::Copy { len, .. } if len >= 2 => {}
                     EmittedToken::Copy { len: 1, dist }
-                        if distance_to_plane_code(xsize, dist as usize) <= 4 => {}
+                        if distance_to_plane_code(width, dist as usize) <= 4 => {}
                     EmittedToken::CacheIdx(idx) => {
                         hits += 1;
                         hist.green[NUM_GREEN_AND_LENGTH_CODES + usize::from(idx)] += 1;
                     }
-                    other => hist.add_emitted(other, xsize),
+                    other => hist.add_emitted(other, width),
                 }
                 Ok(())
             },
@@ -344,7 +345,7 @@ impl<'a> CacheProbeState<'a> {
 pub(crate) fn choose_best_color_cache(
     argb: &[u32],
     tokens: &TokenSource,
-    xsize: usize,
+    width: usize,
     max_cache_bits: u8,
 ) -> (u8, HuffmanTreeGroup, u64) {
     let max_bits = max_cache_bits.min(MAX_COLOR_CACHE_BITS);
@@ -366,9 +367,9 @@ pub(crate) fn choose_best_color_cache(
             }
             RefToken::Copy { len: 1, dist } => {
                 let emitted = EmittedToken::Copy { len: 1, dist };
-                base_hist.add_emitted(emitted, xsize);
-                if distance_to_plane_code(xsize, dist as usize) <= 4 {
-                    long_copy_hist.add_emitted(emitted, xsize);
+                base_hist.add_emitted(emitted, width);
+                if distance_to_plane_code(width, dist as usize) <= 4 {
+                    long_copy_hist.add_emitted(emitted, width);
                 } else {
                     single_pixel_tokens += 1;
                 }
@@ -376,8 +377,8 @@ pub(crate) fn choose_best_color_cache(
             }
             RefToken::Copy { len, dist } => {
                 let emitted = EmittedToken::Copy { len, dist };
-                base_hist.add_emitted(emitted, xsize);
-                long_copy_hist.add_emitted(emitted, xsize);
+                base_hist.add_emitted(emitted, width);
+                long_copy_hist.add_emitted(emitted, width);
                 pos += usize::from(len);
             }
         }
@@ -404,7 +405,7 @@ pub(crate) fn choose_best_color_cache(
     let mut state = CacheProbeState {
         argb,
         tokens,
-        xsize,
+        width,
         effective_max_bits,
         base_est,
         long_copy_hist: &long_copy_hist,
@@ -542,15 +543,12 @@ impl BestStreamPlan {
     }
 }
 
-/// Attempts Meta-Huffman spatial clustering on `(argb, tokens)`, probing compact cache widths
+/// Attempts Meta-Huffman spatial clustering on `(view, tokens)`, probing compact cache widths
 /// (`0` / `5`) when the single-tree winner used a large color cache (`> 7` bits) so per-group
 /// cache alphabets do not bloat Meta-Huffman headers.
-#[allow(clippy::too_many_arguments)]
 fn try_meta_huffman(
-    argb: &[u32],
+    view: ImageView<'_>,
     tokens: &TokenSource,
-    width: usize,
-    height: usize,
     single_cb: u8,
     single_trees: Box<HuffmanTreeGroup>,
     single_exact_bits: u64,
@@ -565,7 +563,7 @@ fn try_meta_huffman(
     }
 
     if let Some((meta_plan, meta_exact_bits)) =
-        build_meta_huffman_plan(argb, tokens, width, height, single_cb, win_bits, config)
+        build_meta_huffman_plan(view, tokens, single_cb, win_bits, config)
     {
         win_cb = single_cb;
         win_coding = EntropyCoding::Meta(meta_plan);
@@ -583,7 +581,7 @@ fn try_meta_huffman(
                 continue;
             }
             if let Some((meta_plan, meta_exact_bits)) =
-                build_meta_huffman_plan(argb, tokens, width, height, cb, win_bits, config)
+                build_meta_huffman_plan(view, tokens, cb, win_bits, config)
             {
                 win_cb = cb;
                 win_coding = EntropyCoding::Meta(meta_plan);
@@ -598,10 +596,8 @@ fn try_meta_huffman(
 /// Evaluates `tokens` at a fixed `cache_bits` (1 histogram pass + optional Meta-Huffman), avoiding
 /// redundant multi-width cache probing after a 1-pass DP optimized specifically for `cache_bits`.
 fn evaluate_tokens_at_fixed_cache(
-    argb: &[u32],
+    view: ImageView<'_>,
     tokens: &TokenSource,
-    width: usize,
-    height: usize,
     is_argb_img: bool,
     cache_bits: u8,
     config: EncodeConfig,
@@ -609,13 +605,13 @@ fn evaluate_tokens_at_fixed_cache(
     let mut hist = HistogramSet::new(cache_bits);
     let mut cache = (cache_bits > 0).then(|| ColorCache::new(cache_bits));
     let Ok(()) = stream_tokens_with_cache::<Infallible, _>(
-        argb,
+        view.argb,
         tokens,
         cache_bits,
-        width,
+        view.width,
         cache.as_mut(),
         |tok| {
-            hist.add_emitted(tok, width);
+            hist.add_emitted(tok, view.width);
             Ok(())
         },
     );
@@ -623,15 +619,9 @@ fn evaluate_tokens_at_fixed_cache(
     let single_exact_bits = base_bits + 1 + u64::from(is_argb_img);
 
     if is_argb_img && config.use_meta_huffman {
-        if let Some((meta_plan, meta_exact_bits)) = build_meta_huffman_plan(
-            argb,
-            tokens,
-            width,
-            height,
-            cache_bits,
-            single_exact_bits,
-            config,
-        ) {
+        if let Some((meta_plan, meta_exact_bits)) =
+            build_meta_huffman_plan(view, tokens, cache_bits, single_exact_bits, config)
+        {
             return (cache_bits, EntropyCoding::Meta(meta_plan), meta_exact_bits);
         }
     }
@@ -659,10 +649,8 @@ pub(crate) fn evaluate_tokens_with_entropy(
 
     if is_argb_img {
         try_meta_huffman(
-            argb,
+            ImageView::new(argb, width, height),
             tokens,
-            width,
-            height,
             best_cb,
             Box::new(single_trees),
             single_exact_bits,
@@ -681,18 +669,18 @@ pub(crate) fn evaluate_tokens_with_entropy(
 /// deriving its cache cap and LZ77 budget strictly from `parent_config`.
 pub(crate) fn select_subimage_stream_plan(
     argb: &[u32],
-    xsize: usize,
+    width: usize,
     local_cache_cap: u8,
     parent_config: EncodeConfig,
 ) -> BestStreamPlan {
-    let height = argb.len().checked_div(xsize).unwrap_or(0);
+    let height = argb.len().checked_div(width).unwrap_or(0);
     let mut cfg = parent_config;
     cfg.max_cache_bits = local_cache_cap.min(parent_config.max_cache_bits);
     cfg.use_meta_huffman = false;
     cfg.use_box_lz77 = false;
     cfg.dp_iterations = 0;
     cfg.dp_chain_depth = 0;
-    select_stream_plan_with_config(argb, xsize, height, false, cfg)
+    select_stream_plan_with_config(argb, width, height, false, cfg)
 }
 
 /// Stage 1: evaluates zero-allocation RLE, Standard lazy LZ77, and zero-hash-chain 32-offset Box
@@ -799,10 +787,8 @@ pub(crate) fn apply_meta_huffman(
     }
     if let EntropyCoding::Single(trees) = plan.coding {
         let (cb, coding, bits) = try_meta_huffman(
-            argb,
+            ImageView::new(argb, width, height),
             &plan.tokens,
-            width,
-            height,
             plan.cache_bits,
             trees,
             plan.exact_stream_bits,
@@ -834,6 +820,7 @@ pub(crate) fn apply_optimal_dp(
         return plan;
     }
 
+    let view = ImageView::new(argb, width, height);
     let use_box_dp = is_argb_img && plan.box_preferred;
     let mut chain_opt = if use_box_dp {
         None
@@ -850,17 +837,14 @@ pub(crate) fn apply_optimal_dp(
 
     for iter in 0..config.dp_iterations {
         let cost_model = CostModel::from_coding(&plan.coding, plan.cache_bits);
-        if !optimal_dp_parse_into(
-            argb,
-            width,
-            use_box_dp,
-            plan.cache_bits,
-            &cost_model,
-            config.dp_chain_depth,
-            hard_token_cap,
-            chain_opt.as_mut(),
-            &mut scratch_refs,
-        ) {
+        let dp_cfg = DpConfig {
+            box_only: use_box_dp,
+            cache_bits: plan.cache_bits,
+            cost_model: &cost_model,
+            max_chain: config.dp_chain_depth,
+            max_tokens: hard_token_cap,
+        };
+        if !optimal_dp_parse_into(view, dp_cfg, chain_opt.as_mut(), &mut scratch_refs) {
             break;
         }
         if plan.tokens.eq_refs(argb, &scratch_refs) {
@@ -870,15 +854,7 @@ pub(crate) fn apply_optimal_dp(
         let (new_cb, new_coding, new_bits) = if recheck_cache && iter == 0 {
             evaluate_tokens_with_entropy(argb, &cand_tokens, width, height, is_argb_img, config)
         } else {
-            evaluate_tokens_at_fixed_cache(
-                argb,
-                &cand_tokens,
-                width,
-                height,
-                is_argb_img,
-                plan.cache_bits,
-                config,
-            )
+            evaluate_tokens_at_fixed_cache(view, &cand_tokens, is_argb_img, plan.cache_bits, config)
         };
         if new_bits < plan.exact_stream_bits {
             plan.exact_stream_bits = new_bits;
@@ -927,17 +903,17 @@ pub(crate) fn select_stream_plan_with_config(
 #[cfg(test)]
 pub(crate) fn select_best_stream_plan(
     argb: &[u32],
-    xsize: usize,
+    width: usize,
     is_argb_img: bool,
     max_cache_bits: u8,
 ) -> BestStreamPlan {
-    let height = argb.len().checked_div(xsize).unwrap_or(0);
+    let height = argb.len().checked_div(width).unwrap_or(0);
     let mut cfg = EncodeConfig::balanced();
     cfg.max_cache_bits = max_cache_bits;
     cfg.use_meta_huffman = false;
     cfg.dp_iterations = 0;
     cfg.lz77_chain_depth = super::lz77::STANDARD_MAX_CHAIN;
-    select_stream_plan_with_config(argb, xsize, height, is_argb_img, cfg)
+    select_stream_plan_with_config(argb, width, height, is_argb_img, cfg)
 }
 
 #[cfg(test)]
@@ -951,7 +927,7 @@ mod tests {
         argb: &[u32],
         tokens: &TokenSource,
         cache_bits: u8,
-        xsize: usize,
+        width: usize,
     ) -> (Vec<u32>, Vec<EmittedToken>) {
         let mut emitted = Vec::new();
         let mut enc_cache = (cache_bits > 0).then(|| ColorCache::new(cache_bits));
@@ -959,7 +935,7 @@ mod tests {
             argb,
             tokens,
             cache_bits,
-            xsize,
+            width,
             enc_cache.as_mut(),
             |tok| {
                 emitted.push(tok);

@@ -394,48 +394,45 @@ pub(crate) fn build_huffman_lengths(
                 n += 1;
             }
         }
-        if n <= 1 {
-            return n;
-        }
-        if n == 2 {
-            lengths[usize::from(leaves[0].1)] = 1;
-            lengths[usize::from(leaves[1].1)] = 1;
-            return 2;
-        }
-        assert!(
-            n <= (1usize << max_bits),
-            "alphabet has {n} active symbols, exceeding 2^{max_bits}"
-        );
-        let active = &mut leaves[..n];
-        active.sort_unstable();
-
         let mut internals = [(0u64, 0usize, 0usize); CODE_LENGTH_CODES - 1];
         let mut depths = [0u16; 2 * CODE_LENGTH_CODES - 1];
-        let max_depth = build_unconstrained_depths_into(
+        let active = &mut leaves[..n];
+        assign_lengths_from_leaves(
+            frequencies,
             active,
-            &mut internals[..n - 1],
-            &mut depths[..2 * n - 1],
-        );
-        if max_depth <= u16::from(max_bits) {
-            for (idx, &(_, sym)) in active.iter().enumerate() {
-                lengths[usize::from(sym)] = depths[idx] as u8;
-            }
-        } else if max_bits <= MAX_CODE_LENGTH_BITS {
-            package_merge_small(active, max_bits, lengths);
-        } else {
-            package_merge(active, max_bits, lengths);
-        }
-
-        debug_assert_kraft_valid(frequencies, lengths, max_bits);
-        return n;
+            max_bits,
+            &mut internals[..n.saturating_sub(1)],
+            &mut depths[..(2 * n).saturating_sub(1)],
+            lengths,
+        )
+    } else {
+        let mut leaves: Vec<(u64, u16)> = frequencies
+            .iter()
+            .enumerate()
+            .filter_map(|(sym, &freq)| (freq > 0).then_some((u64::from(freq), sym as u16)))
+            .collect();
+        let n = leaves.len();
+        let mut internals = vec![(0u64, 0usize, 0usize); n.saturating_sub(1)];
+        let mut depths = vec![0u16; (2 * n).saturating_sub(1)];
+        assign_lengths_from_leaves(
+            frequencies,
+            &mut leaves,
+            max_bits,
+            &mut internals,
+            &mut depths,
+            lengths,
+        )
     }
+}
 
-    let mut leaves: Vec<(u64, u16)> = frequencies
-        .iter()
-        .enumerate()
-        .filter_map(|(sym, &freq)| (freq > 0).then_some((u64::from(freq), sym as u16)))
-        .collect();
-
+fn assign_lengths_from_leaves(
+    frequencies: &[u32],
+    leaves: &mut [(u64, u16)],
+    max_bits: u8,
+    internals: &mut [(u64, usize, usize)],
+    depths: &mut [u16],
+    lengths: &mut [u8],
+) -> usize {
     let n = leaves.len();
     if n <= 1 {
         return n;
@@ -451,20 +448,19 @@ pub(crate) fn build_huffman_lengths(
         "alphabet has {n} active symbols, exceeding 2^{max_bits}"
     );
 
-    // Deterministic ascending order by (weight, symbol).
+    // Deterministic ascending order by `(weight, symbol)`.
     leaves.sort_unstable();
 
-    // Fast path: linear-time two-queue unconstrained Huffman. If its maximum depth is within
-    // `max_bits`, it is already globally optimal.
-    let mut internals = vec![(0u64, 0usize, 0usize); n - 1];
-    let mut depths = vec![0u16; 2 * n - 1];
-    let max_depth = build_unconstrained_depths_into(&leaves, &mut internals, &mut depths);
+    // Linear-time unconstrained Huffman is globally optimal whenever its max depth fits `max_bits`.
+    let max_depth = build_unconstrained_depths_into(leaves, internals, depths);
     if max_depth <= u16::from(max_bits) {
         for (idx, &(_, sym)) in leaves.iter().enumerate() {
             lengths[usize::from(sym)] = depths[idx] as u8;
         }
+    } else if n <= CODE_LENGTH_CODES && max_bits <= MAX_CODE_LENGTH_BITS {
+        package_merge_small(leaves, max_bits, lengths);
     } else {
-        package_merge(&leaves, max_bits, lengths);
+        package_merge(leaves, max_bits, lengths);
     }
 
     debug_assert_kraft_valid(frequencies, lengths, max_bits);

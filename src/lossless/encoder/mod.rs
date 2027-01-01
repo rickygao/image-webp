@@ -27,49 +27,101 @@ use stream_plan::{
 };
 use transforms::{select_best_transform_plan, write_transforms, FramePixels};
 
+/// Read-only view of a packed `0xAARRGGBB` pixel raster with validated dimensions.
+#[derive(Copy, Clone)]
+pub(crate) struct ImageView<'a> {
+    pub(crate) argb: &'a [u32],
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+}
+
+impl<'a> ImageView<'a> {
+    #[inline]
+    pub(crate) fn new(argb: &'a [u32], width: usize, height: usize) -> Self {
+        debug_assert_eq!(width * height, argb.len());
+        Self {
+            argb,
+            width,
+            height,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(self) -> usize {
+        self.argb.len()
+    }
+}
+
 /// Lossless VP8L compression preset trading encoding speed for smaller file size.
 #[non_exhaustive]
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub enum LosslessPreset {
-    /// Fastest encoding (~`libwebp -z 0`), using fixed prediction, palette indexing, and RLE.
+    /// Fastest lossless encoding (`libwebp -z 0` equivalent).
+    ///
+    /// Uses fixed prediction, palette indexing, and RLE with minimal CPU cost.
     Fastest,
-    /// Fast encoding (~`libwebp -z 2`) with tiled prediction, palette indexing, and greedy LZ77.
+    /// Fast lossless encoding (`libwebp -z 2` equivalent).
+    ///
+    /// Uses fast tiled prediction, palette indexing, and greedy LZ77 with a bounded color cache.
     Fast,
-    /// Balanced speed and compression (~`libwebp -z 4`), using all 4 transforms and Meta-Huffman.
+    /// Balanced speed and compression (`libwebp -z 4` equivalent).
+    ///
+    /// Uses all four VP8L transforms, adaptive color cache, and Meta-Huffman spatial coding.
     #[default]
     Balanced,
-    /// High compression (~`libwebp -z 6`), adding optimal backward-reference parsing and multi-pipeline search.
+    /// High compression (`libwebp -z 6` equivalent).
+    ///
+    /// Adds optimal backward-reference parsing and multi-pipeline transform search.
     High,
-    /// Maximum compression (~`libwebp -z 9`), using deeper search and iterative optimal parsing.
+    /// Maximum compression (`libwebp -z 9` equivalent).
+    ///
+    /// Uses deeper search budgets and iterative optimal backward-reference parsing.
     Best,
 }
 
-/// Allows fine-tuning encoder parameters.
+/// Encoder configuration options.
 ///
 /// Pass to [`crate::WebPEncoder::set_params()`].
 #[non_exhaustive]
 #[derive(Clone, Debug)]
 pub struct EncoderParams {
-    /// Use a predictor transform. Enabled by default.
+    /// Use a predictor transform in lossless mode.
+    ///
+    /// Defaults to `true`.
     pub use_predictor_transform: bool,
-    /// Use the lossy encoding to encode the image using the VP8 compression format.
+    /// Use lossy VP8 encoding instead of lossless VP8L.
+    ///
+    /// Defaults to `false`.
     pub use_lossy: bool,
-    /// A quality value for the lossy encoding that must be between 0 and 100. Defaults to 95.
+    /// Quality value for lossy VP8 encoding between `0` and `100`.
+    ///
+    /// Defaults to `95`.
     pub lossy_quality: u8,
-    /// Lossless VP8L compression preset. Defaults to [`LosslessPreset::Balanced`].
+    /// Lossless VP8L compression preset.
+    ///
+    /// Defaults to [`LosslessPreset::Balanced`].
     pub lossless_preset: LosslessPreset,
     /// Preserve RGB values of fully transparent (`alpha == 0`) pixels in lossless mode.
     ///
-    /// Defaults to `true`. Setting this to `false` allows zeroing RGB channels of fully
-    /// transparent pixels for better compression.
+    /// Setting this to `false` allows modifying RGB values under fully transparent pixels to
+    /// improve compression while preserving all visible pixels and alpha values bit-exactly.
+    /// Defaults to `true`.
     pub exact: bool,
-    /// Allow the Subtract Green transform in lossless mode. Enabled by default.
+    /// Allow the Subtract Green transform in lossless mode.
+    ///
+    /// Defaults to `true`.
     pub use_subtract_green_transform: bool,
-    /// Allow the Cross-Color transform in lossless mode. Enabled by default.
+    /// Allow the Cross-Color transform in lossless mode.
+    ///
+    /// Defaults to `true`.
     pub use_color_transform: bool,
-    /// Allow the Color Indexing (palette) transform in lossless mode. Enabled by default.
+    /// Allow the Color Indexing (palette) transform in lossless mode.
+    ///
+    /// Defaults to `true`.
     pub use_color_indexing_transform: bool,
-    /// Allow Meta-Huffman spatial entropy clustering in lossless mode. Enabled by default.
+    /// Allow Meta-Huffman spatial entropy clustering in lossless mode.
+    ///
+    /// Defaults to `true`.
     pub use_meta_huffman: bool,
     /// Maximum color cache bit width in lossless mode (`1..=11`; values `> 11` are clamped to `11`).
     ///
@@ -183,11 +235,7 @@ pub(crate) fn write_image_stream_plan<W: Write>(
             if is_argb_img {
                 w.write_bit(false)?;
             }
-            trees.green.write_header(w)?;
-            trees.red.write_header(w)?;
-            trees.blue.write_header(w)?;
-            trees.alpha.write_header(w)?;
-            trees.dist.write_header(w)?;
+            trees.write_headers(w)?;
 
             if plan.cache_bits == 0 && trees.is_uniform_literal() {
                 return Ok(());
@@ -216,11 +264,7 @@ pub(crate) fn write_image_stream_plan<W: Write>(
             )?;
 
             for group in &meta.groups {
-                group.green.write_header(w)?;
-                group.red.write_header(w)?;
-                group.blue.write_header(w)?;
-                group.alpha.write_header(w)?;
-                group.dist.write_header(w)?;
+                group.write_headers(w)?;
             }
 
             let huffman_bits = meta.huffman_bits;
@@ -273,7 +317,7 @@ fn detect_uniform_pixel(data: &[u8], color: ColorType, exact: bool) -> Option<u3
                 .then_some(pack_argb(255, first, first, first))
         }
         ColorType::La8 => {
-            let first = [data[0], data[1]];
+            let first = data.chunks_exact(2).next()?;
             if !exact && first[1] == 0 {
                 data.chunks_exact(2)
                     .all(|p| p[1] == 0)
@@ -285,13 +329,13 @@ fn detect_uniform_pixel(data: &[u8], color: ColorType, exact: bool) -> Option<u3
             }
         }
         ColorType::Rgb8 => {
-            let first = [data[0], data[1], data[2]];
+            let first = data.chunks_exact(3).next()?;
             data.chunks_exact(3)
                 .all(|p| p == first)
                 .then_some(pack_argb(255, first[0], first[1], first[2]))
         }
         ColorType::Rgba8 => {
-            let first = [data[0], data[1], data[2], data[3]];
+            let first = data.chunks_exact(4).next()?;
             if !exact && first[3] == 0 {
                 data.chunks_exact(4)
                     .all(|p| p[3] == 0)
