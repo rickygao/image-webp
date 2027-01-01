@@ -5,10 +5,12 @@ use std::io::{self, Write};
 use crate::ColorType;
 
 use super::bit_writer::BitWriter;
-use super::color_cache::MAX_COLOR_CACHE_BITS;
+use super::config::{CrunchMode, EncodeConfig};
 use super::huffman::HuffmanCode;
 use super::lz77::{argb_alpha, argb_blue, argb_green, argb_red, pack_argb};
-use super::stream_plan::{select_best_stream_plan, BestStreamPlan};
+use super::stream_plan::{
+    select_stream_plan_with_config, select_subimage_stream_plan, BestStreamPlan,
+};
 use super::write_image_stream_plan;
 
 pub(crate) mod color;
@@ -110,6 +112,7 @@ pub(crate) fn apply_subtract_green(argb: &mut [u32]) {
 }
 
 /// A compiled transform sub-image ready for exact bit accounting and recursive emission.
+#[derive(Clone)]
 pub(crate) struct CompiledSubImage {
     pub(crate) width: usize,
     pub(crate) data: Vec<u32>,
@@ -118,12 +121,13 @@ pub(crate) struct CompiledSubImage {
 
 impl CompiledSubImage {
     fn compile(data: Vec<u32>, width: usize, max_cache_bits: u8) -> Self {
-        let plan = select_best_stream_plan(&data, width, false, max_cache_bits);
+        let plan = select_subimage_stream_plan(&data, width, max_cache_bits);
         Self { width, data, plan }
     }
 }
 
 /// Algebraic representation of an applied VP8L forward transform in stream emission order.
+#[derive(Clone)]
 pub(crate) enum AppliedTransform {
     /// Subtract Green transform (type 2; 3 bits, no sub-image).
     SubtractGreen,
@@ -247,14 +251,55 @@ impl TransformedFramePlan {
     }
 }
 
-/// Evaluates the VP8L transform pipelines (Uniform fast path, Color Indexing, and Spatial
-/// SubtractGreen + Predictor + Cross-Color) and returns the exact bit-minimum `TransformedFramePlan`.
+/// Computes exact total frame bits (`transforms + stop bit + main stream`) for a candidate.
+fn exact_frame_bits(transforms: &[AppliedTransform], main_plan: &BestStreamPlan) -> u64 {
+    let transform_bits: u64 = transforms.iter().map(AppliedTransform::exact_bits).sum();
+    transform_bits + 1 + main_plan.exact_stream_bits
+}
+
+/// Updates `best` in place if `(transforms, main_plan)` achieves strictly fewer exact bits,
+/// cloning `pixels` only on improvement so peak memory stays bounded (`<= 2` full-res rasters).
+fn consider_candidate_cloned(
+    best: &mut Option<TransformedFramePlan>,
+    transforms: Vec<AppliedTransform>,
+    width: usize,
+    pixels: &[u32],
+    main_plan: BestStreamPlan,
+) {
+    let bits = exact_frame_bits(&transforms, &main_plan);
+    if best.as_ref().map_or(true, |b| bits < b.total_bits) {
+        *best = Some(TransformedFramePlan {
+            transforms,
+            width,
+            pixels: pixels.to_vec(),
+            main_plan,
+            total_bits: bits,
+        });
+    }
+}
+
+/// Fast screening config used in `MultiConfig` crunch to reject non-competitive no-predictor
+/// candidates (e.g. natural photos) without paying for Meta-Huffman or Optimal DP.
+const fn fast_screen_config(config: EncodeConfig) -> EncodeConfig {
+    let mut c = config;
+    c.use_meta_huffman = false;
+    c.dp_iterations = 0;
+    c.lz77_chain_depth = if config.lz77_chain_depth > 16 {
+        16
+    } else {
+        config.lz77_chain_depth
+    };
+    c
+}
+
+/// Evaluates the VP8L transform pipelines according to `config` and returns the exact bit-minimum
+/// `TransformedFramePlan`.
 pub(crate) fn select_best_transform_plan(
     raw_argb: Vec<u32>,
     width: usize,
     height: usize,
     color: ColorType,
-    use_predictor: bool,
+    config: EncodeConfig,
 ) -> TransformedFramePlan {
     debug_assert_eq!(width * height, raw_argb.len());
 
@@ -272,17 +317,21 @@ pub(crate) fn select_best_transform_plan(
         ColorType::Rgb8 => (true, false),
         ColorType::Rgba8 => (true, true),
     };
+    let is_crunch = config.crunch == CrunchMode::MultiConfig;
 
-    // 1. Check Color Indexing candidacy:
-    // - L8: allow <= 16 unique values (`pack_bits > 0` for 1/2/4-bit monochrome/binary masks;
-    //   exits after 17 distinct levels on grayscale photos in < 1 us).
+    // 1. Check Color Indexing candidacy when enabled:
+    // - L8: allow <= 16 unique values (`pack_bits > 0` for 1/2/4-bit monochrome/binary masks).
     // - La8/Rgb8/Rgba8: allow <= 256 unique colors.
-    let palette_limit = if color == ColorType::L8 {
-        L8_BITPACK_MAX_COLORS
+    let palette_out = if config.use_color_indexing {
+        let palette_limit = if color == ColorType::L8 {
+            L8_BITPACK_MAX_COLORS
+        } else {
+            MAX_PALETTE_SIZE
+        };
+        try_apply_color_indexing(&raw_argb, width, height, palette_limit)
     } else {
-        MAX_PALETTE_SIZE
+        None
     };
-    let palette_out = try_apply_color_indexing(&raw_argb, width, height, palette_limit);
 
     let mut best_plan: Option<TransformedFramePlan> = None;
 
@@ -293,14 +342,14 @@ pub(crate) fn select_best_transform_plan(
         let pal_sub =
             CompiledSubImage::compile(pal.delta_palette, pal_len, PALETTE_SUBIMAGE_CACHE_BITS);
 
-        // Plain Color Indexing (always mandatory for bit-packed `pack_bits > 0`; never run Predictor
-        // on bit-packed multi-pixel bytes).
-        let main_plan = select_best_stream_plan(&pal.pixels, pal_width, true, MAX_COLOR_CACHE_BITS);
+        let main_plan =
+            select_stream_plan_with_config(&pal.pixels, pal_width, height, true, config);
         let plain_bits = pal_sub.plan.exact_stream_bits + 11 + 1 + main_plan.exact_stream_bits;
 
-        // For 8-bit unpacked palettes (`pack_bits == 0`, 17..=256 colors), also evaluate whether
-        // in-place Predictor on the ordered indices improves compression when allowed.
-        let pred_candidate = if pal_pack_bits == 0 && use_predictor && pal.pixels.len() >= 256 {
+        let pred_candidate = if pal_pack_bits == 0
+            && config.use_predictor
+            && pal.pixels.len() >= 256
+        {
             let orig_bits =
                 ChannelHistograms::from_argb(&pal.pixels, false, false).exact_bits(false, false);
             let pred = select_predictor_modes(&pal.pixels, pal_width, height, false, false);
@@ -320,7 +369,7 @@ pub(crate) fn select_best_transform_plan(
                     &pred_sub.data,
                 );
                 let pred_main =
-                    select_best_stream_plan(&pred_pixels, pal_width, true, MAX_COLOR_CACHE_BITS);
+                    select_stream_plan_with_config(&pred_pixels, pal_width, height, true, config);
                 let pred_total_bits = pal_sub.plan.exact_stream_bits
                     + 11
                     + pred_sub.plan.exact_stream_bits
@@ -356,9 +405,10 @@ pub(crate) fn select_best_transform_plan(
             }
         };
 
-        // Fast-accept bit-packed palettes only on large non-degenerate 2D images already achieving
-        // < 1.5 bpp; narrow/small cases (e.g. 1024x1) always compare against Spatial.
-        if pal_pack_bits > 0
+        // In Standard mode, fast-accept bit-packed palettes on large non-degenerate 2D images
+        // already achieving < 1.5 bpp. MultiConfig crunch always lets Spatial/SG-only compete.
+        if !is_crunch
+            && pal_pack_bits > 0
             && width >= 16
             && height >= 16
             && raw_argb.len() >= 4096
@@ -369,26 +419,88 @@ pub(crate) fn select_best_transform_plan(
         best_plan = Some(pal_plan);
     }
 
-    // 2. Build the Spatial pipeline in place consuming `raw_argb` (strictly 1 full-res raster).
+    // 2. Sequential in-place Spatial / Crunch cascade consuming `raw_argb`.
     let mut spatial_pixels = raw_argb;
     let mut spatial_transforms = Vec::with_capacity(3);
 
-    // Subtract Green: zero-cost for L8/La8 (zeros R & B) and strong decorrelator for RGB/RGBA.
-    apply_subtract_green(&mut spatial_pixels);
-    spatial_transforms.push(AppliedTransform::SubtractGreen);
+    // Optional Raw (zero-transform) candidate in MultiConfig when RGB is uncorrelated with Green:
+    // SubtractGreen is a pixel bijection so LZ77 matches are identical; Raw can win only when
+    // raw literal R+B Huffman bits are lower than SubtractGreen's literal R+B bits.
+    let raw_rb_bits = if is_crunch && is_color && config.use_subtract_green {
+        Some(ChannelHistograms::from_argb(&spatial_pixels, true, false).rb_bits())
+    } else {
+        None
+    };
+
+    if config.use_subtract_green {
+        // If Raw's R+B cost is strictly cheaper before SubtractGreen, evaluate Raw first.
+        if let Some(raw_rb) = raw_rb_bits {
+            let mut sg_rb_r = [0u32; 256];
+            let mut sg_rb_b = [0u32; 256];
+            for &p in &spatial_pixels {
+                let g = argb_green(p);
+                sg_rb_r[usize::from(argb_red(p).wrapping_sub(g))] += 1;
+                sg_rb_b[usize::from(argb_blue(p).wrapping_sub(g))] += 1;
+            }
+            let sg_rb = HuffmanCode::build(&sg_rb_r).total_bits(&sg_rb_r)
+                + HuffmanCode::build(&sg_rb_b).total_bits(&sg_rb_b);
+            if raw_rb + 3 < sg_rb || (config.extra_crunch_candidates && raw_rb <= sg_rb + 128) {
+                let raw_plan =
+                    select_stream_plan_with_config(&spatial_pixels, width, height, true, config);
+                consider_candidate_cloned(
+                    &mut best_plan,
+                    Vec::new(),
+                    width,
+                    &spatial_pixels,
+                    raw_plan,
+                );
+            }
+        }
+
+        apply_subtract_green(&mut spatial_pixels);
+        spatial_transforms.push(AppliedTransform::SubtractGreen);
+    }
 
     let mut current_hists = ChannelHistograms::from_argb(&spatial_pixels, is_color, is_alpha);
+    let mut predictor_applied = false;
 
-    // Predictor: analyze modes without allocating a residual raster, gate on exact Huffman bits +
-    // sub-image cost, then apply in place in reverse raster order only if profitable.
-    if use_predictor && ((width > 1 && height > 1) || spatial_pixels.len() >= 4) {
+    if config.use_predictor && ((width > 1 && height > 1) || spatial_pixels.len() >= 4) {
         let orig_bits = current_hists.exact_bits(is_color, is_alpha);
         let pred = select_predictor_modes(&spatial_pixels, width, height, is_color, is_alpha);
         let pred_sub =
             CompiledSubImage::compile(pred.modes, pred.block_width, PREDICTOR_SUBIMAGE_CACHE_BITS);
         let pred_bits = pred.residual_hists.exact_bits(is_color, is_alpha);
+        let pred_total_est = pred_bits + pred_sub.plan.exact_stream_bits + 6;
 
-        if pred_bits + pred_sub.plan.exact_stream_bits + 6 < orig_bits {
+        // In MultiConfig crunch, also evaluate the no-Predictor stream (SubtractGreen-only or Raw)
+        // BEFORE mutating `spatial_pixels` whenever greedy LZ77+cache is competitive with Predictor
+        // residuals (crucial for sharp UI/screenshots/glyphs where Predictor breaks exact copies).
+        if is_crunch && pred_total_est < orig_bits {
+            let screen = select_stream_plan_with_config(
+                &spatial_pixels,
+                width,
+                height,
+                true,
+                fast_screen_config(config),
+            );
+            let competitive_vs_pred = screen.exact_stream_bits * 100 <= pred_total_est * 125;
+            let competitive_vs_best = best_plan.as_ref().map_or(true, |b| {
+                screen.exact_stream_bits * 100 <= b.total_bits * 160
+            });
+            if competitive_vs_pred && competitive_vs_best {
+                let no_pred_plan =
+                    select_stream_plan_with_config(&spatial_pixels, width, height, true, config);
+                consider_candidate_cloned(
+                    &mut best_plan,
+                    spatial_transforms.clone(),
+                    width,
+                    &spatial_pixels,
+                    no_pred_plan,
+                );
+            }
+        }
+
+        if pred_total_est < orig_bits {
             apply_predictor_in_place(
                 &mut spatial_pixels,
                 width,
@@ -401,12 +513,47 @@ pub(crate) fn select_best_transform_plan(
                 size_bits: pred.size_bits,
                 subimage: pred_sub,
             });
+            predictor_applied = true;
         }
     }
 
-    // Cross-Color transform (color images only, reusing `current_hists` with O(1) early bailout).
-    if is_color {
-        if let Some(cc) = apply_cross_color_transform_if_profitable(
+    // In Best (`extra_crunch_candidates`), when both Predictor and Cross-Color are active,
+    // evaluate `SG + Predictor` (without Cross-Color) only when Cross-Color actually triggers,
+    // avoiding duplicate work when Cross-Color declines.
+    let mut pre_cc_plan: Option<BestStreamPlan> = None;
+    let mut pre_cc_transforms: Option<Vec<AppliedTransform>> = None;
+    let mut pre_cc_pixels: Option<Vec<u32>> = None;
+
+    if is_color && config.use_cross_color {
+        if config.extra_crunch_candidates && predictor_applied {
+            // Snapshot only when Cross-Color is eligible to run (rb_bits > 64).
+            if current_hists.rb_bits() > 64 {
+                let snapshot = spatial_pixels.clone();
+                if let Some(cc) = apply_cross_color_transform_if_profitable(
+                    &mut spatial_pixels,
+                    width,
+                    height,
+                    &current_hists,
+                ) {
+                    // Cross-Color fired -> evaluate the pre-Cross-Color snapshot too.
+                    let no_cc_main =
+                        select_stream_plan_with_config(&snapshot, width, height, true, config);
+                    pre_cc_plan = Some(no_cc_main);
+                    pre_cc_transforms = Some(spatial_transforms.clone());
+                    pre_cc_pixels = Some(snapshot);
+
+                    let cc_sub = CompiledSubImage::compile(
+                        cc.data,
+                        cc.block_width,
+                        CROSS_COLOR_SUBIMAGE_CACHE_BITS,
+                    );
+                    spatial_transforms.push(AppliedTransform::CrossColor {
+                        size_bits: cc.size_bits,
+                        subimage: cc_sub,
+                    });
+                }
+            }
+        } else if let Some(cc) = apply_cross_color_transform_if_profitable(
             &mut spatial_pixels,
             width,
             height,
@@ -421,12 +568,25 @@ pub(crate) fn select_best_transform_plan(
         }
     }
 
-    let spatial_main = select_best_stream_plan(&spatial_pixels, width, true, MAX_COLOR_CACHE_BITS);
+    if let (Some(no_cc_plan), Some(no_cc_transforms), Some(no_cc_pixels)) =
+        (pre_cc_plan, pre_cc_transforms, pre_cc_pixels)
+    {
+        let cand =
+            TransformedFramePlan::from_parts(no_cc_transforms, width, no_cc_pixels, no_cc_plan);
+        if best_plan
+            .as_ref()
+            .map_or(true, |b| cand.total_bits < b.total_bits)
+        {
+            best_plan = Some(cand);
+        }
+    }
+
+    let spatial_main = select_stream_plan_with_config(&spatial_pixels, width, height, true, config);
     let spatial_plan =
         TransformedFramePlan::from_parts(spatial_transforms, width, spatial_pixels, spatial_main);
 
     match best_plan {
-        Some(pal_plan) if pal_plan.total_bits < spatial_plan.total_bits => pal_plan,
+        Some(prev) if prev.total_bits < spatial_plan.total_bits => prev,
         _ => spatial_plan,
     }
 }
@@ -486,7 +646,13 @@ mod tests {
             }
         }
 
-        let plan = select_best_transform_plan(argb, width, height, ColorType::Rgb8, true);
+        let plan = select_best_transform_plan(
+            argb,
+            width,
+            height,
+            ColorType::Rgb8,
+            EncodeConfig::balanced(),
+        );
         assert!(
             plan.transforms
                 .iter()
@@ -572,7 +738,13 @@ mod tests {
             }
         }
 
-        let plan = select_best_transform_plan(argb.clone(), width, height, ColorType::Rgba8, true);
+        let plan = select_best_transform_plan(
+            argb.clone(),
+            width,
+            height,
+            ColorType::Rgba8,
+            EncodeConfig::balanced(),
+        );
         assert!(
             plan.transforms
                 .iter()
@@ -607,8 +779,10 @@ mod tests {
                 argb64.push(pack_argb(a, r, g, b));
             }
         }
+        let mut cfg_no_pred = EncodeConfig::balanced();
+        cfg_no_pred.use_predictor = false;
         let plan_no_pred =
-            select_best_transform_plan(argb64, width, height, ColorType::Rgba8, false);
+            select_best_transform_plan(argb64, width, height, ColorType::Rgba8, cfg_no_pred);
         assert!(
             !plan_no_pred
                 .transforms
@@ -647,7 +821,13 @@ mod tests {
             argb.push(pack_argb(255, v, v, v));
         }
 
-        let plan = select_best_transform_plan(argb, width, height, ColorType::L8, true);
+        let plan = select_best_transform_plan(
+            argb,
+            width,
+            height,
+            ColorType::L8,
+            EncodeConfig::balanced(),
+        );
         assert!(
             plan.transforms
                 .iter()
@@ -679,7 +859,13 @@ mod tests {
             argb.push(pack_argb(255, v, v, v));
         }
 
-        let plan = select_best_transform_plan(argb, width, height, ColorType::L8, true);
+        let plan = select_best_transform_plan(
+            argb,
+            width,
+            height,
+            ColorType::L8,
+            EncodeConfig::balanced(),
+        );
         assert!(
             !plan
                 .transforms
@@ -702,10 +888,20 @@ mod tests {
         let rgb = vec![42u8, 128, 200].repeat(width * height);
         let argb = vec![pack_argb(255, 42, 128, 200); width * height];
 
-        let plan = select_best_transform_plan(argb, width, height, ColorType::Rgb8, true);
+        let plan = select_best_transform_plan(
+            argb,
+            width,
+            height,
+            ColorType::Rgb8,
+            EncodeConfig::balanced(),
+        );
         assert!(plan.transforms.is_empty());
         assert_eq!(plan.main_plan.cache_bits, 0);
-        assert!(plan.main_plan.trees.is_uniform_literal());
+        assert!(matches!(
+            plan.main_plan.coding,
+            crate::lossless::encoder::stream_plan::EntropyCoding::Single(ref trees)
+                if trees.is_uniform_literal()
+        ));
 
         let mut out = Vec::new();
         WebPEncoder::new(&mut out)

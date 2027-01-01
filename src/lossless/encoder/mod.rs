@@ -4,20 +4,26 @@ use crate::{ColorType, EncodingError};
 
 mod bit_writer;
 mod color_cache;
+mod config;
 mod cost;
 mod huffman;
 mod lz77;
+mod meta_huffman;
+mod optimal_dp;
 mod stream_plan;
 mod transforms;
 
 use bit_writer::BitWriter;
 use color_cache::ColorCache;
+use config::EncodeConfig;
 use cost::prefix_encode;
 use lz77::{
     argb_alpha, argb_blue, argb_green, argb_red, distance_to_plane_code, pack_argb,
     NUM_GREEN_AND_LENGTH_CODES,
 };
-use stream_plan::{stream_refs_with_cache, BestStreamPlan, EmittedToken};
+use stream_plan::{
+    stream_refs_with_cache, BestStreamPlan, EmittedToken, EntropyCoding, HuffmanTreeGroup,
+};
 use transforms::{select_best_transform_plan, write_transforms};
 
 /// Allows fine-tuning some encoder parameters.
@@ -61,8 +67,53 @@ pub(crate) fn encode_image_stream<W: Write>(
     write_image_stream_plan(w, argb, &plan, width, is_argb_img, use_distance_map)
 }
 
-/// Serializes a compiled `BestStreamPlan` (color cache header, optional meta-Huffman flag,
-/// 5 prefix trees, and on-the-fly cached token bitstream) to `w`.
+#[inline]
+fn write_emitted_token<W: Write>(
+    w: &mut BitWriter<W>,
+    group: &HuffmanTreeGroup,
+    width: usize,
+    use_distance_map: bool,
+    tok: EmittedToken,
+) -> io::Result<()> {
+    match tok {
+        EmittedToken::Literal(pixel) => {
+            let (cg, lg) = group.green.encode(usize::from(argb_green(pixel)));
+            let (cr, lr) = group.red.encode(usize::from(argb_red(pixel)));
+            let (cb, lb) = group.blue.encode(usize::from(argb_blue(pixel)));
+            let (ca, la) = group.alpha.encode(usize::from(argb_alpha(pixel)));
+
+            let bits = u64::from(cg)
+                | (u64::from(cr) << lg)
+                | (u64::from(cb) << (lg + lr))
+                | (u64::from(ca) << (lg + lr + lb));
+            w.write_bits(bits, lg + lr + lb + la)
+        }
+        EmittedToken::CacheIdx(idx) => {
+            let (c, l) = group
+                .green
+                .encode(NUM_GREEN_AND_LENGTH_CODES + usize::from(idx));
+            w.write_bits(u64::from(c), l)
+        }
+        EmittedToken::Copy { len, dist } => {
+            let (len_sym, len_eb, len_ev) = prefix_encode(u32::from(len));
+            let (cg, lg) = group.green.encode(256 + usize::from(len_sym));
+
+            let plane_code = distance_to_plane_code(width, dist as usize, use_distance_map);
+            let (dist_sym, dist_eb, dist_ev) = prefix_encode(plane_code);
+            let (cd, ld) = group.dist.encode(usize::from(dist_sym));
+
+            // Max total bits: 15 (len) + 10 (len extra) + 15 (dist) + 18 (dist extra) = 58 <= 64.
+            let bits = u64::from(cg)
+                | (u64::from(len_ev) << lg)
+                | (u64::from(cd) << (lg + len_eb))
+                | (u64::from(dist_ev) << (lg + len_eb + ld));
+            w.write_bits(bits, lg + len_eb + ld + dist_eb)
+        }
+    }
+}
+
+/// Serializes a compiled `BestStreamPlan` (color cache header, optional meta-Huffman header and
+/// entropy sub-image, prefix trees, and on-the-fly cached token bitstream) to `w`.
 pub(crate) fn write_image_stream_plan<W: Write>(
     w: &mut BitWriter<W>,
     argb: &[u32],
@@ -79,72 +130,91 @@ pub(crate) fn write_image_stream_plan<W: Write>(
         w.write_bit(false)?;
     }
 
-    // Meta-Huffman flag (present only on the main ARGB image stream per RFC 9649 Section 3.5)
-    if is_argb_img {
-        w.write_bit(false)?;
+    match &plan.coding {
+        EntropyCoding::Single(trees) => {
+            if is_argb_img {
+                w.write_bit(false)?;
+            }
+            trees.green.write_header(w)?;
+            trees.red.write_header(w)?;
+            trees.blue.write_header(w)?;
+            trees.alpha.write_header(w)?;
+            trees.dist.write_header(w)?;
+
+            if plan.cache_bits == 0 && trees.is_uniform_literal() {
+                return Ok(());
+            }
+
+            let mut cache = (plan.cache_bits > 0).then(|| ColorCache::new(plan.cache_bits));
+            stream_refs_with_cache(
+                argb,
+                &plan.refs,
+                plan.cache_bits,
+                width,
+                use_distance_map,
+                cache.as_mut(),
+                |tok| write_emitted_token(w, trees, width, use_distance_map, tok),
+            )
+        }
+        EntropyCoding::Meta(meta) => {
+            debug_assert!(is_argb_img);
+            w.write_bit(true)?;
+            w.write_bits(u64::from(meta.huffman_bits - 2), 3)?;
+            write_image_stream_plan(
+                w,
+                &meta.entropy_image_data,
+                &meta.entropy_image_plan,
+                meta.block_width,
+                false,
+                false,
+            )?;
+
+            for group in &meta.groups {
+                group.green.write_header(w)?;
+                group.red.write_header(w)?;
+                group.blue.write_header(w)?;
+                group.alpha.write_header(w)?;
+                group.dist.write_header(w)?;
+            }
+
+            let huffman_bits = meta.huffman_bits;
+            let block_width = meta.block_width;
+            let mut x = 0usize;
+            let mut y = 0usize;
+            let mut cache = (plan.cache_bits > 0).then(|| ColorCache::new(plan.cache_bits));
+
+            stream_refs_with_cache(
+                argb,
+                &plan.refs,
+                plan.cache_bits,
+                width,
+                use_distance_map,
+                cache.as_mut(),
+                |tok| {
+                    let tile_idx = (y >> huffman_bits) * block_width + (x >> huffman_bits);
+                    let group = &meta.groups[usize::from(meta.tile_to_group[tile_idx])];
+                    write_emitted_token(w, group, width, use_distance_map, tok)?;
+                    match tok {
+                        EmittedToken::Literal(_) | EmittedToken::CacheIdx(_) => {
+                            x += 1;
+                            if x == width {
+                                x = 0;
+                                y += 1;
+                            }
+                        }
+                        EmittedToken::Copy { len, .. } => {
+                            x += usize::from(len);
+                            if x >= width {
+                                y += x / width;
+                                x %= width;
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+            )
+        }
     }
-
-    // Write the 5 prefix code headers: Green+Len+Cache, Red, Blue, Alpha, Distance
-    plan.trees.green.write_header(w)?;
-    plan.trees.red.write_header(w)?;
-    plan.trees.blue.write_header(w)?;
-    plan.trees.alpha.write_header(w)?;
-    plan.trees.dist.write_header(w)?;
-
-    // O(1) fast path: when cache is disabled and all 4 literal channel trees are 0-bit singletons,
-    // every pixel emits 0 payload bits.
-    if plan.cache_bits == 0 && plan.trees.is_uniform_literal() {
-        return Ok(());
-    }
-
-    let green = &plan.trees.green;
-    let red = &plan.trees.red;
-    let blue = &plan.trees.blue;
-    let alpha = &plan.trees.alpha;
-    let dist_tree = &plan.trees.dist;
-
-    let mut cache = (plan.cache_bits > 0).then(|| ColorCache::new(plan.cache_bits));
-    stream_refs_with_cache(
-        argb,
-        &plan.refs,
-        plan.cache_bits,
-        width,
-        use_distance_map,
-        cache.as_mut(),
-        |tok| match tok {
-            EmittedToken::Literal(pixel) => {
-                let (cg, lg) = green.encode(usize::from(argb_green(pixel)));
-                let (cr, lr) = red.encode(usize::from(argb_red(pixel)));
-                let (cb, lb) = blue.encode(usize::from(argb_blue(pixel)));
-                let (ca, la) = alpha.encode(usize::from(argb_alpha(pixel)));
-
-                let bits = u64::from(cg)
-                    | (u64::from(cr) << lg)
-                    | (u64::from(cb) << (lg + lr))
-                    | (u64::from(ca) << (lg + lr + lb));
-                w.write_bits(bits, lg + lr + lb + la)
-            }
-            EmittedToken::CacheIdx(idx) => {
-                let (c, l) = green.encode(NUM_GREEN_AND_LENGTH_CODES + usize::from(idx));
-                w.write_bits(u64::from(c), l)
-            }
-            EmittedToken::Copy { len, dist } => {
-                let (len_sym, len_eb, len_ev) = prefix_encode(u32::from(len));
-                let (cg, lg) = green.encode(256 + usize::from(len_sym));
-
-                let plane_code = distance_to_plane_code(width, dist as usize, use_distance_map);
-                let (dist_sym, dist_eb, dist_ev) = prefix_encode(plane_code);
-                let (cd, ld) = dist_tree.encode(usize::from(dist_sym));
-
-                // Max total bits: 15 (len) + 10 (len extra) + 15 (dist) + 18 (dist extra) = 58 <= 64.
-                let bits = u64::from(cg)
-                    | (u64::from(len_ev) << lg)
-                    | (u64::from(cd) << (lg + len_eb))
-                    | (u64::from(dist_ev) << (lg + len_eb + ld));
-                w.write_bits(bits, lg + len_eb + ld + dist_eb)
-            }
-        },
-    )
 }
 
 /// Encode image data losslessly with the indicated color type.
@@ -159,6 +229,27 @@ pub(crate) fn encode_frame_lossless<W: Write>(
     height: u32,
     color: ColorType,
     params: EncoderParams,
+    implicit_dimensions: bool,
+) -> Result<(), EncodingError> {
+    encode_frame_lossless_with_config(
+        writer,
+        data,
+        width,
+        height,
+        color,
+        EncodeConfig::from_params(params),
+        implicit_dimensions,
+    )
+}
+
+/// Internal lossless frame entry point parameterized by orthogonal [`EncodeConfig`].
+pub(crate) fn encode_frame_lossless_with_config<W: Write>(
+    writer: W,
+    data: &[u8],
+    width: u32,
+    height: u32,
+    color: ColorType,
+    config: EncodeConfig,
     implicit_dimensions: bool,
 ) -> Result<(), EncodingError> {
     let w = &mut BitWriter::new(writer);
@@ -189,7 +280,7 @@ pub(crate) fn encode_frame_lossless<W: Write>(
     }
 
     // Pack input pixels into endian-independent 0xAARRGGBB u32s
-    let pixels: Vec<u32> = match color {
+    let mut pixels: Vec<u32> = match color {
         ColorType::L8 => data.iter().map(|&l| pack_argb(255, l, l, l)).collect(),
         ColorType::La8 => data
             .chunks_exact(2)
@@ -205,13 +296,15 @@ pub(crate) fn encode_frame_lossless<W: Write>(
             .collect(),
     };
 
-    let plan = select_best_transform_plan(
-        pixels,
-        width as usize,
-        height as usize,
-        color,
-        params.use_predictor_transform,
-    );
+    if !config.exact && is_alpha {
+        for p in &mut pixels {
+            if argb_alpha(*p) == 0 {
+                *p = 0;
+            }
+        }
+    }
+
+    let plan = select_best_transform_plan(pixels, width as usize, height as usize, color, config);
 
     write_transforms(w, &plan.transforms)?;
     write_image_stream_plan(w, &plan.pixels, &plan.main_plan, plan.width, true, true)?;
@@ -301,7 +394,7 @@ mod tests {
         BestStreamPlan {
             refs,
             cache_bits,
-            trees,
+            coding: EntropyCoding::Single(Box::new(trees)),
             exact_stream_bits: exact_bits + 1 + u64::from(use_distance_map),
         }
     }
@@ -573,5 +666,291 @@ mod tests {
         }
         let webp = wrap_vp8l_in_riff(&vp8l);
         assert_dual_decode_rgba(&webp, width as u32, height as u32, &expected_argb);
+    }
+
+    #[test]
+    fn all_profiles_roundtrip_all_color_types_and_exact_false_alpha_zeroing() {
+        let width = 48u32;
+        let height = 36u32;
+        let mut state = 0x736f_6d65_7073_6575u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        let mut l8 = Vec::with_capacity((width * height) as usize);
+        let mut la8 = Vec::with_capacity((width * height * 2) as usize);
+        let mut rgb8 = Vec::with_capacity((width * height * 3) as usize);
+        let mut rgba8 = Vec::with_capacity((width * height * 4) as usize);
+        let mut l8_expected_rgb = Vec::with_capacity((width * height * 3) as usize);
+        let mut la8_expected_rgba = Vec::with_capacity((width * height * 4) as usize);
+
+        for y in 0..height {
+            for x in 0..width {
+                let s = next();
+                let r = if x % 8 < 4 {
+                    (x * 5) as u8
+                } else {
+                    (s & 0xff) as u8
+                };
+                let g = ((x * 3 + y * 4) & 0xff) as u8;
+                let b = ((s >> 8) & 0xff) as u8;
+                // Half transparent with non-zero random RGB underneath to test `exact = false`.
+                let a = if (x + y) % 2 == 0 { 0u8 } else { 200u8 };
+                l8.push(g);
+                l8_expected_rgb.extend_from_slice(&[g, g, g]);
+                la8.extend_from_slice(&[g, a]);
+                la8_expected_rgba.extend_from_slice(&[g, g, g, a]);
+                rgb8.extend_from_slice(&[r, g, b]);
+                rgba8.extend_from_slice(&[r, g, b, a]);
+            }
+        }
+
+        let profiles = [
+            EncodeConfig::fastest(),
+            EncodeConfig::fast(),
+            EncodeConfig::balanced(),
+            EncodeConfig::high(),
+            EncodeConfig::best(),
+        ];
+
+        for cfg in profiles {
+            for (color, data, expected, has_alpha) in [
+                (ColorType::L8, &l8, &l8_expected_rgb, false),
+                (ColorType::La8, &la8, &la8_expected_rgba, true),
+                (ColorType::Rgb8, &rgb8, &rgb8, false),
+                (ColorType::Rgba8, &rgba8, &rgba8, true),
+            ] {
+                let mut vp8l = Vec::new();
+                encode_frame_lossless_with_config(
+                    &mut vp8l, data, width, height, color, cfg, false,
+                )
+                .unwrap();
+                let webp = wrap_vp8l_in_riff(&vp8l);
+
+                let mut dec = crate::WebPDecoder::new(Cursor::new(&webp)).unwrap();
+                assert_eq!(dec.dimensions(), (width, height));
+                assert_eq!(dec.has_alpha(), has_alpha);
+                let mut ours = vec![0u8; expected.len()];
+                dec.read_image(&mut ours).unwrap();
+                assert_eq!(&ours, expected);
+
+                let lw = webp::Decoder::new(&webp)
+                    .decode()
+                    .expect("libwebp decode failed");
+                assert_eq!(&*lw, expected.as_slice());
+            }
+
+            // Verify `implicit_dimensions = true` (VP8 ALPH chunk) roundtrip on L8 alpha plane.
+            let mut alph = Vec::new();
+            encode_frame_lossless_with_config(
+                &mut alph,
+                &l8,
+                width,
+                height,
+                ColorType::L8,
+                cfg,
+                true,
+            )
+            .unwrap();
+            let mut dec = crate::lossless::LosslessDecoder::new(Cursor::new(&alph));
+            let mut alph_out = vec![0u8; (width * height * 4) as usize];
+            dec.decode_frame(width, height, true, &mut alph_out)
+                .unwrap();
+            for (chunk, &expected_g) in alph_out.chunks_exact(4).zip(l8.iter()) {
+                assert_eq!(chunk[1], expected_g);
+            }
+        }
+
+        // Verify `exact = false` zeros RGB under A == 0, reduces size, preserves all A > 0 pixels
+        // bit-exact, and decodes identically in both image-webp and libwebp.
+        let mut cfg_exact = EncodeConfig::high();
+        cfg_exact.exact = true;
+        let mut cfg_non_exact = cfg_exact;
+        cfg_non_exact.exact = false;
+
+        let mut vp8l_ex = Vec::new();
+        encode_frame_lossless_with_config(
+            &mut vp8l_ex,
+            &rgba8,
+            width,
+            height,
+            ColorType::Rgba8,
+            cfg_exact,
+            false,
+        )
+        .unwrap();
+        let mut vp8l_nx = Vec::new();
+        encode_frame_lossless_with_config(
+            &mut vp8l_nx,
+            &rgba8,
+            width,
+            height,
+            ColorType::Rgba8,
+            cfg_non_exact,
+            false,
+        )
+        .unwrap();
+
+        assert!(
+            vp8l_nx.len() < vp8l_ex.len(),
+            "exact=false ({} B) must be smaller than exact=true ({} B) on noisy transparent RGBA",
+            vp8l_nx.len(),
+            vp8l_ex.len()
+        );
+
+        let webp_nx = wrap_vp8l_in_riff(&vp8l_nx);
+        let mut dec = crate::WebPDecoder::new(Cursor::new(&webp_nx)).unwrap();
+        let mut ours = vec![0u8; rgba8.len()];
+        dec.read_image(&mut ours).unwrap();
+        let lw = webp::Decoder::new(&webp_nx)
+            .decode()
+            .expect("libwebp failed on exact=false");
+        assert_eq!(ours.as_slice(), &*lw, "image-webp and libwebp must agree");
+        for (dec_px, orig_px) in ours.chunks_exact(4).zip(rgba8.chunks_exact(4)) {
+            if orig_px[3] > 0 {
+                assert_eq!(dec_px, orig_px, "visible pixel (A > 0) must be bit-exact");
+            } else {
+                assert_eq!(dec_px, [0, 0, 0, 0], "transparent pixel must be zeroed");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "run in release mode: cargo test --release --lib benchmark_phase4_profiles_vs_libwebp -- --ignored --nocapture"]
+    fn benchmark_phase4_profiles_vs_libwebp() {
+        use std::time::Instant;
+
+        let refs = [
+            "gallery1/1.png",
+            "gallery1/2.png",
+            "gallery1/3.png",
+            "gallery1/4.png",
+            "gallery1/5.png",
+            "gallery2/1_webp_ll.png",
+            "gallery2/2_webp_ll.png",
+            "gallery2/3_webp_ll.png",
+            "gallery2/4_webp_ll.png",
+            "gallery2/5_webp_ll.png",
+            "gallery2/1_webp_a.png",
+            "gallery2/2_webp_a.png",
+            "gallery2/3_webp_a.png",
+            "gallery2/4_webp_a.png",
+            "gallery2/5_webp_a.png",
+            "regression/color_index.png",
+            "regression/dark.png",
+            "regression/lossless_indexed_1bit_palette.png",
+            "regression/lossless_indexed_2bit_palette.png",
+            "regression/lossless_indexed_4bit_palette.png",
+            "regression/tiny.png",
+            "animated/dispose_background-6.png",
+            "animated/random_lossless-1.png",
+        ];
+
+        let mut high_nx = EncodeConfig::high();
+        high_nx.exact = false;
+        let mut best_nx = EncodeConfig::best();
+        best_nx.exact = false;
+        let profiles = [
+            ("Balanced", EncodeConfig::balanced()),
+            ("High", EncodeConfig::high()),
+            ("Best", EncodeConfig::best()),
+            ("High(nx)", high_nx),
+            ("Best(nx)", best_nx),
+        ];
+
+        let mut totals_b = [0usize; 5];
+        let mut totals_ms = [0.0f64; 5];
+        let mut lw6_ex = 0usize;
+        let mut lw6_nx = 0usize;
+        let mut total_mp = 0.0f64;
+
+        for &rel in &refs {
+            let contents = std::fs::read(format!("tests/reference/{rel}")).unwrap();
+            let mut dec = png::Decoder::new(Cursor::new(contents))
+                .read_info()
+                .unwrap();
+            let mut data = vec![0u8; dec.output_buffer_size()];
+            let info = dec.next_frame(&mut data).unwrap();
+            data.truncate(info.buffer_size());
+            let color = match info.color_type {
+                png::ColorType::Rgb => ColorType::Rgb8,
+                png::ColorType::Rgba => ColorType::Rgba8,
+                png::ColorType::Grayscale => ColorType::L8,
+                png::ColorType::GrayscaleAlpha => ColorType::La8,
+                other => panic!("unsupported png color {other:?}"),
+            };
+            total_mp += f64::from(info.width) * f64::from(info.height) / 1e6;
+
+            for (idx, &(_, cfg)) in profiles.iter().enumerate() {
+                let mut vp8l = Vec::new();
+                let t0 = Instant::now();
+                encode_frame_lossless_with_config(
+                    &mut vp8l,
+                    &data,
+                    info.width,
+                    info.height,
+                    color,
+                    cfg,
+                    false,
+                )
+                .unwrap();
+                totals_ms[idx] += t0.elapsed().as_secs_f64() * 1000.0;
+                let webp = wrap_vp8l_in_riff(&vp8l);
+                totals_b[idx] += webp.len();
+
+                let mut d = crate::WebPDecoder::new(Cursor::new(&webp)).unwrap();
+                let bpp = if matches!(color, ColorType::La8 | ColorType::Rgba8) {
+                    4
+                } else {
+                    3
+                };
+                let mut ours = vec![0u8; (info.width as usize) * (info.height as usize) * bpp];
+                d.read_image(&mut ours).unwrap();
+                let lw = webp::Decoder::new(&webp).decode().unwrap();
+                assert_eq!(ours.as_slice(), &*lw, "mismatch on {rel}");
+            }
+
+            let has_alpha = matches!(color, ColorType::La8 | ColorType::Rgba8);
+            let expanded: Vec<u8> = match color {
+                ColorType::L8 => data.iter().flat_map(|&l| [l, l, l]).collect(),
+                ColorType::La8 => data
+                    .chunks_exact(2)
+                    .flat_map(|p| [p[0], p[0], p[0], p[1]])
+                    .collect(),
+                ColorType::Rgb8 | ColorType::Rgba8 => data,
+            };
+            for (exact, acc) in [(true, &mut lw6_ex), (false, &mut lw6_nx)] {
+                let mut cfg = webp::WebPConfig::new().unwrap();
+                cfg.lossless = 1;
+                cfg.exact = i32::from(exact);
+                cfg.method = 4;
+                cfg.quality = 75.0;
+                let enc = if has_alpha {
+                    webp::Encoder::from_rgba(&expanded, info.width, info.height)
+                } else {
+                    webp::Encoder::from_rgb(&expanded, info.width, info.height)
+                };
+                *acc += enc.encode_advanced(&cfg).unwrap().len();
+            }
+        }
+
+        println!("23-PNG Reference Corpus ({total_mp:.2} MP):");
+        for (i, &(name, _)) in profiles.iter().enumerate() {
+            let base = if name.ends_with("(nx)") {
+                lw6_nx
+            } else {
+                lw6_ex
+            };
+            println!(
+                "- {name:<10}: {:>9} B ({:.4}x vs libwebp z6) | {:>7.1} ms ({:.2} MP/s)",
+                totals_b[i],
+                totals_b[i] as f64 / base as f64,
+                totals_ms[i],
+                total_mp / (totals_ms[i] / 1000.0)
+            );
+        }
     }
 }

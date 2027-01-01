@@ -43,8 +43,10 @@ pub(crate) struct HuffmanCode {
 /// Lean symbol lookup representation avoiding heap allocations for trivial 0/1/2-symbol trees.
 #[derive(Clone, Debug)]
 enum CodeTable {
-    /// 0 or 1 active symbol: every coded occurrence consumes 0 bits.
-    EmptyOrSingle,
+    /// No active symbols.
+    Empty,
+    /// Single active symbol: every coded occurrence consumes 0 bits.
+    Single(u16),
     /// 2 active symbols (`zero < one`): `zero` -> `(0, 1)`, `one` -> `(1, 1)`.
     Two { zero: u16, one: u16 },
     /// 3 or more active symbols: canonical LSB-first lookup tables.
@@ -152,7 +154,7 @@ impl HuffmanCode {
 
         match active_count {
             0 => Self {
-                table: CodeTable::EmptyOrSingle,
+                table: CodeTable::Empty,
                 encoding: TreeEncoding::SimpleOne { symbol: 0 },
             },
             1 => {
@@ -168,7 +170,7 @@ impl HuffmanCode {
                     TreeEncoding::Normal(build_normal_tree_plan(&header_lengths))
                 };
                 Self {
-                    table: CodeTable::EmptyOrSingle,
+                    table: CodeTable::Single(first_sym as u16),
                     encoding,
                 }
             }
@@ -210,7 +212,7 @@ impl HuffmanCode {
     #[inline(always)]
     pub(crate) fn encode(&self, symbol: usize) -> (u16, u8) {
         match &self.table {
-            CodeTable::EmptyOrSingle => (0, 0),
+            CodeTable::Empty | CodeTable::Single(_) => (0, 0),
             CodeTable::Two { zero, one } => {
                 debug_assert!(symbol == usize::from(*zero) || symbol == usize::from(*one));
                 (u16::from(symbol == usize::from(*one)), 1)
@@ -219,17 +221,28 @@ impl HuffmanCode {
         }
     }
 
+    /// Returns `Some(bit_length)` if `symbol` is present in this prefix code (including `Some(0)`
+    /// for a single-symbol tree), or `None` if `symbol` is absent.
+    #[inline]
+    pub(crate) fn symbol_bit_length(&self, symbol: usize) -> Option<u8> {
+        match &self.table {
+            CodeTable::Empty => None,
+            CodeTable::Single(s) => (symbol == usize::from(*s)).then_some(0),
+            CodeTable::Two { zero, one } => {
+                (symbol == usize::from(*zero) || symbol == usize::from(*one)).then_some(1)
+            }
+            CodeTable::Full { lengths, .. } => {
+                let len = *lengths.get(symbol)?;
+                (len > 0).then_some(len)
+            }
+        }
+    }
+
     /// Returns the assigned codeword bit length for `symbol` (0 for unused or single-symbol trees).
     #[cfg(test)]
-    #[inline(always)]
+    #[inline]
     pub(crate) fn length(&self, symbol: usize) -> u8 {
-        match &self.table {
-            CodeTable::EmptyOrSingle => 0,
-            CodeTable::Two { zero, one } => {
-                u8::from(symbol == usize::from(*zero) || symbol == usize::from(*one))
-            }
-            CodeTable::Full { lengths, .. } => lengths[symbol],
-        }
+        self.symbol_bit_length(symbol).unwrap_or(0)
     }
 
     /// Returns `true` when this tree encodes a single literal symbol `< 256` (0 payload bits).
@@ -264,7 +277,7 @@ impl HuffmanCode {
     #[inline]
     pub(crate) fn total_bits(&self, frequencies: &[u32]) -> u64 {
         let payload = match &self.table {
-            CodeTable::EmptyOrSingle => 0,
+            CodeTable::Empty | CodeTable::Single(_) => 0,
             CodeTable::Two { zero, one } => {
                 u64::from(frequencies[usize::from(*zero)])
                     + u64::from(frequencies[usize::from(*one)])
@@ -1089,7 +1102,8 @@ mod tests {
         // 0 active symbols (zero heap allocations)
         let t0 = verify_huffman_roundtrip(&[0u32; 256]);
         assert_eq!(t0.header_bits(), 4);
-        assert!(matches!(t0.table, CodeTable::EmptyOrSingle));
+        assert!(matches!(t0.table, CodeTable::Empty));
+        assert_eq!(t0.symbol_bit_length(0), None);
 
         // 1 active symbol <= 1
         for s in [0usize, 1] {
@@ -1098,7 +1112,9 @@ mod tests {
             let t = verify_huffman_roundtrip(&f);
             assert_eq!(t.header_bits(), 4);
             assert_eq!(t.encode(s), (0, 0));
-            assert!(matches!(t.table, CodeTable::EmptyOrSingle));
+            assert!(matches!(t.table, CodeTable::Single(sym) if usize::from(sym) == s));
+            assert_eq!(t.symbol_bit_length(s), Some(0));
+            assert_eq!(t.symbol_bit_length(s ^ 1), None);
         }
 
         // 1 active symbol in 2..=255
@@ -1108,7 +1124,7 @@ mod tests {
             let t = verify_huffman_roundtrip(&f);
             assert_eq!(t.header_bits(), 11);
             assert_eq!(t.encode(s), (0, 0));
-            assert!(matches!(t.table, CodeTable::EmptyOrSingle));
+            assert!(matches!(t.table, CodeTable::Single(sym) if usize::from(sym) == s));
         }
 
         // 1 active symbol >= 256 (must use normal prefix code, 0 bits per payload symbol)
@@ -1117,7 +1133,7 @@ mod tests {
             f[sym] = 99;
             let t = verify_huffman_roundtrip(&f);
             assert_eq!(t.encode(sym), (0, 0));
-            assert!(matches!(t.table, CodeTable::EmptyOrSingle));
+            assert!(matches!(t.table, CodeTable::Single(s) if usize::from(s) == sym));
         }
 
         // 2 active symbols < 256 (simple 2-symbol code, zero heap allocations)

@@ -1,0 +1,1055 @@
+//! RFC 9649 Meta-Huffman spatial histogram clustering and recursive entropy sub-image encoding.
+
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+use std::convert::Infallible;
+
+use super::color_cache::ColorCache;
+use super::cost::{combined_population_cost, extra_bits_cost, population_cost};
+use super::lz77::{pack_argb, BackwardRefs, NUM_DISTANCE_CODES};
+use super::stream_plan::{
+    select_subimage_stream_plan, stream_refs_with_cache, BestStreamPlan, EmittedToken,
+    HistogramSet, HuffmanTreeGroup,
+};
+use super::transforms::subsample_size;
+
+const MIN_HUFFMAN_BITS: u8 = 2;
+const MAX_HUFFMAN_BITS: u8 = 9;
+const ENTROPY_SUBIMAGE_CACHE_BITS: u8 = 6;
+
+/// Minimum image pixels before Meta-Huffman overhead can plausibly pay off.
+const MIN_META_HUFFMAN_PIXELS: usize = 256;
+
+/// Small merge margin (bits) accounting for the amortized entropy-image cost of keeping one
+/// extra distinct group ID.
+const MERGE_PROFIT_MARGIN_BITS: f64 = 8.0;
+
+/// Threshold above which Stage-A entropy-dominant binning runs before pairwise clustering.
+const BINNING_TILE_THRESHOLD: usize = 48;
+
+/// Threshold above which pairwise heap seeding restricts to deterministic neighbor/cost windows.
+const EXACT_ALL_PAIRS_LIMIT: usize = 32;
+
+/// Compiled Meta-Huffman coding plan for a main ARGB image stream (`is_argb_img == true`).
+#[derive(Clone)]
+pub(crate) struct MetaHuffmanPlan {
+    pub(crate) huffman_bits: u8,
+    pub(crate) block_width: usize,
+    /// Row-major `block_width * block_height` tile-to-group map with contiguous IDs `0..groups.len()`.
+    pub(crate) tile_to_group: Vec<u16>,
+    /// Entropy sub-image pixels packed as `pack_argb(255, (id >> 8) as u8, (id & 0xff) as u8, 0)`.
+    pub(crate) entropy_image_data: Vec<u32>,
+    /// Compiled stream plan (`is_argb_img = false`, `use_distance_map = false`) for the entropy image.
+    pub(crate) entropy_image_plan: Box<BestStreamPlan>,
+    /// Compiled 5-tree groups (`groups.len() >= 2`).
+    pub(crate) groups: Vec<HuffmanTreeGroup>,
+}
+
+/// Auto-selects `huffman_bits` in `3..=9` so the tile grid stays bounded (`<= max_tiles`),
+/// even on maximum `16384x16384` images (where `bits = 9` gives `32x32 = 1024` tiles).
+pub(crate) fn choose_huffman_bits(width: usize, height: usize, max_tiles: usize) -> u8 {
+    let target = max_tiles.max(16);
+    let min_bits = if target >= 512 { 3u8 } else { 4u8 };
+    for bits in min_bits..=MAX_HUFFMAN_BITS {
+        let bw = subsample_size(width, bits);
+        let bh = subsample_size(height, bits);
+        if bw * bh <= target {
+            return bits;
+        }
+    }
+    MAX_HUFFMAN_BITS
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum ChannelShape {
+    Empty,
+    Single(u16),
+    Multi,
+}
+
+struct Cluster {
+    hist: HistogramSet,
+    ch_costs: [f64; 5],
+    ch_shapes: [ChannelShape; 5],
+    green_used: usize,
+    token_count: u32,
+    alive: bool,
+    generation: u32,
+}
+
+impl Cluster {
+    fn from_histogram(hist: HistogramSet) -> Self {
+        let mut c = Self {
+            hist,
+            ch_costs: [0.0; 5],
+            ch_shapes: [ChannelShape::Empty; 5],
+            green_used: 0,
+            token_count: 0,
+            alive: true,
+            generation: 0,
+        };
+        c.refresh_stats();
+        c
+    }
+
+    fn refresh_stats(&mut self) {
+        let (g_shape, g_used, g_total) = scan_channel_shape(&self.hist.green);
+        self.green_used = g_used;
+        self.token_count = g_total;
+        self.ch_shapes = [
+            g_shape,
+            scan_channel_shape(&self.hist.red).0,
+            scan_channel_shape(&self.hist.blue).0,
+            scan_channel_shape(&self.hist.alpha).0,
+            scan_channel_shape(&self.hist.dist).0,
+        ];
+        self.ch_costs = [
+            population_cost(&self.hist.green[..g_used]),
+            population_cost(&self.hist.red),
+            population_cost(&self.hist.blue),
+            population_cost(&self.hist.alpha),
+            population_cost(&self.hist.dist),
+        ];
+    }
+
+    fn merge_from(&mut self, other: &Cluster) {
+        let max_g = self.green_used.max(other.green_used);
+        for i in 0..max_g {
+            self.hist.green[i] += other.hist.green[i];
+        }
+        for i in 0..256 {
+            self.hist.red[i] += other.hist.red[i];
+            self.hist.blue[i] += other.hist.blue[i];
+            self.hist.alpha[i] += other.hist.alpha[i];
+        }
+        for i in 0..NUM_DISTANCE_CODES {
+            self.hist.dist[i] += other.hist.dist[i];
+        }
+        self.generation += 1;
+        self.refresh_stats();
+    }
+}
+
+fn scan_channel_shape(freqs: &[u32]) -> (ChannelShape, usize, u32) {
+    let mut non_zero = 0usize;
+    let mut first_sym = 0u16;
+    let mut used = 0usize;
+    let mut total = 0u32;
+    for (sym, &f) in freqs.iter().enumerate() {
+        if f > 0 {
+            if non_zero == 0 {
+                first_sym = sym as u16;
+            }
+            non_zero += 1;
+            used = sym + 1;
+            total = total.saturating_add(f);
+        }
+    }
+    let shape = match non_zero {
+        0 => ChannelShape::Empty,
+        1 => ChannelShape::Single(first_sym),
+        _ => ChannelShape::Multi,
+    };
+    (shape, used, total)
+}
+
+#[inline]
+fn channel_merge_delta(
+    sa: ChannelShape,
+    sb: ChannelShape,
+    ca: f64,
+    cb: f64,
+    fa: &[u32],
+    fb: &[u32],
+) -> f64 {
+    match (sa, sb) {
+        (ChannelShape::Empty, _) => -ca,
+        (_, ChannelShape::Empty) => -cb,
+        (ChannelShape::Single(x), ChannelShape::Single(y)) if x == y => -ca.min(cb),
+        _ => combined_population_cost(fa, fb) - (ca + cb),
+    }
+}
+
+fn cluster_merge_delta(a: &Cluster, b: &Cluster) -> f64 {
+    let max_g = a.green_used.max(b.green_used);
+    let mut delta = 0.0;
+    delta += channel_merge_delta(
+        a.ch_shapes[1],
+        b.ch_shapes[1],
+        a.ch_costs[1],
+        b.ch_costs[1],
+        &a.hist.red,
+        &b.hist.red,
+    );
+    delta += channel_merge_delta(
+        a.ch_shapes[2],
+        b.ch_shapes[2],
+        a.ch_costs[2],
+        b.ch_costs[2],
+        &a.hist.blue,
+        &b.hist.blue,
+    );
+    delta += channel_merge_delta(
+        a.ch_shapes[3],
+        b.ch_shapes[3],
+        a.ch_costs[3],
+        b.ch_costs[3],
+        &a.hist.alpha,
+        &b.hist.alpha,
+    );
+    delta += channel_merge_delta(
+        a.ch_shapes[4],
+        b.ch_shapes[4],
+        a.ch_costs[4],
+        b.ch_costs[4],
+        &a.hist.dist,
+        &b.hist.dist,
+    );
+    delta += channel_merge_delta(
+        a.ch_shapes[0],
+        b.ch_shapes[0],
+        a.ch_costs[0],
+        b.ch_costs[0],
+        &a.hist.green[..max_g],
+        &b.hist.green[..max_g],
+    );
+    delta
+}
+
+/// Priority queue entry ordering strictly by ascending `(delta, a, b)` for determinism.
+#[derive(Copy, Clone, Debug)]
+struct MergeCandidate {
+    delta: f64,
+    a: u32,
+    b: u32,
+    gen_a: u32,
+    gen_b: u32,
+}
+
+impl PartialEq for MergeCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.delta.to_bits() == other.delta.to_bits() && self.a == other.a && self.b == other.b
+    }
+}
+
+impl Eq for MergeCandidate {}
+
+impl PartialOrd for MergeCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for MergeCandidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Reverse order for min-heap behavior in Rust's max-`BinaryHeap`.
+        other
+            .delta
+            .total_cmp(&self.delta)
+            .then_with(|| other.a.cmp(&self.a))
+            .then_with(|| other.b.cmp(&self.b))
+    }
+}
+
+/// Accumulates per-tile 5-channel `HistogramSet`s in one streaming pass over `(refs, cache_bits)`.
+///
+/// Each token is assigned to the tile of its starting pixel `(x, y)` per RFC 9649 Section 3.5.3.
+fn build_tile_histograms(
+    argb: &[u32],
+    refs: &BackwardRefs,
+    width: usize,
+    height: usize,
+    cache_bits: u8,
+    huffman_bits: u8,
+) -> (usize, usize, Vec<HistogramSet>) {
+    let block_width = subsample_size(width, huffman_bits);
+    let block_height = subsample_size(height, huffman_bits);
+    let mut tile_hists = vec![HistogramSet::new(cache_bits); block_width * block_height];
+
+    let mut cache = (cache_bits > 0).then(|| ColorCache::new(cache_bits));
+    let mut x = 0usize;
+    let mut y = 0usize;
+
+    let Ok(()) = stream_refs_with_cache::<Infallible, _>(
+        argb,
+        refs,
+        cache_bits,
+        width,
+        true,
+        cache.as_mut(),
+        |tok| {
+            let tile_idx = (y >> huffman_bits) * block_width + (x >> huffman_bits);
+            tile_hists[tile_idx].add_emitted(tok, width, true);
+            match tok {
+                EmittedToken::Literal(_) | EmittedToken::CacheIdx(_) => {
+                    x += 1;
+                    if x == width {
+                        x = 0;
+                        y += 1;
+                    }
+                }
+                EmittedToken::Copy { len, .. } => {
+                    x += usize::from(len);
+                    if x >= width {
+                        y += x / width;
+                        x %= width;
+                    }
+                }
+            }
+            Ok(())
+        },
+    );
+
+    (block_width, block_height, tile_hists)
+}
+
+/// Estimates bit cost of encoding `tile_hist` under an existing compiled `HuffmanTreeGroup`.
+fn score_tile_under_group(
+    tile_hist: &HistogramSet,
+    green_used: usize,
+    group: &HuffmanTreeGroup,
+) -> u64 {
+    const ABSENT_PENALTY: u64 = 16;
+
+    let mut bits = 0u64;
+    for (sym, &f) in tile_hist.green[..green_used].iter().enumerate() {
+        if f > 0 {
+            let len = group
+                .green
+                .symbol_bit_length(sym)
+                .map_or(ABSENT_PENALTY, u64::from);
+            bits += u64::from(f) * len;
+        }
+    }
+    for (sym, &f) in tile_hist.red.iter().enumerate() {
+        if f > 0 {
+            let len = group
+                .red
+                .symbol_bit_length(sym)
+                .map_or(ABSENT_PENALTY, u64::from);
+            bits += u64::from(f) * len;
+        }
+    }
+    for (sym, &f) in tile_hist.blue.iter().enumerate() {
+        if f > 0 {
+            let len = group
+                .blue
+                .symbol_bit_length(sym)
+                .map_or(ABSENT_PENALTY, u64::from);
+            bits += u64::from(f) * len;
+        }
+    }
+    for (sym, &f) in tile_hist.alpha.iter().enumerate() {
+        if f > 0 {
+            let len = group
+                .alpha
+                .symbol_bit_length(sym)
+                .map_or(ABSENT_PENALTY, u64::from);
+            bits += u64::from(f) * len;
+        }
+    }
+    for (sym, &f) in tile_hist.dist.iter().enumerate() {
+        if f > 0 {
+            let len = group
+                .dist
+                .symbol_bit_length(sym)
+                .map_or(ABSENT_PENALTY, u64::from);
+            bits += u64::from(f) * len;
+        }
+    }
+    bits
+}
+
+fn exact_group_bits(hist: &HistogramSet, trees: &HuffmanTreeGroup) -> u64 {
+    trees.green.total_bits(&hist.green)
+        + trees.red.total_bits(&hist.red)
+        + trees.blue.total_bits(&hist.blue)
+        + trees.alpha.total_bits(&hist.alpha)
+        + trees.dist.total_bits(&hist.dist)
+        + extra_bits_cost(&hist.green, 256, 24)
+        + extra_bits_cost(&hist.dist, 0, NUM_DISTANCE_CODES)
+}
+
+/// Attempts Meta-Huffman spatial histogram clustering for `(argb, refs, cache_bits)`.
+///
+/// Returns `Some((MetaHuffmanPlan, exact_stream_bits))` strictly when the exact serialized
+/// Meta-Huffman stream (including meta flag, 3-bit `huffman_bits`, recursive entropy sub-image,
+/// and all group trees + payloads) beats `single_exact_bits`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_meta_huffman_plan(
+    argb: &[u32],
+    refs: &BackwardRefs,
+    width: usize,
+    height: usize,
+    cache_bits: u8,
+    single_exact_bits: u64,
+    explicit_bits: Option<u8>,
+    max_tiles: usize,
+) -> Option<(MetaHuffmanPlan, u64)> {
+    if explicit_bits.is_none() && argb.len() < MIN_META_HUFFMAN_PIXELS {
+        return None;
+    }
+
+    let huffman_bits = explicit_bits
+        .map(|b| b.clamp(MIN_HUFFMAN_BITS, MAX_HUFFMAN_BITS))
+        .unwrap_or_else(|| choose_huffman_bits(width, height, max_tiles));
+
+    let block_width = subsample_size(width, huffman_bits);
+    let block_height = subsample_size(height, huffman_bits);
+    let num_tiles = block_width * block_height;
+    if num_tiles <= 1 {
+        return None;
+    }
+
+    let (_, _, tile_hists) =
+        build_tile_histograms(argb, refs, width, height, cache_bits, huffman_bits);
+
+    // Build initial clusters for non-empty tiles while retaining original tile histograms for final
+    // reassignment and exact group rebuilding.
+    let mut tile_to_cluster = vec![u32::MAX; num_tiles];
+    let mut tile_green_used = vec![0usize; num_tiles];
+    let mut clusters: Vec<Cluster> = Vec::with_capacity(num_tiles);
+    for (tile_idx, hist) in tile_hists.iter().enumerate() {
+        let cluster = Cluster::from_histogram(hist.clone());
+        if cluster.token_count > 0 {
+            tile_green_used[tile_idx] = cluster.green_used;
+            tile_to_cluster[tile_idx] = clusters.len() as u32;
+            clusters.push(cluster);
+        }
+    }
+
+    if clusters.len() <= 1 {
+        return None;
+    }
+
+    // Stage A: deterministic 4x4x4 entropy-dominant binning when tile count is large.
+    if clusters.len() > BINNING_TILE_THRESHOLD {
+        bin_similar_clusters(&mut clusters);
+    }
+
+    // Stage B: deterministic agglomerative pairwise merging.
+    agglomerative_merge(&mut clusters);
+
+    // Collect surviving clusters (`alive == true`).
+    let alive_indices: Vec<usize> = clusters
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, c)| c.alive.then_some(idx))
+        .collect();
+    if alive_indices.len() <= 1 {
+        return None;
+    }
+
+    // Build initial HuffmanTreeGroups for surviving clusters and reassign each non-empty tile
+    // to its lowest-bit group (also handles tiles whose original cluster was merged in Stage A/B).
+    let initial_groups: Vec<HuffmanTreeGroup> = alive_indices
+        .iter()
+        .map(|&idx| clusters[idx].hist.build_trees_with_exact_cost(cache_bits).0)
+        .collect();
+
+    let mut raw_tile_group = vec![u16::MAX; num_tiles];
+    for (tile_idx, tile_hist) in tile_hists.iter().enumerate() {
+        if tile_to_cluster[tile_idx] == u32::MAX {
+            continue;
+        }
+        let g_used = tile_green_used[tile_idx];
+        let mut best_g = 0usize;
+        let mut best_bits = u64::MAX;
+        for (g, group) in initial_groups.iter().enumerate() {
+            let bits = score_tile_under_group(tile_hist, g_used, group);
+            if bits < best_bits {
+                best_bits = bits;
+                best_g = g;
+            }
+        }
+        raw_tile_group[tile_idx] = best_g as u16;
+    }
+
+    // Assign empty tiles (jumped across by multi-tile copies) to left/top neighbor for smooth
+    // entropy-image compression.
+    for ty in 0..block_height {
+        for tx in 0..block_width {
+            let idx = ty * block_width + tx;
+            if raw_tile_group[idx] == u16::MAX {
+                let neighbor = if tx > 0 && raw_tile_group[idx - 1] != u16::MAX {
+                    raw_tile_group[idx - 1]
+                } else if ty > 0 && raw_tile_group[idx - block_width] != u16::MAX {
+                    raw_tile_group[idx - block_width]
+                } else {
+                    0
+                };
+                raw_tile_group[idx] = neighbor;
+            }
+        }
+    }
+
+    // Compact active group IDs contiguously to `0..num_groups` in first-seen raster order so
+    // `max(entropy_image) == num_groups - 1` and nearby tiles share small consecutive IDs.
+    let mut remap = vec![u16::MAX; initial_groups.len()];
+    let mut tile_to_group = vec![0u16; num_tiles];
+    let mut num_groups = 0usize;
+    for (tile_idx, &old_g) in raw_tile_group.iter().enumerate() {
+        let old = usize::from(old_g);
+        let mapped = if remap[old] == u16::MAX {
+            let id = num_groups as u16;
+            remap[old] = id;
+            num_groups += 1;
+            id
+        } else {
+            remap[old]
+        };
+        tile_to_group[tile_idx] = mapped;
+    }
+
+    if num_groups <= 1 {
+        return None;
+    }
+
+    // Rebuild exact group histograms and Huffman trees strictly from the final tile assignments
+    // so every symbol emitted by every assigned tile is guaranteed present in its group's trees.
+    let mut final_hists = vec![HistogramSet::new(cache_bits); num_groups];
+    for (tile_idx, tile_hist) in tile_hists.iter().enumerate() {
+        if tile_to_cluster[tile_idx] == u32::MAX {
+            continue;
+        }
+        let g = usize::from(tile_to_group[tile_idx]);
+        let dst = &mut final_hists[g];
+        for (d, &s) in dst.green.iter_mut().zip(tile_hist.green.iter()) {
+            *d += s;
+        }
+        for i in 0..256 {
+            dst.red[i] += tile_hist.red[i];
+            dst.blue[i] += tile_hist.blue[i];
+            dst.alpha[i] += tile_hist.alpha[i];
+        }
+        for i in 0..NUM_DISTANCE_CODES {
+            dst.dist[i] += tile_hist.dist[i];
+        }
+    }
+
+    let mut groups = Vec::with_capacity(num_groups);
+    let mut groups_exact_bits = 0u64;
+    for hist in &final_hists {
+        let (trees, _) = hist.build_trees_with_exact_cost(cache_bits);
+        groups_exact_bits += exact_group_bits(hist, &trees);
+        groups.push(trees);
+    }
+
+    // Pack entropy image per RFC 9649 Section 3.5.3: A = 255, R = id >> 8, G = id & 0xff, B = 0.
+    let entropy_image_data: Vec<u32> = tile_to_group
+        .iter()
+        .map(|&id| pack_argb(255, (id >> 8) as u8, (id & 0xff) as u8, 0))
+        .collect();
+    let entropy_image_plan = select_subimage_stream_plan(
+        &entropy_image_data,
+        block_width,
+        ENTROPY_SUBIMAGE_CACHE_BITS,
+    );
+
+    // Exact bitstream bits:
+    //   1 (cache flag) + (4 if cache_bits > 0)
+    // + 1 (meta flag = 1) + 3 (huffman_bits - 2) + entropy_image_plan.exact_stream_bits
+    // + sum(group headers + payloads + extra bits)
+    let cache_header_bits = 1 + if cache_bits > 0 { 4 } else { 0 };
+    let meta_exact_bits =
+        cache_header_bits + 1 + 3 + entropy_image_plan.exact_stream_bits + groups_exact_bits;
+
+    if meta_exact_bits >= single_exact_bits {
+        return None;
+    }
+
+    Some((
+        MetaHuffmanPlan {
+            huffman_bits,
+            block_width,
+            tile_to_group,
+            entropy_image_data,
+            entropy_image_plan: Box::new(entropy_image_plan),
+            groups,
+        },
+        meta_exact_bits,
+    ))
+}
+
+fn bin_similar_clusters(clusters: &mut [Cluster]) {
+    let mut min_bpp = [f64::INFINITY; 3];
+    let mut max_bpp = [f64::NEG_INFINITY; 3];
+
+    for c in clusters.iter() {
+        let denom = f64::from(c.token_count.max(1));
+        for ch in 0..3 {
+            let bpp = c.ch_costs[ch] / denom;
+            if bpp < min_bpp[ch] {
+                min_bpp[ch] = bpp;
+            }
+            if bpp > max_bpp[ch] {
+                max_bpp[ch] = bpp;
+            }
+        }
+    }
+
+    let mut bin_rep = [usize::MAX; 64];
+    for idx in 0..clusters.len() {
+        let denom = f64::from(clusters[idx].token_count.max(1));
+        let mut bin = 0usize;
+        for ch in 0..3 {
+            let bpp = clusters[idx].ch_costs[ch] / denom;
+            let span = max_bpp[ch] - min_bpp[ch];
+            let q = if span > 1e-6 {
+                (((bpp - min_bpp[ch]) / span) * 3.999).clamp(0.0, 3.0) as usize
+            } else {
+                0
+            };
+            bin = (bin << 2) | q;
+        }
+
+        let rep = bin_rep[bin];
+        if rep == usize::MAX {
+            bin_rep[bin] = idx;
+        } else {
+            let delta = cluster_merge_delta(&clusters[rep], &clusters[idx]);
+            if delta < MERGE_PROFIT_MARGIN_BITS {
+                let (lo, hi) = clusters.split_at_mut(idx);
+                lo[rep].merge_from(&hi[0]);
+                hi[0].alive = false;
+            }
+        }
+    }
+}
+
+fn agglomerative_merge(clusters: &mut [Cluster]) {
+    let mut alive: Vec<usize> = clusters
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| c.alive.then_some(i))
+        .collect();
+    if alive.len() <= 1 {
+        return;
+    }
+
+    // When many clusters survive binning (e.g. high-entropy textures), run a fast deterministic
+    // neighbor-and-stride reduction pass before heap clustering so work stays O(N log N).
+    if alive.len() > EXACT_ALL_PAIRS_LIMIT {
+        for &stride in &[1usize, 2, 5, 13] {
+            let mut pos = 0usize;
+            while pos + stride < alive.len() {
+                let a = alive[pos];
+                let b = alive[pos + stride];
+                if clusters[a].alive && clusters[b].alive {
+                    let delta = cluster_merge_delta(&clusters[a], &clusters[b]);
+                    if delta < MERGE_PROFIT_MARGIN_BITS {
+                        let (lo, hi) = clusters.split_at_mut(b);
+                        lo[a].merge_from(&hi[0]);
+                        hi[0].alive = false;
+                    }
+                }
+                pos += 1;
+            }
+            alive.retain(|&i| clusters[i].alive);
+            if alive.len() <= EXACT_ALL_PAIRS_LIMIT {
+                break;
+            }
+        }
+    }
+
+    // Seed min-heap with exact all-pairs (when <= 96) or deterministic sorted-cost window pairs.
+    let mut heap = BinaryHeap::new();
+    let mut active_count = alive.len();
+
+    if active_count <= EXACT_ALL_PAIRS_LIMIT {
+        for ii in 0..alive.len() {
+            let a = alive[ii];
+            for &b in &alive[ii + 1..] {
+                let delta = cluster_merge_delta(&clusters[a], &clusters[b]);
+                if delta < MERGE_PROFIT_MARGIN_BITS {
+                    heap.push(MergeCandidate {
+                        delta,
+                        a: a as u32,
+                        b: b as u32,
+                        gen_a: clusters[a].generation,
+                        gen_b: clusters[b].generation,
+                    });
+                }
+            }
+        }
+    } else {
+        let mut by_cost = alive.clone();
+        by_cost.sort_by(|&i, &j| {
+            let ci: f64 = clusters[i].ch_costs.iter().sum();
+            let cj: f64 = clusters[j].ch_costs.iter().sum();
+            ci.total_cmp(&cj).then_with(|| i.cmp(&j))
+        });
+        const WINDOW: usize = 16;
+        for ii in 0..by_cost.len() {
+            let u = by_cost[ii];
+            let end = (ii + 1 + WINDOW).min(by_cost.len());
+            for &v in &by_cost[ii + 1..end] {
+                let (a, b) = if u < v { (u, v) } else { (v, u) };
+                let delta = cluster_merge_delta(&clusters[a], &clusters[b]);
+                if delta < MERGE_PROFIT_MARGIN_BITS {
+                    heap.push(MergeCandidate {
+                        delta,
+                        a: a as u32,
+                        b: b as u32,
+                        gen_a: clusters[a].generation,
+                        gen_b: clusters[b].generation,
+                    });
+                }
+            }
+        }
+    }
+
+    while active_count > 1 {
+        let Some(cand) = heap.pop() else {
+            break;
+        };
+        let a = cand.a as usize;
+        let b = cand.b as usize;
+        if !clusters[a].alive
+            || !clusters[b].alive
+            || clusters[a].generation != cand.gen_a
+            || clusters[b].generation != cand.gen_b
+        {
+            continue;
+        }
+        if cand.delta >= MERGE_PROFIT_MARGIN_BITS {
+            break;
+        }
+
+        let (lo, hi) = clusters.split_at_mut(b);
+        lo[a].merge_from(&hi[0]);
+        hi[0].alive = false;
+        active_count -= 1;
+
+        if active_count <= 1 {
+            break;
+        }
+
+        // Re-evaluate `a` against remaining alive clusters (all when <= 32, local window otherwise).
+        if active_count <= EXACT_ALL_PAIRS_LIMIT {
+            for &c in &alive {
+                if c == a || !clusters[c].alive {
+                    continue;
+                }
+                let (x, y) = if a < c { (a, c) } else { (c, a) };
+                let delta = cluster_merge_delta(&clusters[x], &clusters[y]);
+                if delta < MERGE_PROFIT_MARGIN_BITS {
+                    heap.push(MergeCandidate {
+                        delta,
+                        a: x as u32,
+                        b: y as u32,
+                        gen_a: clusters[x].generation,
+                        gen_b: clusters[y].generation,
+                    });
+                }
+            }
+        } else if let Ok(pos) = alive.binary_search(&a) {
+            let mut checked = 0usize;
+            for &c in alive[..pos].iter().rev() {
+                if !clusters[c].alive {
+                    continue;
+                }
+                let delta = cluster_merge_delta(&clusters[c], &clusters[a]);
+                if delta < MERGE_PROFIT_MARGIN_BITS {
+                    heap.push(MergeCandidate {
+                        delta,
+                        a: c as u32,
+                        b: a as u32,
+                        gen_a: clusters[c].generation,
+                        gen_b: clusters[a].generation,
+                    });
+                }
+                checked += 1;
+                if checked >= 12 {
+                    break;
+                }
+            }
+            checked = 0;
+            for &c in &alive[pos + 1..] {
+                if !clusters[c].alive {
+                    continue;
+                }
+                let delta = cluster_merge_delta(&clusters[a], &clusters[c]);
+                if delta < MERGE_PROFIT_MARGIN_BITS {
+                    heap.push(MergeCandidate {
+                        delta,
+                        a: a as u32,
+                        b: c as u32,
+                        gen_a: clusters[a].generation,
+                        gen_b: clusters[c].generation,
+                    });
+                }
+                checked += 1;
+                if checked >= 12 {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+    use crate::lossless::encoder::bit_writer::BitWriter;
+    use crate::lossless::encoder::config::EncodeConfig;
+    use crate::lossless::encoder::encode_frame_lossless_with_config;
+    use crate::lossless::encoder::stream_plan::{select_stream_plan_with_config, EntropyCoding};
+    use crate::{ColorType, WebPDecoder};
+
+    fn assert_dual_decode_rgb(encoded: &[u8], w: u32, h: u32, expected_rgb: &[u8]) {
+        let mut dec = WebPDecoder::new(Cursor::new(encoded)).unwrap();
+        assert_eq!(dec.dimensions(), (w, h));
+        let mut ours = vec![0u8; expected_rgb.len()];
+        dec.read_image(&mut ours).unwrap();
+        assert_eq!(ours, expected_rgb, "image-webp decode mismatch");
+
+        let lw = webp::Decoder::new(encoded)
+            .decode()
+            .expect("libwebp decode failed");
+        assert_eq!((lw.width(), lw.height()), (w, h));
+        assert_eq!(&*lw, expected_rgb, "libwebp decode mismatch");
+    }
+
+    #[test]
+    fn meta_huffman_beats_single_tree_on_composite_image_and_roundtrips_dual_decoder() {
+        // 128x128 composite image with 4 spatially distinct regions:
+        // top-left: red/black checkerboard; top-right: high-entropy green/blue texture;
+        // bottom-left: smooth diagonal gradient; bottom-right: repeated 2D motif.
+        let w = 128usize;
+        let h = 128usize;
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rgb = Vec::with_capacity(w * h * 3);
+        for y in 0..h {
+            for x in 0..w {
+                let (r, g, b) = match (x >= 64, y >= 64) {
+                    (false, false) => {
+                        if (x ^ y) & 1 == 0 {
+                            (220, 10, 15)
+                        } else {
+                            (15, 5, 10)
+                        }
+                    }
+                    (true, false) => {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        (10, (state & 0xff) as u8, ((state >> 8) & 0xff) as u8)
+                    }
+                    (false, true) => {
+                        let v = ((x * 3 + y * 2) & 0xff) as u8;
+                        (v, v.wrapping_add(80), 255 - v)
+                    }
+                    (true, true) => {
+                        let px = (x % 8) as u8;
+                        let py = (y % 8) as u8;
+                        (px * 30, py * 30, (px ^ py) * 32)
+                    }
+                };
+                rgb.extend_from_slice(&[r, g, b]);
+            }
+        }
+
+        let mut cfg_single = EncodeConfig::balanced();
+        cfg_single.use_meta_huffman = false;
+        let mut out_single = Vec::new();
+        encode_frame_lossless_with_config(
+            &mut out_single,
+            &rgb,
+            w as u32,
+            h as u32,
+            ColorType::Rgb8,
+            cfg_single,
+            false,
+        )
+        .unwrap();
+
+        let mut cfg_meta = EncodeConfig::balanced();
+        cfg_meta.use_meta_huffman = true;
+        cfg_meta.meta_huffman_bits = Some(4);
+        let mut out_meta = Vec::new();
+        encode_frame_lossless_with_config(
+            &mut out_meta,
+            &rgb,
+            w as u32,
+            h as u32,
+            ColorType::Rgb8,
+            cfg_meta,
+            false,
+        )
+        .unwrap();
+
+        assert!(
+            out_meta.len() < out_single.len(),
+            "expected Meta-Huffman ({} B) to strictly beat single-tree ({} B)",
+            out_meta.len(),
+            out_single.len()
+        );
+        // Verify dual decoding (wrapped in RIFF VP8L container).
+        let wrap_vp8l = |vp8l: &[u8]| {
+            let mut webp = Vec::with_capacity(20 + vp8l.len() + 1);
+            let padded = vp8l.len() + (vp8l.len() & 1);
+            webp.extend_from_slice(b"RIFF");
+            webp.extend_from_slice(&((12 + padded) as u32).to_le_bytes());
+            webp.extend_from_slice(b"WEBPVP8L");
+            webp.extend_from_slice(&(vp8l.len() as u32).to_le_bytes());
+            webp.extend_from_slice(vp8l);
+            if vp8l.len() & 1 == 1 {
+                webp.push(0);
+            }
+            webp
+        };
+        assert_dual_decode_rgb(&wrap_vp8l(&out_meta), w as u32, h as u32, &rgb);
+    }
+
+    #[test]
+    fn meta_huffman_handles_cross_tile_copies_and_non_aligned_dimensions() {
+        for &(w, h) in &[(17usize, 19usize), (100, 73)] {
+            let mut rgb = Vec::with_capacity(w * h * 3);
+            let mut state = 0x1234_5678_9abc_def0u64 ^ ((w as u64) << 8) ^ (h as u64);
+            for y in 0..h {
+                for x in 0..w {
+                    if y < h / 2 {
+                        // Repeating 24-pixel horizontal pattern guaranteeing cross-tile copies.
+                        let k = (x % 24) as u8;
+                        rgb.extend_from_slice(&[
+                            k.wrapping_mul(10),
+                            255 - k.wrapping_mul(9),
+                            k.wrapping_mul(17) ^ 0x55,
+                        ]);
+                    } else {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        rgb.extend_from_slice(&[
+                            (state & 0x7f) as u8,
+                            ((state >> 8) & 0x3f) as u8,
+                            200,
+                        ]);
+                    }
+                }
+            }
+            let mut cfg = EncodeConfig::balanced();
+            cfg.use_meta_huffman = true;
+            cfg.meta_huffman_bits = Some(2); // 4x4 tiles, non-aligned with 17, 19, 100, 73
+
+            let mut vp8l = Vec::new();
+            encode_frame_lossless_with_config(
+                &mut vp8l,
+                &rgb,
+                w as u32,
+                h as u32,
+                ColorType::Rgb8,
+                cfg,
+                false,
+            )
+            .unwrap();
+
+            let mut webp = Vec::new();
+            let padded = vp8l.len() + (vp8l.len() & 1);
+            webp.extend_from_slice(b"RIFF");
+            webp.extend_from_slice(&((12 + padded) as u32).to_le_bytes());
+            webp.extend_from_slice(b"WEBPVP8L");
+            webp.extend_from_slice(&(vp8l.len() as u32).to_le_bytes());
+            webp.extend_from_slice(&vp8l);
+            if vp8l.len() & 1 == 1 {
+                webp.push(0);
+            }
+            assert_dual_decode_rgb(&webp, w as u32, h as u32, &rgb);
+        }
+    }
+
+    #[test]
+    fn meta_huffman_supports_more_than_256_groups_with_high_byte_r_packing() {
+        // 136x136 with huffman_bits = 3 (8x8 tiles -> 17x17 = 289 tiles).
+        // Give each tile `k` a distinct pair of colors so merging any two tiles increases bit cost,
+        // forcing > 256 Huffman groups and exercising R = (id >> 8), G = (id & 0xff) packing.
+        let w = 136usize;
+        let h = 136usize;
+        let mut argb = vec![0u32; w * h];
+        let mut rgb = vec![0u8; w * h * 3];
+        for ty in 0..17usize {
+            for tx in 0..17usize {
+                let id = ty * 17 + tx;
+                // Distinct (r, g, b) pair per tile with non-repeating checkerboard so LZ77 stays
+                // literal and each tile wants its own 2-symbol SimpleTwo trees.
+                let r0 = ((id * 37 + 11) & 0xff) as u8;
+                let g0 = ((id * 73 + 29) & 0xff) as u8;
+                let b0 = ((id * 113 + 53) & 0xff) as u8;
+                let r1 = r0.wrapping_add(127);
+                let g1 = g0.wrapping_add(97);
+                let b1 = b0.wrapping_add(61);
+                let mut lcg = (id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x55aa_1234;
+                for dy in 0..8usize {
+                    for dx in 0..8usize {
+                        lcg ^= lcg << 13;
+                        lcg ^= lcg >> 7;
+                        lcg ^= lcg << 17;
+                        let (r, g, b) = if lcg & 1 == 0 {
+                            (r0, g0, b0)
+                        } else {
+                            (r1, g1, b1)
+                        };
+                        let x = tx * 8 + dx;
+                        let y = ty * 8 + dy;
+                        let idx = y * w + x;
+                        argb[idx] = pack_argb(255, r, g, b);
+                        rgb[idx * 3] = r;
+                        rgb[idx * 3 + 1] = g;
+                        rgb[idx * 3 + 2] = b;
+                    }
+                }
+            }
+        }
+
+        let mut cfg = EncodeConfig::balanced();
+        cfg.use_meta_huffman = true;
+        cfg.meta_huffman_bits = Some(3);
+        cfg.max_cache_bits = 0;
+        cfg.lz77_chain_depth = 0;
+
+        let plan = select_stream_plan_with_config(&argb, w, h, true, cfg);
+        let EntropyCoding::Meta(ref meta) = plan.coding else {
+            panic!("expected Meta-Huffman to be selected");
+        };
+        assert!(
+            meta.groups.len() > 256,
+            "expected > 256 Huffman groups to exercise high-byte R packing, got {}",
+            meta.groups.len()
+        );
+        assert!(
+            meta.entropy_image_data
+                .iter()
+                .any(|&p| ((p >> 16) & 0xff) > 0),
+            "expected at least one entropy-image pixel with non-zero high byte in R"
+        );
+
+        // Serialize full VP8L frame directly and verify both decoders match bit-for-bit!
+        let mut vp8l = Vec::new();
+        {
+            let mut bw = BitWriter::new(&mut vp8l);
+            bw.write_bits(0x2f, 8).unwrap();
+            bw.write_bits((w - 1) as u64, 14).unwrap();
+            bw.write_bits((h - 1) as u64, 14).unwrap();
+            bw.write_bit(false).unwrap();
+            bw.write_bits(0, 3).unwrap();
+            bw.write_bit(false).unwrap(); // no transforms
+            crate::lossless::encoder::write_image_stream_plan(&mut bw, &argb, &plan, w, true, true)
+                .unwrap();
+            bw.flush().unwrap();
+        }
+        let mut webp = Vec::new();
+        let padded = vp8l.len() + (vp8l.len() & 1);
+        webp.extend_from_slice(b"RIFF");
+        webp.extend_from_slice(&((12 + padded) as u32).to_le_bytes());
+        webp.extend_from_slice(b"WEBPVP8L");
+        webp.extend_from_slice(&(vp8l.len() as u32).to_le_bytes());
+        webp.extend_from_slice(&vp8l);
+        if vp8l.len() & 1 == 1 {
+            webp.push(0);
+        }
+        assert_dual_decode_rgb(&webp, w as u32, h as u32, &rgb);
+    }
+}

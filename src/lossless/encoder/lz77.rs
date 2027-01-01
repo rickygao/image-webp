@@ -22,9 +22,11 @@ const HASH_BITS: u32 = 16;
 const HASH_SIZE: usize = 1 << HASH_BITS;
 const HASH_SENTINEL: u32 = u32::MAX;
 
-/// Maximum hash-chain steps per position for Standard LZ77 and Box local-2D modes.
-pub(crate) const STANDARD_MAX_CHAIN: usize = 32;
+/// Maximum hash-chain steps for Box local-2D mode.
 pub(crate) const BOX_MAX_CHAIN: usize = 16;
+
+#[cfg(test)]
+pub(crate) const STANDARD_MAX_CHAIN: usize = 32;
 
 /// Early-stop match length once a very long match is already found.
 const GOOD_ENOUGH_MATCH_LEN: usize = 128;
@@ -32,8 +34,26 @@ const GOOD_ENOUGH_MATCH_LEN: usize = 128;
 /// Maximum match length for which lazy lookahead at `pos + 1` is attempted.
 const LAZY_MAX_LEN: usize = 32;
 
-/// Number of closest 2D neighborhood entries checked for 1-pixel copies in Box mode.
-const BOX_SINGLE_PIXEL_NEIGHBORS: usize = 16;
+/// Number of closest 2D neighborhood entries checked for 1-pixel copies in Box/DP modes.
+pub(crate) const BOX_SINGLE_PIXEL_NEIGHBORS: usize = 16;
+
+/// Precomputes valid positive 1-pixel 2D neighbor distances for `xsize` into `buf`,
+/// returning the number of populated entries.
+pub(crate) fn precompute_box_dists(
+    xsize: usize,
+    buf: &mut [usize; BOX_SINGLE_PIXEL_NEIGHBORS],
+) -> usize {
+    let mut len = 0usize;
+    let xsize_i = xsize as i32;
+    for &(xi, yi) in DISTANCE_MAP.iter().take(BOX_SINGLE_PIXEL_NEIGHBORS) {
+        let d = i32::from(xi) + i32::from(yi) * xsize_i;
+        if d >= 1 {
+            buf[len] = d as usize;
+            len += 1;
+        }
+    }
+    len
+}
 
 /// Lazy match score margin: deferring a match at `pos` to `pos + 1` must gain more than
 /// roughly one literal's worth of score (`len * 8 - dist_bits`).
@@ -415,6 +435,148 @@ impl SlidingHashChain {
             None
         }
     }
+
+    /// Enumerates non-dominated `(match_len, dist)` candidates at `pos` for TraceBack Optimal DP
+    /// (`self.inserted_up_to` must be `<= pos`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn for_each_dp_match<F: FnMut(usize, usize)>(
+        &self,
+        argb: &[u32],
+        pos: usize,
+        max_len: usize,
+        xsize: usize,
+        use_distance_map: bool,
+        max_chain: usize,
+        mut emit: F,
+    ) {
+        if pos == 0 || max_len == 0 {
+            return;
+        }
+        debug_assert!(self.inserted_up_to <= pos);
+
+        let window_limit = self.max_window.min(pos);
+        if window_limit == 0 {
+            return;
+        }
+
+        let max_2d_dist = if use_distance_map {
+            (7 * xsize + 8).min(window_limit)
+        } else {
+            0
+        };
+
+        let mut best_far_len = 1usize;
+        let mut best_overall_len = 0usize;
+
+        // 1. Direct immediate 2D neighbors (catch len >= 1 and strong horizontal/vertical copies).
+        let mut check_direct = |dist: usize| {
+            if dist == 0 || dist > window_limit {
+                return;
+            }
+            let cand = pos - dist;
+            if argb[cand] != argb[pos] {
+                return;
+            }
+            let len = match_len(argb, cand, pos, max_len);
+            if dist > max_2d_dist && len > best_far_len {
+                best_far_len = len;
+            }
+            if len > best_overall_len {
+                best_overall_len = len;
+            }
+            emit(len, dist);
+        };
+
+        check_direct(1);
+        if use_distance_map && xsize > 1 {
+            check_direct(xsize);
+            if xsize > 2 {
+                check_direct(xsize - 1);
+            }
+            check_direct(xsize + 1);
+        }
+
+        if max_len < 2 || best_overall_len >= GOOD_ENOUGH_MATCH_LEN || best_overall_len == max_len {
+            return;
+        }
+
+        // 2. Walk 2-pixel hash chain in strictly increasing distance order.
+        let p0 = argb[pos];
+        let p1 = argb[pos + 1];
+        let h = hash_pair(p0, p1);
+        let mut cur = self.head[h];
+        let mut steps = 0usize;
+        let mut chain_budget = max_chain;
+        let ring_mask = self.ring_mask;
+
+        while cur != HASH_SENTINEL && steps < chain_budget {
+            let cand = cur as usize;
+            if cand >= pos {
+                break;
+            }
+            let dist = pos - cand;
+            if dist > window_limit {
+                break;
+            }
+            if dist > 131_072 && steps >= 8 {
+                break;
+            }
+            if dist > 32_768 && steps >= 16 {
+                break;
+            }
+            steps += 1;
+            cur = self.prev[cand & ring_mask];
+
+            if argb[cand] != p0 || argb[cand + 1] != p1 {
+                continue;
+            }
+
+            if dist > max_2d_dist {
+                // Outside the 2D distance map, `plane_code = dist + 120` increases monotonically
+                // with `dist`, so any match with `len <= best_far_len` is strictly dominated.
+                if best_far_len >= max_len {
+                    break;
+                }
+                if argb[cand + best_far_len] != argb[pos + best_far_len] {
+                    continue;
+                }
+                let len = 2 + match_len(argb, cand + 2, pos + 2, max_len - 2);
+                if len > best_far_len {
+                    best_far_len = len;
+                    if len > best_overall_len {
+                        best_overall_len = len;
+                    }
+                    emit(len, dist);
+                    if best_far_len >= GOOD_ENOUGH_MATCH_LEN || best_far_len == max_len {
+                        break;
+                    }
+                    if best_overall_len >= 24 {
+                        chain_budget = chain_budget.min((max_chain / 2).max(8));
+                    }
+                }
+            } else {
+                // Inside the 2D map, check tail match once we already have a strong match so
+                // repeated UI spans do not repeatedly scan long non-improving matches.
+                if best_overall_len >= 16
+                    && best_overall_len < max_len
+                    && argb[cand + best_overall_len] != argb[pos + best_overall_len]
+                {
+                    continue;
+                }
+                let len = 2 + match_len(argb, cand + 2, pos + 2, max_len - 2);
+                if len > best_overall_len {
+                    best_overall_len = len;
+                }
+                emit(len, dist);
+                if len >= GOOD_ENOUGH_MATCH_LEN || len == max_len {
+                    break;
+                }
+                if best_overall_len >= 24 {
+                    chain_budget = chain_budget.min((max_chain / 2).max(8));
+                }
+            }
+        }
+    }
 }
 
 #[inline(always)]
@@ -516,19 +678,12 @@ pub(crate) fn find_lz77_refs_into(
     out.clear();
     chain.reset();
 
-    // Precompute valid positive 1-pixel 2D neighbor offsets once for Box mode.
     let mut box_dists_buf = [0usize; BOX_SINGLE_PIXEL_NEIGHBORS];
-    let mut box_dists_len = 0usize;
-    if box_only {
-        let xsize_i = xsize as i32;
-        for &(xi, yi) in DISTANCE_MAP.iter().take(BOX_SINGLE_PIXEL_NEIGHBORS) {
-            let d = i32::from(xi) + i32::from(yi) * xsize_i;
-            if d >= 1 {
-                box_dists_buf[box_dists_len] = d as usize;
-                box_dists_len += 1;
-            }
-        }
-    }
+    let box_dists_len = if box_only {
+        precompute_box_dists(xsize, &mut box_dists_buf)
+    } else {
+        0
+    };
     let box_dists = &box_dists_buf[..box_dists_len];
 
     let n = argb.len();
