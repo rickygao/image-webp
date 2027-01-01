@@ -1,4 +1,4 @@
-use std::io::{self, Write};
+use std::io::Write;
 use std::num::NonZeroU8;
 
 use crate::{ColorType, EncodingError};
@@ -151,25 +151,25 @@ impl Default for EncoderParams {
 }
 
 #[cfg(test)]
-pub(crate) fn encode_image_stream<W: Write>(
-    w: &mut BitWriter<W>,
+pub(crate) fn encode_image_stream(
+    w: &mut BitWriter,
     argb: &[u32],
     width: usize,
     height: usize,
     is_argb_img: bool,
     max_cache_bits: u8,
-) -> io::Result<()> {
+) {
     debug_assert_eq!(width * height, argb.len());
     let plan = stream_plan::select_best_stream_plan(argb, width, is_argb_img, max_cache_bits);
-    write_image_stream_plan(w, argb, &plan, width, is_argb_img)
+    write_image_stream_plan(w, argb, &plan, width, is_argb_img);
 }
 
-fn write_emitted_token<W: Write>(
-    w: &mut BitWriter<W>,
+fn write_emitted_token(
+    w: &mut BitWriter,
     group: &HuffmanTreeGroup,
     width: usize,
     tok: EmittedToken,
-) -> io::Result<()> {
+) {
     match tok {
         EmittedToken::Literal(pixel) => {
             let (cg, lg) = group.green.encode(usize::from(argb_green(pixel)));
@@ -181,13 +181,13 @@ fn write_emitted_token<W: Write>(
                 | (u64::from(cr) << lg)
                 | (u64::from(cb) << (lg + lr))
                 | (u64::from(ca) << (lg + lr + lb));
-            w.write_bits(bits, lg + lr + lb + la)
+            w.write_bits(bits, lg + lr + lb + la);
         }
         EmittedToken::CacheIdx(idx) => {
             let (c, l) = group
                 .green
                 .encode(NUM_GREEN_AND_LENGTH_CODES + usize::from(idx));
-            w.write_bits(u64::from(c), l)
+            w.write_bits(u64::from(c), l);
         }
         EmittedToken::Copy { len, dist } => {
             let (len_sym, len_eb, len_ev) = prefix_encode(u32::from(len));
@@ -202,34 +202,34 @@ fn write_emitted_token<W: Write>(
                 | (u64::from(len_ev) << lg)
                 | (u64::from(cd) << (lg + len_eb))
                 | (u64::from(dist_ev) << (lg + len_eb + ld));
-            w.write_bits(bits, lg + len_eb + ld + dist_eb)
+            w.write_bits(bits, lg + len_eb + ld + dist_eb);
         }
     }
 }
 
-pub(crate) fn write_image_stream_plan<W: Write>(
-    w: &mut BitWriter<W>,
+pub(crate) fn write_image_stream_plan(
+    w: &mut BitWriter,
     argb: &[u32],
     plan: &BestStreamPlan,
     width: usize,
     is_argb_img: bool,
-) -> io::Result<()> {
+) {
     if plan.cache_bits > 0 {
-        w.write_bit(true)?;
-        w.write_bits(u64::from(plan.cache_bits), 4)?;
+        w.write_bit(true);
+        w.write_bits(u64::from(plan.cache_bits), 4);
     } else {
-        w.write_bit(false)?;
+        w.write_bit(false);
     }
 
     match &plan.coding {
         EntropyCoding::Single(trees) => {
             if is_argb_img {
-                w.write_bit(false)?;
+                w.write_bit(false);
             }
-            trees.write_headers(w)?;
+            trees.write_headers(w);
 
             if plan.cache_bits == 0 && trees.is_uniform_literal() {
-                return Ok(());
+                return;
             }
 
             let mut cache = (plan.cache_bits > 0).then(|| ColorCache::new(plan.cache_bits));
@@ -240,22 +240,22 @@ pub(crate) fn write_image_stream_plan<W: Write>(
                 width,
                 cache.as_mut(),
                 |tok| write_emitted_token(w, trees, width, tok),
-            )
+            );
         }
         EntropyCoding::Meta(meta) => {
             debug_assert!(is_argb_img);
-            w.write_bit(true)?;
-            w.write_bits(u64::from(meta.huffman_bits - 2), 3)?;
+            w.write_bit(true);
+            w.write_bits(u64::from(meta.huffman_bits - 2), 3);
             write_image_stream_plan(
                 w,
                 &meta.entropy_image_data,
                 &meta.entropy_image_plan,
                 meta.block_width,
                 false,
-            )?;
+            );
 
             for group in &meta.groups {
-                group.write_headers(w)?;
+                group.write_headers(w);
             }
 
             let huffman_bits = meta.huffman_bits;
@@ -273,7 +273,7 @@ pub(crate) fn write_image_stream_plan<W: Write>(
                 |tok| {
                     let tile_idx = (y >> huffman_bits) * block_width + (x >> huffman_bits);
                     let group = &meta.groups[usize::from(meta.tile_to_group[tile_idx])];
-                    write_emitted_token(w, group, width, tok)?;
+                    write_emitted_token(w, group, width, tok);
                     match tok {
                         EmittedToken::Literal(_) | EmittedToken::CacheIdx(_) => {
                             x += 1;
@@ -290,11 +290,18 @@ pub(crate) fn write_image_stream_plan<W: Write>(
                             }
                         }
                     }
-                    Ok(())
                 },
-            )
+            );
         }
     }
+}
+
+fn write_vp8l_header(w: &mut BitWriter, width: u32, height: u32, is_alpha: bool) {
+    w.write_bits(0x2f, 8);
+    w.write_bits(u64::from(width) - 1, 14);
+    w.write_bits(u64::from(height) - 1, 14);
+    w.write_bit(is_alpha);
+    w.write_bits(0x0, 3);
 }
 
 fn detect_uniform_pixel(data: &[u8], color: ColorType, exact: bool) -> Option<u32> {
@@ -364,7 +371,7 @@ pub(crate) fn encode_frame_lossless<W: Write>(
 }
 
 pub(crate) fn encode_frame_lossless_with_config<W: Write>(
-    writer: W,
+    mut writer: W,
     data: &[u8],
     width: u32,
     height: u32,
@@ -372,8 +379,6 @@ pub(crate) fn encode_frame_lossless_with_config<W: Write>(
     config: EncodeConfig,
     implicit_dimensions: bool,
 ) -> Result<(), EncodingError> {
-    let w = &mut BitWriter::new(writer);
-
     let (is_alpha, bytes_per_pixel) = match color {
         ColorType::L8 => (false, 1),
         ColorType::La8 => (true, 2),
@@ -390,26 +395,26 @@ pub(crate) fn encode_frame_lossless_with_config<W: Write>(
         return Err(EncodingError::InvalidDimensions);
     }
 
-    if !implicit_dimensions {
-        w.write_bits(0x2f, 8)?;
-        w.write_bits(u64::from(width) - 1, 14)?;
-        w.write_bits(u64::from(height) - 1, 14)?;
-
-        w.write_bit(is_alpha)?;
-        w.write_bits(0x0, 3)?;
-    }
+    let header_bytes = if implicit_dimensions { 0 } else { 5 };
 
     if let Some(uniform_argb) = detect_uniform_pixel(data, color, config.exact) {
         let uniform_plan = BestStreamPlan::uniform(uniform_argb, true);
-        write_transforms(w, &[])?;
+        let total_bytes = header_bytes + (1 + uniform_plan.exact_stream_bits).div_ceil(8) as usize;
+        let mut w = BitWriter::with_capacity(total_bytes);
+        if !implicit_dimensions {
+            write_vp8l_header(&mut w, width, height, is_alpha);
+        }
+        write_transforms(&mut w, &[]);
         write_image_stream_plan(
-            w,
+            &mut w,
             FramePixels::Uniform.as_slice(),
             &uniform_plan,
             width as usize,
             true,
-        )?;
-        w.flush()?;
+        );
+        let bytes = w.finish();
+        debug_assert_eq!(bytes.len(), total_bytes);
+        writer.write_all(&bytes)?;
         return Ok(());
     }
 
@@ -430,17 +435,27 @@ pub(crate) fn encode_frame_lossless_with_config<W: Write>(
     };
 
     let plan = select_best_transform_plan(pixels, width as usize, height as usize, color, config);
-
-    write_transforms(w, &plan.transforms)?;
-    write_image_stream_plan(w, plan.pixels.as_slice(), &plan.main_plan, plan.width, true)?;
-
-    w.flush()?;
+    let total_bytes = header_bytes + plan.total_bits.div_ceil(8) as usize;
+    let mut w = BitWriter::with_capacity(total_bytes);
+    if !implicit_dimensions {
+        write_vp8l_header(&mut w, width, height, is_alpha);
+    }
+    write_transforms(&mut w, &plan.transforms);
+    write_image_stream_plan(
+        &mut w,
+        plan.pixels.as_slice(),
+        &plan.main_plan,
+        plan.width,
+        true,
+    );
+    let bytes = w.finish();
+    debug_assert_eq!(bytes.len(), total_bytes);
+    writer.write_all(&bytes)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::convert::Infallible;
     use std::io::Cursor;
 
     use super::color_cache::MAX_COLOR_CACHE_BITS;
@@ -504,17 +519,9 @@ mod tests {
         let tokens = TokenSource::Explicit(refs);
         let mut hist = HistogramSet::new(cache_bits);
         let mut cache = (cache_bits > 0).then(|| ColorCache::new(cache_bits));
-        let Ok(()) = stream_tokens_with_cache::<Infallible, _>(
-            argb,
-            &tokens,
-            cache_bits,
-            width,
-            cache.as_mut(),
-            |tok| {
-                hist.add_emitted(tok, width);
-                Ok(())
-            },
-        );
+        stream_tokens_with_cache(argb, &tokens, cache_bits, width, cache.as_mut(), |tok| {
+            hist.add_emitted(tok, width);
+        });
         let (trees, exact_bits) = hist.build_trees_with_exact_cost(cache_bits);
         BestStreamPlan {
             tokens,
@@ -531,19 +538,11 @@ mod tests {
         height: u32,
         plan: &BestStreamPlan,
     ) -> Vec<u8> {
-        let mut vp8l = Vec::new();
-        {
-            let mut w = BitWriter::new(&mut vp8l);
-            w.write_bits(0x2f, 8).unwrap();
-            w.write_bits(u64::from(width) - 1, 14).unwrap();
-            w.write_bits(u64::from(height) - 1, 14).unwrap();
-            w.write_bit(true).unwrap(); // alpha used
-            w.write_bits(0, 3).unwrap(); // version
-            w.write_bit(false).unwrap(); // no transforms
-            write_image_stream_plan(&mut w, argb, plan, width as usize, true).unwrap();
-            w.flush().unwrap();
-        }
-        wrap_vp8l_in_riff(&vp8l)
+        let mut w = BitWriter::new();
+        write_vp8l_header(&mut w, width, height, true);
+        w.write_bit(false); // no transforms
+        write_image_stream_plan(&mut w, argb, plan, width as usize, true);
+        wrap_vp8l_in_riff(&w.finish())
     }
 
     fn make_zero_leading_test_argb(width: usize, height: usize) -> Vec<u32> {
@@ -595,7 +594,7 @@ mod tests {
             let mut first_token = None;
             let mut cache = ColorCache::new(cache_bits);
             let base_tokens = TokenSource::Explicit(base_refs.clone());
-            let Ok(()) = stream_tokens_with_cache::<Infallible, _>(
+            stream_tokens_with_cache(
                 &argb,
                 &base_tokens,
                 cache_bits,
@@ -605,7 +604,6 @@ mod tests {
                     if first_token.is_none() {
                         first_token = Some(tok);
                     }
-                    Ok(())
                 },
             );
             assert_eq!(first_token, Some(EmittedToken::Literal(0x0000_0000)));
@@ -760,16 +758,13 @@ mod tests {
         // Confirm the sub-image plan emits a real 2D-mapped copy (`plane_code <= 120`).
         let pred_plan = select_best_stream_plan(&pred_argb, pred_w, false, 4);
         let mut pred_has_2d_copy = false;
-        let Ok(()) = pred_plan
-            .tokens
-            .for_each_token::<Infallible, _>(&pred_argb, |t| {
-                if let RefToken::Copy { dist, .. } = t {
-                    if distance_to_plane_code(pred_w, dist as usize) <= 120 {
-                        pred_has_2d_copy = true;
-                    }
+        pred_plan.tokens.for_each_token(&pred_argb, |t| {
+            if let RefToken::Copy { dist, .. } = t {
+                if distance_to_plane_code(pred_w, dist as usize) <= 120 {
+                    pred_has_2d_copy = true;
                 }
-                Ok(())
-            });
+            }
+        });
         assert!(
             pred_has_2d_copy,
             "expected repeating predictor sub-image to emit 2D distance-mapped backward copies"
@@ -820,28 +815,20 @@ mod tests {
             }
         }
 
-        let mut vp8l = Vec::new();
-        {
-            let mut w = BitWriter::new(&mut vp8l);
-            w.write_bits(0x2f, 8).unwrap();
-            w.write_bits((width - 1) as u64, 14).unwrap();
-            w.write_bits((height - 1) as u64, 14).unwrap();
-            w.write_bit(true).unwrap();
-            w.write_bits(0, 3).unwrap();
+        let mut w = BitWriter::new();
+        write_vp8l_header(&mut w, width as u32, height as u32, true);
 
-            // Transform present (1), type = 0 (predictor, 2 bits), size_bits - 2 = 0 (3 bits)
-            w.write_bit(true).unwrap();
-            w.write_bits(0, 2).unwrap();
-            w.write_bits(u64::from(size_bits - 2), 3).unwrap();
-            write_image_stream_plan(&mut w, &pred_argb, &pred_plan, pred_w, false).unwrap();
+        // Transform present (1), type = 0 (predictor, 2 bits), size_bits - 2 = 0 (3 bits)
+        w.write_bit(true);
+        w.write_bits(0, 2);
+        w.write_bits(u64::from(size_bits - 2), 3);
+        write_image_stream_plan(&mut w, &pred_argb, &pred_plan, pred_w, false);
 
-            // End of transforms
-            w.write_bit(false).unwrap();
-            // Main ARGB image stream
-            encode_image_stream(&mut w, &residuals, width, height, true, 4).unwrap();
-            w.flush().unwrap();
-        }
-        let webp = wrap_vp8l_in_riff(&vp8l);
+        // End of transforms
+        w.write_bit(false);
+        // Main ARGB image stream
+        encode_image_stream(&mut w, &residuals, width, height, true, 4);
+        let webp = wrap_vp8l_in_riff(&w.finish());
         assert_dual_decode_rgba(&webp, width as u32, height as u32, &expected_argb);
     }
 

@@ -2,7 +2,6 @@
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
-use std::convert::Infallible;
 
 use super::color_cache::ColorCache;
 use super::config::EncodeConfig;
@@ -300,34 +299,26 @@ fn build_tile_histograms(
     let huffman_bits = grid.huffman_bits;
     let block_width = grid.block_width;
 
-    let Ok(()) = stream_tokens_with_cache::<Infallible, _>(
-        argb,
-        tokens,
-        cache_bits,
-        width,
-        cache.as_mut(),
-        |tok| {
-            let tile_idx = (y >> huffman_bits) * block_width + (x >> huffman_bits);
-            tile_hists[tile_idx].add_emitted(tok, width);
-            match tok {
-                EmittedToken::Literal(_) | EmittedToken::CacheIdx(_) => {
-                    x += 1;
-                    if x == width {
-                        x = 0;
-                        y += 1;
-                    }
-                }
-                EmittedToken::Copy { len, .. } => {
-                    x += usize::from(len);
-                    if x >= width {
-                        y += x / width;
-                        x %= width;
-                    }
+    stream_tokens_with_cache(argb, tokens, cache_bits, width, cache.as_mut(), |tok| {
+        let tile_idx = (y >> huffman_bits) * block_width + (x >> huffman_bits);
+        tile_hists[tile_idx].add_emitted(tok, width);
+        match tok {
+            EmittedToken::Literal(_) | EmittedToken::CacheIdx(_) => {
+                x += 1;
+                if x == width {
+                    x = 0;
+                    y += 1;
                 }
             }
-            Ok(())
-        },
-    );
+            EmittedToken::Copy { len, .. } => {
+                x += usize::from(len);
+                if x >= width {
+                    y += x / width;
+                    x %= width;
+                }
+            }
+        }
+    });
 
     tile_hists
 }
@@ -1063,19 +1054,15 @@ mod tests {
         );
 
         // Serialize full VP8L frame directly and verify both decoders match bit-for-bit!
-        let mut vp8l = Vec::new();
-        {
-            let mut bw = BitWriter::new(&mut vp8l);
-            bw.write_bits(0x2f, 8).unwrap();
-            bw.write_bits((w - 1) as u64, 14).unwrap();
-            bw.write_bits((h - 1) as u64, 14).unwrap();
-            bw.write_bit(false).unwrap();
-            bw.write_bits(0, 3).unwrap();
-            bw.write_bit(false).unwrap(); // no transforms
-            crate::lossless::encoder::write_image_stream_plan(&mut bw, &argb, &plan, w, true)
-                .unwrap();
-            bw.flush().unwrap();
-        }
+        let mut bw = BitWriter::new();
+        bw.write_bits(0x2f, 8);
+        bw.write_bits((w - 1) as u64, 14);
+        bw.write_bits((h - 1) as u64, 14);
+        bw.write_bit(false);
+        bw.write_bits(0, 3);
+        bw.write_bit(false); // no transforms
+        crate::lossless::encoder::write_image_stream_plan(&mut bw, &argb, &plan, w, true);
+        let vp8l = bw.finish();
         let mut webp = Vec::new();
         let padded = vp8l.len() + (vp8l.len() & 1);
         webp.extend_from_slice(b"RIFF");

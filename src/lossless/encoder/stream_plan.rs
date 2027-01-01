@@ -1,8 +1,5 @@
 //! VP8L 5-channel histograms, adaptive Color Cache selection, and stream-plan evaluation.
 
-use std::convert::Infallible;
-use std::io::{self, Write};
-
 use super::bit_writer::BitWriter;
 use super::color_cache::{ColorCache, MAX_COLOR_CACHE_BITS};
 use super::config::EncodeConfig;
@@ -50,12 +47,12 @@ impl HuffmanTreeGroup {
             && self.alpha.is_single_literal()
     }
 
-    pub(crate) fn write_headers<W: Write>(&self, w: &mut BitWriter<W>) -> io::Result<()> {
-        self.green.write_header(w)?;
-        self.red.write_header(w)?;
-        self.blue.write_header(w)?;
-        self.alpha.write_header(w)?;
-        self.dist.write_header(w)
+    pub(crate) fn write_headers(&self, w: &mut BitWriter) {
+        self.green.write_header(w);
+        self.red.write_header(w);
+        self.blue.write_header(w);
+        self.alpha.write_header(w);
+        self.dist.write_header(w);
     }
 }
 
@@ -161,17 +158,14 @@ impl HistogramSet {
     }
 }
 
-pub(crate) fn stream_tokens_with_cache<E, F>(
+pub(crate) fn stream_tokens_with_cache(
     argb: &[u32],
     tokens: &TokenSource,
     cache_bits: u8,
     width: usize,
     cache: Option<&mut ColorCache>,
-    mut emit: F,
-) -> Result<(), E>
-where
-    F: FnMut(EmittedToken) -> Result<(), E>,
-{
+    mut emit: impl FnMut(EmittedToken),
+) {
     let mut pos = 0usize;
 
     if cache_bits == 0 {
@@ -179,19 +173,17 @@ where
             RefToken::Literals(count) => {
                 let end = pos + count as usize;
                 for &pixel in &argb[pos..end] {
-                    emit(EmittedToken::Literal(pixel))?;
+                    emit(EmittedToken::Literal(pixel));
                 }
                 pos = end;
-                Ok(())
             }
             RefToken::Copy { len, dist } => {
-                emit(EmittedToken::Copy { len, dist })?;
+                emit(EmittedToken::Copy { len, dist });
                 pos += usize::from(len);
-                Ok(())
             }
-        })?;
+        });
         debug_assert_eq!(pos, argb.len());
-        return Ok(());
+        return;
     }
 
     let cache = cache.expect("ColorCache must be provided when cache_bits > 0");
@@ -202,41 +194,37 @@ where
             let end = pos + count as usize;
             for &pixel in &argb[pos..end] {
                 if let Some(idx) = cache.lookup_or_insert(pixel) {
-                    emit(EmittedToken::CacheIdx(idx))?;
+                    emit(EmittedToken::CacheIdx(idx));
                 } else {
-                    emit(EmittedToken::Literal(pixel))?;
+                    emit(EmittedToken::Literal(pixel));
                 }
             }
             pos = end;
-            Ok(())
         }
         RefToken::Copy { len: 1, dist } => {
             let pixel = argb[pos];
             let pc = distance_to_plane_code(width, dist as usize);
             if pc > 4 {
                 if let Some(idx) = cache.lookup_or_insert(pixel) {
-                    emit(EmittedToken::CacheIdx(idx))?;
+                    emit(EmittedToken::CacheIdx(idx));
                     pos += 1;
-                    return Ok(());
+                    return;
                 }
             } else {
                 cache.insert(pixel);
             }
-            emit(EmittedToken::Copy { len: 1, dist })?;
+            emit(EmittedToken::Copy { len: 1, dist });
             pos += 1;
-            Ok(())
         }
         RefToken::Copy { len, dist } => {
             let len_usize = usize::from(len);
             let dist_usize = dist as usize;
-            emit(EmittedToken::Copy { len, dist })?;
+            emit(EmittedToken::Copy { len, dist });
             cache.insert_copy(argb, pos, len_usize, dist_usize);
             pos += len_usize;
-            Ok(())
         }
-    })?;
+    });
     debug_assert_eq!(pos, argb.len());
-    Ok(())
 }
 
 struct ShortlistSlot {
@@ -271,24 +259,21 @@ impl<'a> CacheProbeState<'a> {
         let width = self.width;
         let hist = &mut self.hist;
         let mut hits = 0u32;
-        let Ok(()) = stream_tokens_with_cache::<Infallible, _>(
+        stream_tokens_with_cache(
             self.argb,
             self.tokens,
             bits,
             width,
             Some(&mut self.cache),
-            |tok| {
-                match tok {
-                    EmittedToken::Copy { len, .. } if len >= 2 => {}
-                    EmittedToken::Copy { len: 1, dist }
-                        if distance_to_plane_code(width, dist as usize) <= 4 => {}
-                    EmittedToken::CacheIdx(idx) => {
-                        hits += 1;
-                        hist.green[NUM_GREEN_AND_LENGTH_CODES + usize::from(idx)] += 1;
-                    }
-                    other => hist.add_emitted(other, width),
+            |tok| match tok {
+                EmittedToken::Copy { len, .. } if len >= 2 => {}
+                EmittedToken::Copy { len: 1, dist }
+                    if distance_to_plane_code(width, dist as usize) <= 4 => {}
+                EmittedToken::CacheIdx(idx) => {
+                    hits += 1;
+                    hist.green[NUM_GREEN_AND_LENGTH_CODES + usize::from(idx)] += 1;
                 }
-                Ok(())
+                other => hist.add_emitted(other, width),
             },
         );
 
@@ -333,34 +318,31 @@ pub(crate) fn choose_best_color_cache(
     let mut single_pixel_tokens = 0usize;
     let mut pos = 0usize;
 
-    let Ok(()) = tokens.for_each_token::<Infallible, _>(argb, |tok| {
-        match tok {
-            RefToken::Literals(count) => {
-                let count_usize = count as usize;
-                for &pixel in &argb[pos..pos + count_usize] {
-                    base_hist.add_literal(pixel);
-                }
-                single_pixel_tokens += count_usize;
-                pos += count_usize;
+    tokens.for_each_token(argb, |tok| match tok {
+        RefToken::Literals(count) => {
+            let count_usize = count as usize;
+            for &pixel in &argb[pos..pos + count_usize] {
+                base_hist.add_literal(pixel);
             }
-            RefToken::Copy { len: 1, dist } => {
-                let emitted = EmittedToken::Copy { len: 1, dist };
-                base_hist.add_emitted(emitted, width);
-                if distance_to_plane_code(width, dist as usize) <= 4 {
-                    long_copy_hist.add_emitted(emitted, width);
-                } else {
-                    single_pixel_tokens += 1;
-                }
-                pos += 1;
-            }
-            RefToken::Copy { len, dist } => {
-                let emitted = EmittedToken::Copy { len, dist };
-                base_hist.add_emitted(emitted, width);
-                long_copy_hist.add_emitted(emitted, width);
-                pos += usize::from(len);
-            }
+            single_pixel_tokens += count_usize;
+            pos += count_usize;
         }
-        Ok(())
+        RefToken::Copy { len: 1, dist } => {
+            let emitted = EmittedToken::Copy { len: 1, dist };
+            base_hist.add_emitted(emitted, width);
+            if distance_to_plane_code(width, dist as usize) <= 4 {
+                long_copy_hist.add_emitted(emitted, width);
+            } else {
+                single_pixel_tokens += 1;
+            }
+            pos += 1;
+        }
+        RefToken::Copy { len, dist } => {
+            let emitted = EmittedToken::Copy { len, dist };
+            base_hist.add_emitted(emitted, width);
+            long_copy_hist.add_emitted(emitted, width);
+            pos += usize::from(len);
+        }
     });
     debug_assert_eq!(pos, argb.len());
 
@@ -567,16 +549,13 @@ fn evaluate_tokens_at_fixed_cache(
 ) -> (u8, EntropyCoding, u64) {
     let mut hist = HistogramSet::new(cache_bits);
     let mut cache = (cache_bits > 0).then(|| ColorCache::new(cache_bits));
-    let Ok(()) = stream_tokens_with_cache::<Infallible, _>(
+    stream_tokens_with_cache(
         view.argb,
         tokens,
         cache_bits,
         view.width,
         cache.as_mut(),
-        |tok| {
-            hist.add_emitted(tok, view.width);
-            Ok(())
-        },
+        |tok| hist.add_emitted(tok, view.width),
     );
     let (single_trees, base_bits) = hist.build_trees_with_exact_cost(cache_bits);
     let single_exact_bits = base_bits + 1 + u64::from(is_argb_img);
@@ -876,17 +855,9 @@ mod tests {
     ) -> (Vec<u32>, Vec<EmittedToken>) {
         let mut emitted = Vec::new();
         let mut enc_cache = (cache_bits > 0).then(|| ColorCache::new(cache_bits));
-        let Ok(()) = stream_tokens_with_cache::<Infallible, _>(
-            argb,
-            tokens,
-            cache_bits,
-            width,
-            enc_cache.as_mut(),
-            |tok| {
-                emitted.push(tok);
-                Ok(())
-            },
-        );
+        stream_tokens_with_cache(argb, tokens, cache_bits, width, enc_cache.as_mut(), |tok| {
+            emitted.push(tok)
+        });
 
         let mut out = Vec::with_capacity(argb.len());
         let mut dec_cache = (cache_bits > 0).then(|| ColorCache::new(cache_bits));
@@ -1026,13 +997,13 @@ mod tests {
                 // 1. Assert exact slot-by-slot cache equality immediately after the overlapping
                 // copy (before any trailing literals overwrite slots).
                 let mut fast_cache = ColorCache::new(cache_bits);
-                let Ok(()) = stream_tokens_with_cache::<Infallible, _>(
+                stream_tokens_with_cache(
                     &argb[..prefix_len],
                     &copy_only_tokens,
                     cache_bits,
                     16,
                     Some(&mut fast_cache),
-                    |_| Ok(()),
+                    |_| {},
                 );
                 let mut naive_cache = ColorCache::new(cache_bits);
                 naive_cache.insert_slice(&argb[..prefix_len]);

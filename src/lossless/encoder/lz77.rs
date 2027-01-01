@@ -235,46 +235,61 @@ pub(crate) enum TokenSource {
     Explicit(BackwardRefs),
 }
 
+struct RleIter<'a> {
+    argb: &'a [u32],
+    pos: usize,
+}
+
+impl<'a> RleIter<'a> {
+    fn new(argb: &'a [u32]) -> Self {
+        Self { argb, pos: 0 }
+    }
+}
+
+impl Iterator for RleIter<'_> {
+    type Item = RefToken;
+
+    fn next(&mut self) -> Option<RefToken> {
+        let n = self.argb.len();
+        if self.pos >= n {
+            return None;
+        }
+        if self.pos >= 1 && self.argb[self.pos] == self.argb[self.pos - 1] {
+            let max_len = (n - self.pos).min(MAX_MATCH_LENGTH);
+            let len = match_len(self.argb, self.pos - 1, self.pos, max_len);
+            self.pos += len;
+            Some(RefToken::Copy {
+                len: len as u16,
+                dist: 1,
+            })
+        } else {
+            let lit_start = self.pos;
+            self.pos += 1;
+            while self.pos < n && self.argb[self.pos] != self.argb[self.pos - 1] {
+                self.pos += 1;
+            }
+            Some(RefToken::Literals((self.pos - lit_start) as u32))
+        }
+    }
+}
+
 impl TokenSource {
-    pub(crate) fn for_each_token<E, F>(&self, argb: &[u32], mut f: F) -> Result<(), E>
-    where
-        F: FnMut(RefToken) -> Result<(), E>,
-    {
+    pub(crate) fn for_each_token(&self, argb: &[u32], mut f: impl FnMut(RefToken)) {
         match self {
             Self::Uniform => {
                 if !argb.is_empty() {
-                    f(RefToken::Literals(argb.len() as u32))?;
+                    f(RefToken::Literals(argb.len() as u32));
                 }
-                Ok(())
             }
             Self::Rle => {
-                let n = argb.len();
-                let mut pos = 0usize;
-                while pos < n {
-                    if pos >= 1 && argb[pos] == argb[pos - 1] {
-                        let max_len = (n - pos).min(MAX_MATCH_LENGTH);
-                        let len = match_len(argb, pos - 1, pos, max_len);
-                        f(RefToken::Copy {
-                            len: len as u16,
-                            dist: 1,
-                        })?;
-                        pos += len;
-                    } else {
-                        let lit_start = pos;
-                        pos += 1;
-                        while pos < n && argb[pos] != argb[pos - 1] {
-                            pos += 1;
-                        }
-                        f(RefToken::Literals((pos - lit_start) as u32))?;
-                    }
+                for tok in RleIter::new(argb) {
+                    f(tok);
                 }
-                Ok(())
             }
             Self::Explicit(refs) => {
                 for &tok in &refs.tokens {
-                    f(tok)?;
+                    f(tok);
                 }
-                Ok(())
             }
         }
     }
@@ -290,18 +305,7 @@ impl TokenSource {
                         && other.tokens[0] == RefToken::Literals(argb.len() as u32)
                 }
             }
-            Self::Rle => {
-                let mut idx = 0usize;
-                let res = self.for_each_token(argb, |tok| {
-                    if other.tokens.get(idx) == Some(&tok) {
-                        idx += 1;
-                        Ok(())
-                    } else {
-                        Err(())
-                    }
-                });
-                res.is_ok() && idx == other.tokens.len()
-            }
+            Self::Rle => RleIter::new(argb).eq(other.tokens.iter().copied()),
         }
     }
 }
@@ -766,10 +770,7 @@ const fn min_worthwhile_len(plane_code: u32) -> usize {
 #[cfg(test)]
 pub(crate) fn find_rle_refs_into(argb: &[u32], out: &mut BackwardRefs) {
     out.clear();
-    let Ok(()) = TokenSource::Rle.for_each_token::<std::convert::Infallible, _>(argb, |tok| {
-        out.tokens.push(tok);
-        Ok(())
-    });
+    out.tokens.extend(RleIter::new(argb));
 }
 
 /// Lazy lookahead only probes `pos + 1` when `len0 >= 2`, so stateful matchers advancing their

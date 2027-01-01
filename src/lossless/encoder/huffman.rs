@@ -1,7 +1,5 @@
 //! RFC 9649 VP8L prefix-code construction and serialization.
 
-use std::io::{self, Write};
-
 use super::bit_writer::BitWriter;
 use super::cost::literal_bit_cost;
 use crate::lossless::{CODE_LENGTH_CODES, CODE_LENGTH_CODE_ORDER};
@@ -12,20 +10,16 @@ const MAX_CODE_LENGTH_BITS: u8 = 7;
 // RFC 9649 Section 3.5.2.2: initial `prev_code_len` for code-length RLE symbol 16.
 const DEFAULT_PREV_CODE_LEN: u8 = 8;
 
-pub(crate) fn write_single_symbol_tree<W: Write>(
-    w: &mut BitWriter<W>,
-    symbol: u8,
-) -> io::Result<()> {
+pub(crate) fn write_single_symbol_tree(w: &mut BitWriter, symbol: u8) {
     // simple = 1, num_symbols - 1 = 0
-    w.write_bits(0b01, 2)?;
+    w.write_bits(0b01, 2);
     if symbol <= 1 {
-        w.write_bit(false)?;
-        w.write_bits(u64::from(symbol), 1)?;
+        w.write_bit(false);
+        w.write_bits(u64::from(symbol), 1);
     } else {
-        w.write_bit(true)?;
-        w.write_bits(u64::from(symbol), 8)?;
+        w.write_bit(true);
+        w.write_bits(u64::from(symbol), 8);
     }
-    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -311,20 +305,20 @@ impl HuffmanCode {
         self.header_bits() + payload
     }
 
-    pub(crate) fn write_header<W: Write>(&self, w: &mut BitWriter<W>) -> io::Result<()> {
+    pub(crate) fn write_header(&self, w: &mut BitWriter) {
         match &self.encoding {
             TreeEncoding::SimpleOne { symbol } => write_single_symbol_tree(w, *symbol),
             TreeEncoding::SimpleTwo { zero, one } => {
                 // simple = 1, num_symbols - 1 = 1
-                w.write_bits(0b11, 2)?;
+                w.write_bits(0b11, 2);
                 if *zero <= 1 {
-                    w.write_bit(false)?;
-                    w.write_bits(u64::from(*zero), 1)?;
+                    w.write_bit(false);
+                    w.write_bits(u64::from(*zero), 1);
                 } else {
-                    w.write_bit(true)?;
-                    w.write_bits(u64::from(*zero), 8)?;
+                    w.write_bit(true);
+                    w.write_bits(u64::from(*zero), 8);
                 }
-                w.write_bits(u64::from(*one), 8)
+                w.write_bits(u64::from(*one), 8);
             }
             TreeEncoding::Normal(plan) => write_normal_tree_plan(w, plan),
         }
@@ -904,37 +898,35 @@ fn finalize_plan(
     }
 }
 
-fn write_normal_tree_plan<W: Write>(w: &mut BitWriter<W>, plan: &NormalTreePlan) -> io::Result<()> {
+fn write_normal_tree_plan(w: &mut BitWriter, plan: &NormalTreePlan) {
     // Normal prefix code flag = 0
-    w.write_bit(false)?;
-    w.write_bits((plan.num_code_lengths - 4) as u64, 4)?;
+    w.write_bit(false);
+    w.write_bits((plan.num_code_lengths - 4) as u64, 4);
 
     for &sym in &CODE_LENGTH_CODE_ORDER[..plan.num_code_lengths] {
-        w.write_bits(u64::from(plan.wire_cl_lengths[sym]), 3)?;
+        w.write_bits(u64::from(plan.wire_cl_lengths[sym]), 3);
     }
 
     if plan.use_length {
-        w.write_bit(true)?;
-        w.write_bits(u64::from(plan.length_bits_code), 3)?;
+        w.write_bit(true);
+        w.write_bits(u64::from(plan.length_bits_code), 3);
         w.write_bits(
             (plan.tokens.len() - 2) as u64,
             2 + 2 * plan.length_bits_code,
-        )?;
+        );
     } else {
-        w.write_bit(false)?;
+        w.write_bit(false);
     }
 
     for tok in &plan.tokens {
         let len = plan.cl_lengths[usize::from(tok.symbol)];
         if len > 0 {
-            w.write_bits(u64::from(plan.cl_codes[usize::from(tok.symbol)]), len)?;
+            w.write_bits(u64::from(plan.cl_codes[usize::from(tok.symbol)]), len);
         }
         if tok.extra_bits > 0 {
-            w.write_bits(u64::from(tok.extra_value), tok.extra_bits)?;
+            w.write_bits(u64::from(tok.extra_value), tok.extra_bits);
         }
     }
-
-    Ok(())
 }
 
 #[cfg(test)]
@@ -965,13 +957,10 @@ mod tests {
         };
 
         // 1. Verify exact `header_bits()` boundary against the real production decoder.
-        let mut header_bytes = Vec::new();
-        {
-            let mut w = BitWriter::new(&mut header_bytes);
-            tree.write_header(&mut w).unwrap();
-            w.write_bits(u64::from(SENTINEL), 8).unwrap();
-            w.flush().unwrap();
-        }
+        let mut w = BitWriter::new();
+        tree.write_header(&mut w);
+        w.write_bits(u64::from(SENTINEL), 8);
+        let header_bytes = w.finish();
         let (_, mut r_hdr) =
             LosslessDecoder::decode_huffman_code_for_test(&header_bytes, freqs.len() as u16)
                 .expect("production decoder rejected header");
@@ -992,17 +981,14 @@ mod tests {
         );
 
         // 2. Encode every active symbol and decode back via the real production decoder.
-        let mut stream = Vec::new();
-        {
-            let mut w = BitWriter::new(&mut stream);
-            tree.write_header(&mut w).unwrap();
-            for &sym in &expected_syms {
-                let (code, len) = tree.encode(sym);
-                w.write_bits(u64::from(code), len).unwrap();
-            }
-            w.write_bits(u64::from(SENTINEL), 8).unwrap();
-            w.flush().unwrap();
+        let mut w = BitWriter::new();
+        tree.write_header(&mut w);
+        for &sym in &expected_syms {
+            let (code, len) = tree.encode(sym);
+            w.write_bits(u64::from(code), len);
         }
+        w.write_bits(u64::from(SENTINEL), 8);
+        let stream = w.finish();
 
         let (dec_tree, mut r) =
             LosslessDecoder::decode_huffman_code_for_test(&stream, freqs.len() as u16)
@@ -1033,17 +1019,13 @@ mod tests {
             .filter_map(|(s, &l)| (l > 0).then_some(s))
             .collect();
 
-        let mut bytes = Vec::new();
-        {
-            let mut w = BitWriter::new(&mut bytes);
-            write_normal_tree_plan(&mut w, &plan).unwrap();
-            for &sym in &active {
-                w.write_bits(u64::from(codes[sym]), custom_lengths[sym])
-                    .unwrap();
-            }
-            w.write_bits(u64::from(SENTINEL), 8).unwrap();
-            w.flush().unwrap();
+        let mut w = BitWriter::new();
+        write_normal_tree_plan(&mut w, &plan);
+        for &sym in &active {
+            w.write_bits(u64::from(codes[sym]), custom_lengths[sym]);
         }
+        w.write_bits(u64::from(SENTINEL), 8);
+        let bytes = w.finish();
 
         let (dec_tree, mut r) =
             LosslessDecoder::decode_huffman_code_for_test(&bytes, custom_lengths.len() as u16)
@@ -1055,13 +1037,10 @@ mod tests {
         assert_eq!(r.read_bits::<u8>(8).unwrap(), SENTINEL);
 
         // Also check exact header_bits() independently.
-        let mut hdr = Vec::new();
-        {
-            let mut w = BitWriter::new(&mut hdr);
-            write_normal_tree_plan(&mut w, &plan).unwrap();
-            w.write_bits(u64::from(SENTINEL), 8).unwrap();
-            w.flush().unwrap();
-        }
+        let mut w = BitWriter::new();
+        write_normal_tree_plan(&mut w, &plan);
+        w.write_bits(u64::from(SENTINEL), 8);
+        let hdr = w.finish();
         let mut r_skip = BitReader::new(Cursor::new(hdr.as_slice()));
         let mut rem = plan.header_bits as usize;
         while rem > 0 {
@@ -1313,71 +1292,68 @@ mod tests {
 
     #[test]
     fn synthetic_vp8l_single_symbol_ge_256_decodes_in_both_decoders() {
-        let mut vp8l = Vec::new();
-        {
-            let mut w = BitWriter::new(&mut vp8l);
-            // VP8L header: 8x1, alpha=1, version=0
-            w.write_bits(0x2f, 8).unwrap();
-            w.write_bits(7, 14).unwrap(); // width - 1 = 7
-            w.write_bits(0, 14).unwrap(); // height - 1 = 0
-            w.write_bit(true).unwrap(); // alpha_used
-            w.write_bits(0, 3).unwrap(); // version = 0
+        let mut w = BitWriter::new();
+        // VP8L header: 8x1, alpha=1, version=0
+        w.write_bits(0x2f, 8);
+        w.write_bits(7, 14); // width - 1 = 7
+        w.write_bits(0, 14); // height - 1 = 0
+        w.write_bit(true); // alpha_used
+        w.write_bits(0, 3); // version = 0
 
-            // No transforms, no color cache
-            w.write_bit(false).unwrap();
-            w.write_bit(false).unwrap();
+        // No transforms, no color cache
+        w.write_bit(false);
+        w.write_bit(false);
 
-            // Meta-Huffman = 1, huffman_bits = 2 (bits - 2 = 0 in 3 bits) -> 2x1 entropy image
-            w.write_bit(true).unwrap();
-            w.write_bits(0, 3).unwrap();
-            // Entropy sub-image (2x1): no color cache
-            w.write_bit(false).unwrap();
-            let mut ent_g = [0u32; 280];
-            ent_g[0] = 1;
-            ent_g[1] = 1;
-            let ent_g_tree = HuffmanCode::build(&ent_g);
-            ent_g_tree.write_header(&mut w).unwrap();
-            write_single_symbol_tree(&mut w, 0).unwrap();
-            write_single_symbol_tree(&mut w, 0).unwrap();
-            write_single_symbol_tree(&mut w, 255).unwrap();
-            write_single_symbol_tree(&mut w, 0).unwrap();
-            let (c0, l0) = ent_g_tree.encode(0);
-            let (c1, l1) = ent_g_tree.encode(1);
-            w.write_bits(u64::from(c0), l0).unwrap();
-            w.write_bits(u64::from(c1), l1).unwrap();
+        // Meta-Huffman = 1, huffman_bits = 2 (bits - 2 = 0 in 3 bits) -> 2x1 entropy image
+        w.write_bit(true);
+        w.write_bits(0, 3);
+        // Entropy sub-image (2x1): no color cache
+        w.write_bit(false);
+        let mut ent_g = [0u32; 280];
+        ent_g[0] = 1;
+        ent_g[1] = 1;
+        let ent_g_tree = HuffmanCode::build(&ent_g);
+        ent_g_tree.write_header(&mut w);
+        write_single_symbol_tree(&mut w, 0);
+        write_single_symbol_tree(&mut w, 0);
+        write_single_symbol_tree(&mut w, 255);
+        write_single_symbol_tree(&mut w, 0);
+        let (c0, l0) = ent_g_tree.encode(0);
+        let (c1, l1) = ent_g_tree.encode(1);
+        w.write_bits(u64::from(c0), l0);
+        w.write_bits(u64::from(c1), l1);
 
-            // Meta group 0: Green has {20, 258 (len=3)}, R=10, B=30, A=255, Dist=1
-            let mut g0 = [0u32; 280];
-            g0[20] = 1;
-            g0[258] = 1; // 2-symbol normal tree with one symbol >= 256!
-            let g0_tree = HuffmanCode::build(&g0);
-            g0_tree.write_header(&mut w).unwrap();
-            write_single_symbol_tree(&mut w, 10).unwrap();
-            write_single_symbol_tree(&mut w, 30).unwrap();
-            write_single_symbol_tree(&mut w, 255).unwrap();
-            write_single_symbol_tree(&mut w, 1).unwrap();
+        // Meta group 0: Green has {20, 258 (len=3)}, R=10, B=30, A=255, Dist=1
+        let mut g0 = [0u32; 280];
+        g0[20] = 1;
+        g0[258] = 1; // 2-symbol normal tree with one symbol >= 256!
+        let g0_tree = HuffmanCode::build(&g0);
+        g0_tree.write_header(&mut w);
+        write_single_symbol_tree(&mut w, 10);
+        write_single_symbol_tree(&mut w, 30);
+        write_single_symbol_tree(&mut w, 255);
+        write_single_symbol_tree(&mut w, 1);
 
-            // Meta group 1: Green has ONLY symbol 259 (len=4 >= 256!), R/B/A dummy 0, Dist=1
-            let mut g1 = [0u32; 280];
-            g1[259] = 1; // 1-symbol normal tree >= 256!
-            let g1_tree = HuffmanCode::build(&g1);
-            assert_eq!(g1_tree.encode(259), (0, 0));
-            g1_tree.write_header(&mut w).unwrap();
-            write_single_symbol_tree(&mut w, 0).unwrap();
-            write_single_symbol_tree(&mut w, 0).unwrap();
-            write_single_symbol_tree(&mut w, 0).unwrap();
-            write_single_symbol_tree(&mut w, 1).unwrap();
+        // Meta group 1: Green has ONLY symbol 259 (len=4 >= 256!), R/B/A dummy 0, Dist=1
+        let mut g1 = [0u32; 280];
+        g1[259] = 1; // 1-symbol normal tree >= 256!
+        let g1_tree = HuffmanCode::build(&g1);
+        assert_eq!(g1_tree.encode(259), (0, 0));
+        g1_tree.write_header(&mut w);
+        write_single_symbol_tree(&mut w, 0);
+        write_single_symbol_tree(&mut w, 0);
+        write_single_symbol_tree(&mut w, 0);
+        write_single_symbol_tree(&mut w, 1);
 
-            // Image payload:
-            let (gc0, gl0) = g0_tree.encode(20);
-            let (gc1, gl1) = g0_tree.encode(258);
-            let (gc2, gl2) = g1_tree.encode(259);
-            w.write_bits(u64::from(gc0), gl0).unwrap();
-            w.write_bits(u64::from(gc1), gl1).unwrap();
-            w.write_bits(u64::from(gc2), gl2).unwrap();
+        // Image payload:
+        let (gc0, gl0) = g0_tree.encode(20);
+        let (gc1, gl1) = g0_tree.encode(258);
+        let (gc2, gl2) = g1_tree.encode(259);
+        w.write_bits(u64::from(gc0), gl0);
+        w.write_bits(u64::from(gc1), gl1);
+        w.write_bits(u64::from(gc2), gl2);
 
-            w.flush().unwrap();
-        }
+        let vp8l = w.finish();
 
         // Wrap in simple RIFF WEBP container
         let padded_len = vp8l.len() + (vp8l.len() % 2);

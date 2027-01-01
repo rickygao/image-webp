@@ -1,7 +1,5 @@
 //! VP8L transform pipeline: Subtract Green, Predictor, Cross-Color, and Color Indexing.
 
-use std::io::{self, Write};
-
 use crate::ColorType;
 
 use super::bit_writer::BitWriter;
@@ -210,44 +208,41 @@ impl AppliedTransform {
         }
     }
 
-    fn write<W: Write>(&self, w: &mut BitWriter<W>) -> io::Result<()> {
-        w.write_bit(true)?;
+    fn write(&self, w: &mut BitWriter) {
+        w.write_bit(true);
         match self {
             Self::Predictor {
                 size_bits,
                 subimage,
             } => {
-                w.write_bits(0b00, 2)?;
-                w.write_bits(u64::from(*size_bits - 2), 3)?;
-                write_image_stream_plan(w, &subimage.data, &subimage.plan, subimage.width, false)
+                w.write_bits(0b00, 2);
+                w.write_bits(u64::from(*size_bits - 2), 3);
+                write_image_stream_plan(w, &subimage.data, &subimage.plan, subimage.width, false);
             }
             Self::CrossColor {
                 size_bits,
                 subimage,
             } => {
-                w.write_bits(0b01, 2)?;
-                w.write_bits(u64::from(*size_bits - 2), 3)?;
-                write_image_stream_plan(w, &subimage.data, &subimage.plan, subimage.width, false)
+                w.write_bits(0b01, 2);
+                w.write_bits(u64::from(*size_bits - 2), 3);
+                write_image_stream_plan(w, &subimage.data, &subimage.plan, subimage.width, false);
             }
             Self::SubtractGreen => w.write_bits(0b10, 2),
             Self::ColorIndexing { subimage } => {
-                w.write_bits(0b11, 2)?;
-                w.write_bits((subimage.data.len() - 1) as u64, 8)?;
-                write_image_stream_plan(w, &subimage.data, &subimage.plan, subimage.width, false)
+                w.write_bits(0b11, 2);
+                w.write_bits((subimage.data.len() - 1) as u64, 8);
+                write_image_stream_plan(w, &subimage.data, &subimage.plan, subimage.width, false);
             }
         }
     }
 }
 
 /// Writes the complete VP8L transform list followed by the terminating `0` bit.
-pub(crate) fn write_transforms<W: Write>(
-    w: &mut BitWriter<W>,
-    transforms: &[AppliedTransform],
-) -> io::Result<()> {
+pub(crate) fn write_transforms(w: &mut BitWriter, transforms: &[AppliedTransform]) {
     for transform in transforms {
-        transform.write(w)?;
+        transform.write(w);
     }
-    w.write_bit(false) // transforms done
+    w.write_bit(false); // transforms done
 }
 
 /// Complete compiled VP8L frame plan (transforms + transformed main ARGB pixels + stream plan).
@@ -968,20 +963,16 @@ mod tests {
         );
 
         // Verify exact bit-accounting matches actual serialized byte count.
-        let mut body = Vec::new();
-        {
-            let mut w = BitWriter::new(&mut body);
-            write_transforms(&mut w, &plan.transforms).unwrap();
-            write_image_stream_plan(
-                &mut w,
-                plan.pixels.as_slice(),
-                &plan.main_plan,
-                plan.width,
-                true,
-            )
-            .unwrap();
-            w.flush().unwrap();
-        }
+        let mut w = BitWriter::new();
+        write_transforms(&mut w, &plan.transforms);
+        write_image_stream_plan(
+            &mut w,
+            plan.pixels.as_slice(),
+            &plan.main_plan,
+            plan.width,
+            true,
+        );
+        let body = w.finish();
         assert_eq!(
             body.len(),
             (plan.total_bits as usize).div_ceil(8),

@@ -786,18 +786,15 @@ mod tests {
             exact_stream_bits: exact_bits,
         };
 
-        let mut vp8l = Vec::new();
-        {
-            let mut bw = BitWriter::new(&mut vp8l);
-            bw.write_bits(0x2f, 8).unwrap();
-            bw.write_bits((width - 1) as u64, 14).unwrap();
-            bw.write_bits((height - 1) as u64, 14).unwrap();
-            bw.write_bit(true).unwrap();
-            bw.write_bits(0, 3).unwrap();
-            bw.write_bit(false).unwrap();
-            write_image_stream_plan(&mut bw, &argb, &plan, width, true).unwrap();
-            bw.flush().unwrap();
-        }
+        let mut bw = BitWriter::new();
+        bw.write_bits(0x2f, 8);
+        bw.write_bits((width - 1) as u64, 14);
+        bw.write_bits((height - 1) as u64, 14);
+        bw.write_bit(true);
+        bw.write_bits(0, 3);
+        bw.write_bit(false);
+        write_image_stream_plan(&mut bw, &argb, &plan, width, true);
+        let vp8l = bw.finish();
         assert_dual_decode_rgba(
             &wrap_vp8l_in_riff(&vp8l),
             width as u32,
@@ -918,18 +915,15 @@ mod tests {
         cfg.use_meta_huffman = false;
         let plan = select_stream_plan_with_config(&argb, width, height, true, cfg);
 
-        let mut vp8l = Vec::new();
-        {
-            let mut bw = BitWriter::new(&mut vp8l);
-            bw.write_bits(0x2f, 8).unwrap();
-            bw.write_bits((width - 1) as u64, 14).unwrap();
-            bw.write_bits((height - 1) as u64, 14).unwrap();
-            bw.write_bit(true).unwrap();
-            bw.write_bits(0, 3).unwrap();
-            bw.write_bit(false).unwrap();
-            write_image_stream_plan(&mut bw, &argb, &plan, width, true).unwrap();
-            bw.flush().unwrap();
-        }
+        let mut bw = BitWriter::new();
+        bw.write_bits(0x2f, 8);
+        bw.write_bits((width - 1) as u64, 14);
+        bw.write_bits((height - 1) as u64, 14);
+        bw.write_bit(true);
+        bw.write_bits(0, 3);
+        bw.write_bit(false);
+        write_image_stream_plan(&mut bw, &argb, &plan, width, true);
+        let vp8l = bw.finish();
         assert!(
             vp8l.len() < 1024,
             "periodic 64x1024 pattern should compress to < 1 KiB, got {} B",
@@ -956,18 +950,15 @@ mod tests {
             .map(|i| p4_colors[(i + (i / p4_w) * 2) & 3])
             .collect();
         let p4_plan = select_stream_plan_with_config(&p4_argb, p4_w, p4_h, true, cfg);
-        let mut p4_vp8l = Vec::new();
-        {
-            let mut bw = BitWriter::new(&mut p4_vp8l);
-            bw.write_bits(0x2f, 8).unwrap();
-            bw.write_bits((p4_w - 1) as u64, 14).unwrap();
-            bw.write_bits((p4_h - 1) as u64, 14).unwrap();
-            bw.write_bit(true).unwrap();
-            bw.write_bits(0, 3).unwrap();
-            bw.write_bit(false).unwrap();
-            write_image_stream_plan(&mut bw, &p4_argb, &p4_plan, p4_w, true).unwrap();
-            bw.flush().unwrap();
-        }
+        let mut bw = BitWriter::new();
+        bw.write_bits(0x2f, 8);
+        bw.write_bits((p4_w - 1) as u64, 14);
+        bw.write_bits((p4_h - 1) as u64, 14);
+        bw.write_bit(true);
+        bw.write_bits(0, 3);
+        bw.write_bit(false);
+        write_image_stream_plan(&mut bw, &p4_argb, &p4_plan, p4_w, true);
+        let p4_vp8l = bw.finish();
         assert!(
             p4_vp8l.len() < 2048,
             "periodic 128x1024 period-4 pattern should compress to < 2 KiB, got {} B",
@@ -1029,18 +1020,15 @@ mod tests {
             exact_stream_bits: exact_bits,
         };
 
-        let mut vp8l = Vec::new();
-        {
-            let mut bw = BitWriter::new(&mut vp8l);
-            bw.write_bits(0x2f, 8).unwrap();
-            bw.write_bits((width - 1) as u64, 14).unwrap();
-            bw.write_bits((height - 1) as u64, 14).unwrap();
-            bw.write_bit(true).unwrap();
-            bw.write_bits(0, 3).unwrap();
-            bw.write_bit(false).unwrap();
-            write_image_stream_plan(&mut bw, &argb, &plan, width, true).unwrap();
-            bw.flush().unwrap();
-        }
+        let mut bw = BitWriter::new();
+        bw.write_bits(0x2f, 8);
+        bw.write_bits((width - 1) as u64, 14);
+        bw.write_bits((height - 1) as u64, 14);
+        bw.write_bit(true);
+        bw.write_bits(0, 3);
+        bw.write_bit(false);
+        write_image_stream_plan(&mut bw, &argb, &plan, width, true);
+        let vp8l = bw.finish();
         assert!(
             vp8l.len() < 512,
             "alternating 2-color 64x1024 pattern should compress to < 512 B, got {} B",
