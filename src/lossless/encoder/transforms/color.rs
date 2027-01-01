@@ -1,4 +1,4 @@
-//! RFC 9649 VP8L tiled Cross-Color transform (`green_to_red`, `green_to_blue`, `red_to_blue`).
+//! RFC 9649 VP8L tiled Cross-Color transform.
 
 use crate::lossless::encoder::cost::{population_cost, slog2_table, SLOG2_TABLE_SIZE};
 use crate::lossless::encoder::huffman::HuffmanCode;
@@ -8,39 +8,26 @@ use crate::lossless::encoder::ImageView;
 use super::predictor::SparseHist;
 use super::{subsample_size, ChannelHistograms, TileRect};
 
-/// Minimum image pixel count below which Cross-Color transform overhead is rarely worthwhile.
 const MIN_CROSS_COLOR_PIXELS: usize = 64;
-
-/// Coherence bonus (in bits) favoring `0` or a neighbor tile's multiplier to keep the
-/// Cross-Color sub-image compact.
 const MULTIPLIER_COHERENCE_BONUS_BITS: f64 = 2.5;
-
-/// Fixed bitstream overhead estimate (in bits) for transform header + sub-image framing.
 const CROSS_COLOR_HEADER_OVERHEAD_BITS: f64 = 48.0;
-
-/// Minimum baseline Red + Blue Huffman bit cost required before searching tiles (since Cross-Color
-/// cannot possibly beat its own transform header + sub-image when Red + Blue already cost <= 64 bits).
 const MIN_CROSS_COLOR_BASELINE_RB_BITS: u64 = 64;
 
-/// Read-only plan output of a profitable forward Cross-Color multiplier search.
 pub(crate) struct CrossColorPlan {
     pub(crate) size_bits: u8,
     pub(crate) block_width: usize,
-    /// Sub-image storing `pack_argb(255, red_to_blue as u8, green_to_blue as u8, green_to_red as u8)`.
+    /// Packed as `pack_argb(255, red_to_blue as u8, green_to_blue as u8, green_to_red as u8)`.
     pub(crate) data: Vec<u32>,
 }
 
-/// Exact RFC 9649 Section 3.3.2 color-transform delta matching `reverse_transform::color_transform_delta`.
-#[inline]
 pub(crate) fn color_transform_delta(multiplier: i8, channel: i8) -> u8 {
     (((i32::from(multiplier) * i32::from(channel)) as u32) >> 5) as u8
 }
 
-/// Applies one tile's forward Cross-Color multipliers to a single packed ARGB pixel.
+/// Applies forward Cross-Color multipliers to one pixel.
 ///
-/// Crucially, `red_to_blue` multiplies the *original* red byte before `green_to_red` subtraction,
-/// matching the decoder's `temp_red` semantics in RFC 9649 Section 3.3.2.
-#[inline]
+/// `red_to_blue` multiplies the original red byte before `green_to_red` subtraction, matching
+/// RFC 9649 Section 3.3.2 (`temp_red`).
 pub(crate) fn transform_pixel_color(
     pixel: u32,
     green_to_red: i8,
@@ -59,7 +46,6 @@ pub(crate) fn transform_pixel_color(
     pack_argb(argb_alpha(pixel), r_new, g, b_new)
 }
 
-#[inline]
 fn choose_color_size_bits(width: usize, height: usize) -> u8 {
     let pixels = width * height;
     if pixels <= 4_096 {
@@ -77,9 +63,6 @@ struct NeighborMultipliers<T> {
     top: Option<T>,
 }
 
-/// Searches for profitable per-tile Cross-Color multipliers on `view` without mutating pixels.
-///
-/// Reuses `baseline_hists` to bail out in O(1) when Red + Blue are already trivially cheap.
 pub(crate) fn select_cross_color_multipliers(
     view: ImageView<'_>,
     baseline_hists: &ChannelHistograms,
@@ -207,7 +190,6 @@ pub(crate) fn select_cross_color_multipliers(
     })
 }
 
-/// Applies a selected Cross-Color transform plan to `argb` in place (`0` extra allocations).
 pub(crate) fn apply_cross_color_in_place(
     argb: &mut [u32],
     width: usize,
@@ -259,8 +241,6 @@ fn estimate_color_subimage_bits(data: &[u32]) -> f64 {
         + population_cost(&b_hist)
 }
 
-/// Computes analytical ordinary-least-squares initial multiplier estimates `(g2r, g2b, r2b)`
-/// in a single linear pass over the tile's signed residuals.
 fn estimate_tile_multipliers_ols(view: ImageView<'_>, tile: TileRect) -> (i8, i8, i8) {
     let mut sum_gg = 0i64;
     let mut sum_rr = 0i64;

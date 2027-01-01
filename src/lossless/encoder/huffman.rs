@@ -1,4 +1,4 @@
-//! RFC 9649 VP8L prefix-code construction, RLE serialization, and exact header sizing.
+//! RFC 9649 VP8L prefix-code construction and serialization.
 
 use std::io::{self, Write};
 
@@ -6,22 +6,17 @@ use super::bit_writer::BitWriter;
 use super::cost::literal_bit_cost;
 use crate::lossless::{CODE_LENGTH_CODES, CODE_LENGTH_CODE_ORDER};
 
-/// Maximum prefix code length allowed for primary VP8L alphabets (RFC 9649 Section 3.5.2.2).
 pub(crate) const MAX_HUFFMAN_BITS: u8 = 15;
-
-/// Maximum prefix code length allowed for the 19-symbol code-length alphabet.
 const MAX_CODE_LENGTH_BITS: u8 = 7;
 
-/// Initial value of `prev_code_len` when decoding code-length RLE code 16 (RFC 9649 Section 3.5.2.2).
+// RFC 9649 Section 3.5.2.2: initial `prev_code_len` for code-length RLE symbol 16.
 const DEFAULT_PREV_CODE_LEN: u8 = 8;
 
-/// Writes a 1-symbol simple prefix code directly (`symbol < 256`) without allocating.
-#[inline]
 pub(crate) fn write_single_symbol_tree<W: Write>(
     w: &mut BitWriter<W>,
     symbol: u8,
 ) -> io::Result<()> {
-    // Bit 0: simple = 1, Bit 1: num_symbols - 1 = 0
+    // simple = 1, num_symbols - 1 = 0
     w.write_bits(0b01, 2)?;
     if symbol <= 1 {
         w.write_bit(false)?;
@@ -33,33 +28,24 @@ pub(crate) fn write_single_symbol_tree<W: Write>(
     Ok(())
 }
 
-/// A compiled VP8L prefix code ready for symbol encoding, exact sizing, and bitstream writing.
 #[derive(Clone, Debug)]
 pub(crate) struct HuffmanCode {
     table: CodeTable,
     encoding: TreeEncoding,
 }
 
-/// Lean symbol lookup representation avoiding heap allocations for trivial 0/1/2-symbol trees.
 #[derive(Clone, Debug)]
 enum CodeTable {
-    /// No active symbols.
     Empty,
-    /// Single active symbol: every coded occurrence consumes 0 bits.
     Single(u16),
-    /// 2 active symbols (`zero < one`): `zero` -> `(0, 1)`, `one` -> `(1, 1)`.
     Two { zero: u16, one: u16 },
-    /// 3 or more active symbols: canonical LSB-first lookup tables.
     Full { lengths: Vec<u8>, codes: Vec<u16> },
 }
 
 #[derive(Clone, Debug)]
 enum TreeEncoding {
-    /// Simple 1-symbol prefix code (`symbol < 256`).
     SimpleOne { symbol: u8 },
-    /// Simple 2-symbol prefix code (`zero < one`, both `< 256`).
     SimpleTwo { zero: u8, one: u8 },
-    /// Normal prefix code with precomputed minimum-bit RLE plan.
     Normal(NormalTreePlan),
 }
 
@@ -78,7 +64,6 @@ struct ClToken {
 }
 
 impl ClToken {
-    #[inline]
     const fn literal(len: u8) -> Self {
         Self {
             symbol: len,
@@ -87,7 +72,6 @@ impl ClToken {
         }
     }
 
-    #[inline]
     const fn repeat_prev(count: usize) -> Self {
         debug_assert!(count >= 3 && count <= 6);
         Self {
@@ -97,7 +81,6 @@ impl ClToken {
         }
     }
 
-    #[inline]
     const fn repeat_zero_short(count: usize) -> Self {
         debug_assert!(count >= 3 && count <= 10);
         Self {
@@ -107,7 +90,6 @@ impl ClToken {
         }
     }
 
-    #[inline]
     const fn repeat_zero_long(count: usize) -> Self {
         debug_assert!(count >= 11 && count <= 138);
         Self {
@@ -130,8 +112,7 @@ struct NormalTreePlan {
     header_bits: u64,
 }
 
-/// Length-only VP8L prefix-code representation for fast provisional tile scoring in Meta-Huffman
-/// (computes Package-Merge code lengths only, skipping canonical codes and RLE header planning).
+/// Length-only Huffman bit lengths for provisional Meta-Huffman tile scoring.
 #[derive(Clone, Debug)]
 pub(crate) struct ProvisionalHuffmanLengths {
     table: ProvisionalTable,
@@ -146,8 +127,6 @@ enum ProvisionalTable {
 }
 
 impl ProvisionalHuffmanLengths {
-    /// Builds optimal length-limited Huffman bit lengths (`<= 15`) without canonical codes or
-    /// serialized header planning.
     pub(crate) fn build(frequencies: &[u32]) -> Self {
         assert!(!frequencies.is_empty());
         assert!(frequencies.len() <= usize::from(u16::MAX));
@@ -169,9 +148,6 @@ impl ProvisionalHuffmanLengths {
         Self { table }
     }
 
-    /// Returns `Some(bit_length)` if `symbol` is active (including `Some(0)` for a single-symbol
-    /// alphabet), or `None` if absent.
-    #[inline]
     pub(crate) fn symbol_bit_length(&self, symbol: usize) -> Option<u8> {
         match &self.table {
             ProvisionalTable::Empty => None,
@@ -187,7 +163,6 @@ impl ProvisionalHuffmanLengths {
     }
 }
 
-#[inline]
 fn scan_active_symbols(frequencies: &[u32]) -> (usize, usize, usize) {
     let mut active_count = 0usize;
     let mut first_sym = 0usize;
@@ -207,7 +182,6 @@ fn scan_active_symbols(frequencies: &[u32]) -> (usize, usize, usize) {
 }
 
 impl HuffmanCode {
-    /// Builds an optimal RFC 9649 prefix code for `frequencies` (alphabet size up to `u16::MAX`).
     pub(crate) fn build(frequencies: &[u32]) -> Self {
         assert!(!frequencies.is_empty());
         assert!(frequencies.len() <= usize::from(u16::MAX));
@@ -226,8 +200,8 @@ impl HuffmanCode {
                         symbol: first_sym as u8,
                     }
                 } else {
-                    // RFC 9649 Section 3.5.2.2: single leaf node >= 256 must use a normal prefix
-                    // code with code length 1 in the header, while consuming 0 bits per symbol.
+                    // RFC 9649 Section 3.5.2.2: single symbol >= 256 requires a normal prefix code
+                    // with code length 1 in the header while consuming 0 payload bits.
                     let mut header_lengths = vec![0u8; alphabet_size];
                     header_lengths[first_sym] = 1;
                     TreeEncoding::Normal(build_normal_tree_plan(&header_lengths))
@@ -271,8 +245,6 @@ impl HuffmanCode {
         }
     }
 
-    /// Returns `(reversed_codeword, bit_length)` for `symbol`.
-    #[inline]
     pub(crate) fn encode(&self, symbol: usize) -> (u16, u8) {
         match &self.table {
             CodeTable::Empty | CodeTable::Single(_) => (0, 0),
@@ -284,9 +256,6 @@ impl HuffmanCode {
         }
     }
 
-    /// Returns `Some(bit_length)` if `symbol` is present in this prefix code (including `Some(0)`
-    /// for a single-symbol tree), or `None` if `symbol` is absent.
-    #[inline]
     pub(crate) fn symbol_bit_length(&self, symbol: usize) -> Option<u8> {
         match &self.table {
             CodeTable::Empty => None,
@@ -301,21 +270,15 @@ impl HuffmanCode {
         }
     }
 
-    /// Returns the assigned codeword bit length for `symbol` (0 for unused or single-symbol trees).
     #[cfg(test)]
-    #[inline]
     pub(crate) fn length(&self, symbol: usize) -> u8 {
         self.symbol_bit_length(symbol).unwrap_or(0)
     }
 
-    /// Returns `true` when this tree encodes a single literal symbol `< 256` (0 payload bits).
-    #[inline]
     pub(crate) const fn is_single_literal(&self) -> bool {
         matches!(self.encoding, TreeEncoding::SimpleOne { .. })
     }
 
-    /// Returns the exact number of bits required to serialize this prefix code's header.
-    #[inline]
     pub(crate) fn header_bits(&self) -> u64 {
         match &self.encoding {
             TreeEncoding::SimpleOne { symbol } => {
@@ -336,8 +299,6 @@ impl HuffmanCode {
         }
     }
 
-    /// Returns the exact total bits (header + coded symbol payload) for `frequencies`.
-    #[inline]
     pub(crate) fn total_bits(&self, frequencies: &[u32]) -> u64 {
         let payload = match &self.table {
             CodeTable::Empty | CodeTable::Single(_) => 0,
@@ -350,12 +311,11 @@ impl HuffmanCode {
         self.header_bits() + payload
     }
 
-    /// Writes the serialized prefix-code header to `w`.
     pub(crate) fn write_header<W: Write>(&self, w: &mut BitWriter<W>) -> io::Result<()> {
         match &self.encoding {
             TreeEncoding::SimpleOne { symbol } => write_single_symbol_tree(w, *symbol),
             TreeEncoding::SimpleTwo { zero, one } => {
-                // Bit 0: simple = 1, Bit 1: num_symbols - 1 = 1
+                // simple = 1, num_symbols - 1 = 1
                 w.write_bits(0b11, 2)?;
                 if *zero <= 1 {
                     w.write_bit(false)?;
@@ -371,11 +331,8 @@ impl HuffmanCode {
     }
 }
 
-/// Computes optimal length-limited Huffman code lengths (`<= max_bits`) for `frequencies`.
-///
-/// Uses a zero-allocation stack path for small alphabets (`<= 19` symbols, e.g. code-length trees).
-/// Returns the number of active symbols (`frequency > 0`). For `<= 1` active symbols, `lengths`
-/// is left all zeros.
+/// Computes length-limited Huffman code lengths (`<= max_bits`), returning the active symbol count.
+/// Leaves `lengths` all zero when `<= 1` symbols are active.
 pub(crate) fn build_huffman_lengths(
     frequencies: &[u32],
     max_bits: u8,
@@ -512,7 +469,6 @@ fn build_unconstrained_depths_into(
     max_depth
 }
 
-/// Zero-allocation stack Package-Merge for small alphabets (`<= 19` symbols, `max_bits <= 7`).
 fn package_merge_small(leaves: &[(u64, u16)], max_bits: u8, lengths: &mut [u8]) {
     const MAX_LIST: usize = 2 * CODE_LENGTH_CODES;
     let n = leaves.len();
@@ -749,7 +705,6 @@ fn build_normal_tree_plan(header_lengths: &[u8]) -> NormalTreePlan {
     let mut best: Option<(ClMetrics, RleConfig, bool)> = None;
 
     for &cfg in &RLE_CANDIDATE_MODES {
-        // Candidate 1: Full (use_length = 0)
         tokenize_code_lengths(header_lengths, cfg, &mut scratch);
         let full_metrics = compute_cl_metrics(&scratch, false);
         let is_better = match &best {
@@ -760,7 +715,6 @@ fn build_normal_tree_plan(header_lengths: &[u8]) -> NormalTreePlan {
             best = Some((full_metrics, cfg, false));
         }
 
-        // Candidate 2: Trimmed trailing zeros (use_length = 1, max_symbol = tokens.len())
         if has_trailing_zeros {
             tokenize_code_lengths(&header_lengths[..=last_nz], cfg, &mut scratch);
             if scratch.len() == 1 && alphabet_size >= 2 {
@@ -783,7 +737,6 @@ fn build_normal_tree_plan(header_lengths: &[u8]) -> NormalTreePlan {
     let (best_metrics, best_cfg, best_use_length) =
         best.expect("at least one normal tree plan must be constructed");
 
-    // Materialize only the winning token stream, reusing `scratch` and the retained `best_metrics`.
     if best_use_length {
         tokenize_code_lengths(&header_lengths[..=last_nz], best_cfg, &mut scratch);
         if scratch.len() == 1 && alphabet_size >= 2 {
@@ -857,7 +810,6 @@ fn emit_nonzero_run(val: u8, mut run: usize, prev_code_len: u8, out: &mut Vec<Cl
     }
 }
 
-#[inline]
 fn max_symbol_bits(num_tokens: usize, use_length: bool) -> (u8, u64) {
     if !use_length {
         return (0, 1);
@@ -882,8 +834,6 @@ struct ClMetrics {
     header_bits: u64,
 }
 
-/// Computes exact code-length tree metrics and total header bits on the stack without allocating
-/// or assigning canonical codes (shared by candidate scoring and final plan materialization).
 fn compute_cl_metrics(tokens: &[ClToken], use_length: bool) -> ClMetrics {
     debug_assert!(!tokens.is_empty());
 
@@ -895,6 +845,7 @@ fn compute_cl_metrics(tokens: &[ClToken], use_length: bool) -> ClMetrics {
     let mut cl_lengths = [0u8; CODE_LENGTH_CODES];
     let active_cl = build_huffman_lengths(&cl_freqs, MAX_CODE_LENGTH_BITS, &mut cl_lengths);
 
+    // Single-symbol code-length tree writes length 1 in the wire header while coding in 0 bits.
     let wire_cl_lengths = if active_cl == 1 {
         let mut wire = [0u8; CODE_LENGTH_CODES];
         let single = cl_freqs.iter().position(|&f| f > 0).unwrap();
@@ -928,8 +879,6 @@ fn compute_cl_metrics(tokens: &[ClToken], use_length: bool) -> ClMetrics {
     }
 }
 
-/// Materializes the winning candidate's `NormalTreePlan` using its retained `ClMetrics`
-/// (avoiding recomputing `compute_cl_metrics`).
 fn finalize_plan(
     tokens: Vec<ClToken>,
     m: ClMetrics,

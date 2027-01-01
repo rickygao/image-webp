@@ -31,11 +31,8 @@ use predictor::{
 const PREDICTOR_SUBIMAGE_CACHE_BITS: u8 = 0;
 const CROSS_COLOR_SUBIMAGE_CACHE_BITS: u8 = 6;
 const PALETTE_SUBIMAGE_CACHE_BITS: u8 = 4;
-
-/// Maximum unique colors considered for bit-packed Color Indexing on `ColorType::L8` (`pack_bits > 0`).
 const L8_BITPACK_MAX_COLORS: usize = 16;
 
-/// Active channel flags derived from the input [`ColorType`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(super) struct ChannelFlags {
     pub(super) is_color: bool,
@@ -43,7 +40,6 @@ pub(super) struct ChannelFlags {
 }
 
 impl ChannelFlags {
-    #[inline]
     pub(super) const fn from_color_type(color: ColorType) -> Self {
         match color {
             ColorType::L8 => Self {
@@ -66,7 +62,6 @@ impl ChannelFlags {
     }
 }
 
-/// Half-open tile bounds `[x_start, x_end) x [y_start, y_end)` within a raster.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(super) struct TileRect {
     pub(super) x_start: usize,
@@ -76,14 +71,11 @@ pub(super) struct TileRect {
 }
 
 impl TileRect {
-    #[inline]
     pub(super) const fn is_empty(self) -> bool {
         self.x_start >= self.x_end || self.y_start >= self.y_end
     }
 }
 
-/// Retained per-channel byte histograms (`[G, R, B, A]`) shared across Predictor analysis,
-/// profitability gating, and Cross-Color early bailout to avoid redundant full-raster recounts.
 #[derive(Clone, Debug)]
 pub(crate) struct ChannelHistograms {
     /// Channel order: `0 = G`, `1 = R`, `2 = B`, `3 = A`.
@@ -99,7 +91,6 @@ impl Default for ChannelHistograms {
 }
 
 impl ChannelHistograms {
-    #[inline]
     pub(crate) fn add_pixel(&mut self, pixel: u32, is_color: bool, is_alpha: bool) {
         self.channels[0][usize::from(argb_green(pixel))] += 1;
         if is_color {
@@ -119,8 +110,6 @@ impl ChannelHistograms {
         hists
     }
 
-    /// Exact literal Huffman `total_bits` summed across active channels (eliminates small-sample
-    /// Shannon-entropy overfitting on random noise).
     pub(crate) fn exact_bits(&self, is_color: bool, is_alpha: bool) -> u64 {
         let mut total = HuffmanCode::build(&self.channels[0]).total_bits(&self.channels[0]);
         if is_color {
@@ -132,26 +121,20 @@ impl ChannelHistograms {
         total
     }
 
-    /// Exact literal Huffman `total_bits` for Red + Blue channels.
     pub(crate) fn rb_bits(&self) -> u64 {
         HuffmanCode::build(&self.channels[1]).total_bits(&self.channels[1])
             + HuffmanCode::build(&self.channels[2]).total_bits(&self.channels[2])
     }
 
-    /// Returns `true` when channel `ch` (`0=G, 1=R, 2=B, 3=A`) is strictly zero at every pixel.
     pub(crate) fn is_all_zero(&self, ch: usize) -> bool {
         self.channels[ch][1..].iter().all(|&c| c == 0)
     }
 }
 
-/// Computes `ceil(size / 2^bits)` matching RFC 9649 sub-image dimension rules.
-#[inline]
 pub(crate) const fn subsample_size(size: usize, bits: u8) -> usize {
     (size + (1usize << bits) - 1) >> bits
 }
 
-/// Component-wise wrapping subtraction `(a_c - b_c) mod 256` on all 4 channels in parallel.
-#[inline]
 pub(crate) const fn sub_pixels(a: u32, b: u32) -> u32 {
     let rb = ((a & 0x00ff_00ff) | 0x0100_0100).wrapping_sub(b & 0x00ff_00ff) & 0x00ff_00ff;
     let ag =
@@ -159,8 +142,6 @@ pub(crate) const fn sub_pixels(a: u32, b: u32) -> u32 {
     rb | (ag << 8)
 }
 
-/// Applies the forward Subtract Green transform (`r -= g`, `b -= g`) in place.
-#[inline]
 pub(crate) fn apply_subtract_green(argb: &mut [u32]) {
     for p in argb {
         let g = argb_green(*p);
@@ -170,16 +151,12 @@ pub(crate) fn apply_subtract_green(argb: &mut [u32]) {
     }
 }
 
-/// Pixel payload for a compiled VP8L frame, avoiding any heap allocation on uniform frames.
 pub(crate) enum FramePixels {
-    /// Uniform single-color frame (0-byte pixel buffer; `write_image_stream_plan` emits 0 payload bits).
     Uniform,
-    /// Full-resolution or palette-packed `0xAARRGGBB` pixel raster.
     Raster(Vec<u32>),
 }
 
 impl FramePixels {
-    #[inline]
     pub(crate) fn as_slice(&self) -> &[u32] {
         match self {
             Self::Uniform => &[],
@@ -188,7 +165,6 @@ impl FramePixels {
     }
 }
 
-/// A compiled transform sub-image ready for exact bit accounting and recursive emission.
 #[derive(Clone)]
 pub(crate) struct CompiledSubImage {
     pub(crate) width: usize,
@@ -208,43 +184,34 @@ impl CompiledSubImage {
     }
 }
 
-/// Algebraic representation of an applied VP8L forward transform in stream emission order.
 #[derive(Clone)]
 pub(crate) enum AppliedTransform {
-    /// Subtract Green transform (type 2; 3 bits, no sub-image).
     SubtractGreen,
-    /// Tiled Predictor transform (type 0; `size_bits in 2..=9`, mode in Green channel).
     Predictor {
         size_bits: u8,
         subimage: CompiledSubImage,
     },
-    /// Tiled Cross-Color transform (type 1; `size_bits in 2..=9`, multipliers in R/G/B).
     CrossColor {
         size_bits: u8,
         subimage: CompiledSubImage,
     },
-    /// Color Indexing transform (type 3; `1..=256` delta-encoded palette entries).
-    ColorIndexing { subimage: CompiledSubImage },
+    ColorIndexing {
+        subimage: CompiledSubImage,
+    },
 }
 
 impl AppliedTransform {
-    /// Exact number of bitstream bits required to serialize this transform (flag + header + sub-image).
     pub(crate) fn exact_bits(&self) -> u64 {
         match self {
-            // 1 (present) + 2 (type 2)
             Self::SubtractGreen => 3,
-            // 1 (present) + 2 (type 0) + 3 (size_bits - 2) + sub-image stream
             Self::Predictor { subimage, .. } => 6 + subimage.plan.exact_stream_bits,
-            // 1 (present) + 2 (type 1) + 3 (size_bits - 2) + sub-image stream
             Self::CrossColor { subimage, .. } => 6 + subimage.plan.exact_stream_bits,
-            // 1 (present) + 2 (type 3) + 8 (table_size - 1) + palette sub-image stream
             Self::ColorIndexing { subimage } => 11 + subimage.plan.exact_stream_bits,
         }
     }
 
-    /// Writes this transform's header and recursive sub-image stream (`is_argb_img = false`) to `w`.
     fn write<W: Write>(&self, w: &mut BitWriter<W>) -> io::Result<()> {
-        w.write_bit(true)?; // transform present
+        w.write_bit(true)?;
         match self {
             Self::Predictor {
                 size_bits,
@@ -344,15 +311,11 @@ fn has_spatial_repetition(argb: &[u32], width: usize) -> bool {
     matches * 20 >= samples
 }
 
-/// Computes exact total frame bits (`transforms + stop bit + main stream`) for a candidate.
 fn exact_frame_bits(transforms: &[AppliedTransform], main_plan: &BestStreamPlan) -> u64 {
     let transform_bits: u64 = transforms.iter().map(AppliedTransform::exact_bits).sum();
     transform_bits + 1 + main_plan.exact_stream_bits
 }
 
-/// Updates `best` in place if `(transforms, main_plan)` achieves strictly fewer exact bits,
-/// reusing the incumbent's pixel buffer on updates so peak memory stays strictly `<= 2` full-res
-/// rasters across all crunch modes.
 fn consider_candidate_reusing_buf(
     best: &mut Option<TransformedFramePlan>,
     transforms: Vec<AppliedTransform>,
@@ -390,8 +353,6 @@ fn consider_candidate_reusing_buf(
     }
 }
 
-/// Compiles one [`ColorIndexingOutput`] (plain, plus in-place unpacked Predictor when eligible)
-/// using at most 1 palette pixel buffer (rolling back in place if Predictor does not beat plain).
 fn evaluate_palette_candidate(
     mut pal: ColorIndexingOutput,
     height: usize,
@@ -822,7 +783,6 @@ pub(crate) fn select_best_transform_plan(
             PaletteSelection::None => None,
         };
 
-    // Sequential in-place Spatial / Crunch cascade consuming `raw_argb` (<= 2 rasters peak).
     let mut spatial_pixels = raw_argb;
     let mut spatial_transforms = Vec::with_capacity(3);
 

@@ -2,7 +2,6 @@
 
 use std::io::{self, Write};
 
-/// Writes arbitrary bit-width values in LSB-first order (RFC 9649 Section 3.2).
 pub(crate) struct BitWriter<W> {
     writer: W,
     buffer: u64,
@@ -10,8 +9,6 @@ pub(crate) struct BitWriter<W> {
 }
 
 impl<W: Write> BitWriter<W> {
-    /// Creates a new `BitWriter` wrapping `writer`.
-    #[inline]
     pub(crate) const fn new(writer: W) -> Self {
         Self {
             writer,
@@ -20,16 +17,11 @@ impl<W: Write> BitWriter<W> {
         }
     }
 
-    /// Writes a single bit (`false` -> 0, `true` -> 1).
-    #[inline]
     pub(crate) fn write_bit(&mut self, bit: bool) -> io::Result<()> {
         self.write_bits(u64::from(bit), 1)
     }
 
-    /// Writes the lowest `nbits` bits of `bits` (`nbits <= 64`).
-    ///
-    /// Callers must ensure all bits at positions `>= nbits` are zero.
-    #[inline]
+    /// Writes the lowest `nbits` bits (`nbits <= 64`). All bits at positions `>= nbits` must be zero.
     pub(crate) fn write_bits(&mut self, bits: u64, nbits: u8) -> io::Result<()> {
         debug_assert!(nbits <= 64);
         debug_assert!(nbits == 64 || (bits >> nbits) == 0);
@@ -52,7 +44,6 @@ impl<W: Write> BitWriter<W> {
         Ok(())
     }
 
-    /// Flushes any buffered bits, zero-padding the final byte if necessary.
     pub(crate) fn flush(&mut self) -> io::Result<()> {
         if self.nbits > 0 {
             let num_bytes = usize::from(self.nbits.div_ceil(8));

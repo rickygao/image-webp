@@ -20,37 +20,23 @@ const MIN_HUFFMAN_BITS: u8 = 2;
 const MAX_HUFFMAN_BITS: u8 = 9;
 const MAX_TILE_BUDGET: usize = 1024;
 const ENTROPY_SUBIMAGE_CACHE_BITS: u8 = 6;
-
-/// Minimum image pixels before Meta-Huffman overhead can plausibly pay off.
 const MIN_META_HUFFMAN_PIXELS: usize = 256;
-
-/// Small merge margin (bits) accounting for the amortized entropy-image cost of keeping one
-/// extra distinct group ID.
 const MERGE_PROFIT_MARGIN_BITS: f64 = 8.0;
-
-/// Threshold above which Stage-A entropy-dominant binning runs before pairwise clustering.
 const BINNING_TILE_THRESHOLD: usize = 48;
-
-/// Threshold above which pairwise heap seeding restricts to deterministic neighbor/cost windows.
 const EXACT_ALL_PAIRS_LIMIT: usize = 32;
 
-/// Compiled Meta-Huffman coding plan for a main ARGB image stream (`is_argb_img == true`).
 #[derive(Clone)]
 pub(crate) struct MetaHuffmanPlan {
     pub(crate) huffman_bits: u8,
     pub(crate) block_width: usize,
-    /// Row-major `block_width * block_height` tile-to-group map with contiguous IDs `0..groups.len()`.
     pub(crate) tile_to_group: Vec<u16>,
     /// Entropy sub-image pixels packed as `pack_argb(255, (id >> 8) as u8, (id & 0xff) as u8, 0)`.
     pub(crate) entropy_image_data: Vec<u32>,
-    /// Compiled stream plan (`is_argb_img = false`) for the entropy image.
     pub(crate) entropy_image_plan: Box<BestStreamPlan>,
-    /// Compiled 5-tree groups (`groups.len() >= 2`).
     pub(crate) groups: Vec<HuffmanTreeGroup>,
 }
 
-/// Validated Meta-Huffman tile grid enforcing a strict allocation budget (`<= 1024` tiles even
-/// on `16384x16384` images with explicit small `huffman_bits`).
+/// Meta-Huffman tile grid capped at `<= 1024` tiles.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) struct MetaTileGrid {
     pub(crate) huffman_bits: u8,
@@ -103,7 +89,6 @@ impl MetaTileGrid {
         })
     }
 
-    #[inline]
     fn num_tiles(self) -> usize {
         self.block_width * self.block_height
     }
@@ -202,7 +187,6 @@ fn scan_channel_shape(freqs: &[u32]) -> (ChannelShape, usize, u32) {
     (shape, used, total)
 }
 
-#[inline]
 fn channel_merge_delta(
     sa: ChannelShape,
     sb: ChannelShape,
@@ -300,9 +284,7 @@ impl Ord for MergeCandidate {
     }
 }
 
-/// Accumulates per-tile 5-channel `HistogramSet`s in one streaming pass over `(tokens, cache_bits)`.
-///
-/// Each token is assigned to the tile of its starting pixel `(x, y)` per RFC 9649 Section 3.5.3.
+/// Assigns each token to the tile of its starting pixel `(x, y)` per RFC 9649 Section 3.5.3.
 fn build_tile_histograms(
     argb: &[u32],
     tokens: &TokenSource,
@@ -350,8 +332,6 @@ fn build_tile_histograms(
     tile_hists
 }
 
-/// Length-only 5-channel Huffman group used solely during provisional Stage-C tile reassignment
-/// (skips canonical code assignment and 10-way RLE header planning).
 struct ProvisionalGroup {
     green: ProvisionalHuffmanLengths,
     red: ProvisionalHuffmanLengths,
@@ -372,8 +352,6 @@ impl ProvisionalGroup {
     }
 }
 
-/// Sparse non-zero `(symbol, freq)` bins extracted once per tile so final reassignment never
-/// scans empty alphabet slots across `num_tiles * num_groups`.
 struct SparseTileBins {
     green: Vec<(u16, u32)>,
     red: Vec<(u8, u32)>,
@@ -708,7 +686,6 @@ fn bin_similar_clusters(clusters: &mut [Cluster]) {
     }
 }
 
-#[inline]
 fn push_merge_candidate(
     clusters: &[Cluster],
     heap: &mut BinaryHeap<MergeCandidate>,

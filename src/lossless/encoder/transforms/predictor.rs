@@ -1,4 +1,4 @@
-//! RFC 9649 VP8L tiled 14-mode Predictor transform (modes 0..=13).
+//! RFC 9649 VP8L tiled 14-mode Predictor transform.
 
 use crate::lossless::encoder::cost::{slog2_table, x_log2_x_u64, SLOG2_TABLE_SIZE};
 use crate::lossless::encoder::lz77::{argb_alpha, argb_blue, argb_green, argb_red, pack_argb};
@@ -6,48 +6,36 @@ use crate::lossless::encoder::ImageView;
 
 use super::{sub_pixels, subsample_size, ChannelFlags, ChannelHistograms, TileRect};
 
-/// Number of valid RFC 9649 predictor modes (`0..=13`; modes 14 and 15 are never emitted).
 #[cfg(test)]
 pub(crate) const NUM_PREDICTOR_MODES: u8 = 14;
 
-/// Mode-coherence bonus (in bits) favoring a tile mode that matches its left or top neighbor,
-/// reflecting the reduced entropy of the predictor sub-image.
 const NEIGHBOR_MODE_BONUS_BITS: f64 = 2.0;
 
-/// Analysis plan produced by [`select_predictor_modes`] without allocating a full-resolution
-/// residual raster.
 pub(crate) struct PredictorPlan {
     pub(crate) size_bits: u8,
     pub(crate) block_width: usize,
-    /// Sub-image storing `pack_argb(255, 0, mode, 0)` per tile (`block_width * block_height`).
+    /// Packed as `pack_argb(255, 0, mode, 0)` per tile (`block_width * block_height`).
     pub(crate) modes: Vec<u32>,
-    /// Exact residual channel histograms (`[G, R, B, A]`) for profitability gating and Cross-Color.
     pub(crate) residual_hists: ChannelHistograms,
 }
 
-/// Selects a tile `size_bits` (`2..=9`) balancing spatial adaptation, sub-image overhead, and speed.
-#[inline]
 pub(crate) fn choose_predictor_size_bits(width: usize, height: usize) -> u8 {
     let pixels = width * height;
     if pixels <= 16_384 {
-        3 // 8x8 tiles
+        3
     } else if pixels < 1_048_576 {
-        4 // 16x16 tiles
+        4
     } else {
-        5 // 32x32 tiles
+        5
     }
 }
 
-/// Component-wise floor average `((a_c + b_c) / 2)` on all 4 channels in parallel.
-#[inline]
 pub(crate) const fn avg2_pixels(a: u32, b: u32) -> u32 {
     (a & b) + (((a ^ b) & 0xfefe_fefe) >> 1)
 }
 
-#[inline]
 fn select_pixel(l: u32, t: u32, tl: u32) -> u32 {
-    // RFC 9649 Section 3.3.1:
-    // predict = l + t - tl => |predict - l| = |t - tl|, |predict - t| = |l - tl|.
+    // RFC 9649 Section 3.3.1: predict = l + t - tl => |predict - l| = |t - tl|, |predict - t| = |l - tl|.
     let pl = (i16::from(argb_alpha(t)) - i16::from(argb_alpha(tl))).abs()
         + (i16::from(argb_red(t)) - i16::from(argb_red(tl))).abs()
         + (i16::from(argb_green(t)) - i16::from(argb_green(tl))).abs()
@@ -63,12 +51,10 @@ fn select_pixel(l: u32, t: u32, tl: u32) -> u32 {
     }
 }
 
-#[inline]
 fn clamp_add_subtract_full_byte(a: u8, b: u8, c: u8) -> u8 {
     (i16::from(a) + i16::from(b) - i16::from(c)).clamp(0, 255) as u8
 }
 
-#[inline]
 fn clamp_add_subtract_full_pixel(l: u32, t: u32, tl: u32) -> u32 {
     pack_argb(
         clamp_add_subtract_full_byte(argb_alpha(l), argb_alpha(t), argb_alpha(tl)),
@@ -78,14 +64,12 @@ fn clamp_add_subtract_full_pixel(l: u32, t: u32, tl: u32) -> u32 {
     )
 }
 
-#[inline]
 fn clamp_add_subtract_half_byte(a: u8, b: u8) -> u8 {
-    // Truncated signed division `(a - b) / 2` matches RFC 9649 Section 3.3.1 & reverse_transform.
+    // Truncated signed division `(a - b) / 2` matches RFC 9649 Section 3.3.1.
     let ai = i16::from(a);
     (ai + (ai - i16::from(b)) / 2).clamp(0, 255) as u8
 }
 
-#[inline]
 fn clamp_add_subtract_half_pixel(avg_lt: u32, tl: u32) -> u32 {
     pack_argb(
         clamp_add_subtract_half_byte(argb_alpha(avg_lt), argb_alpha(tl)),
@@ -95,8 +79,6 @@ fn clamp_add_subtract_half_pixel(avg_lt: u32, tl: u32) -> u32 {
     )
 }
 
-/// Computes the exact RFC 9649 prediction for mode `0..=13`.
-#[inline(always)]
 pub(crate) fn predict_pixel(mode: u8, l: u32, t: u32, tl: u32, tr: u32) -> u32 {
     match mode {
         0 => 0xff00_0000,
@@ -117,7 +99,6 @@ pub(crate) fn predict_pixel(mode: u8, l: u32, t: u32, tl: u32, tr: u32) -> u32 {
     }
 }
 
-/// Stack-allocated sparse histogram tracking only touched byte bins for fast per-tile scoring.
 pub(super) struct SparseHist {
     counts: [u32; 256],
     touched: [u8; 256],
@@ -125,7 +106,6 @@ pub(super) struct SparseHist {
 }
 
 impl SparseHist {
-    #[inline]
     pub(super) const fn new() -> Self {
         Self {
             counts: [0; 256],
@@ -134,7 +114,6 @@ impl SparseHist {
         }
     }
 
-    #[inline]
     pub(super) fn add(&mut self, sym: u8) {
         let slot = &mut self.counts[usize::from(sym)];
         if *slot == 0 {
@@ -144,11 +123,8 @@ impl SparseHist {
         *slot += 1;
     }
 
-    /// Computes `sum_{t_i > 0} (xlog2x(accum[i] + t_i) - xlog2x(accum[i]))`.
-    ///
-    /// Maximizing this gain over candidate transforms on a fixed-size tile is mathematically
-    /// identical to minimizing the combined Shannon entropy `H(accum + tile)`.
-    #[inline]
+    /// Computes `sum_{t_i > 0} (xlog2x(accum[i] + t_i) - xlog2x(accum[i]))`; maximizing this over
+    /// fixed-size tile candidates minimizes the combined Shannon entropy `H(accum + tile)`.
     pub(super) fn combined_entropy_gain(
         &self,
         accum: &[u32; 256],
@@ -164,7 +140,6 @@ impl SparseHist {
         gain
     }
 
-    #[inline]
     pub(super) fn clear(&mut self) {
         for &sym in &self.touched[..self.touched_len] {
             self.counts[usize::from(sym)] = 0;
@@ -172,7 +147,6 @@ impl SparseHist {
         self.touched_len = 0;
     }
 
-    #[inline]
     pub(super) fn commit_into(&mut self, accum: &mut [u32; 256]) {
         for &sym in &self.touched[..self.touched_len] {
             let idx = usize::from(sym);
@@ -183,14 +157,9 @@ impl SparseHist {
     }
 }
 
-/// Core 6 predictor modes (`Black`, `Left`, `Top`, `Avg2(L,T)`, `Select`, `ClampFull`)
-/// evaluated by [`PredictorStrategy::TiledFast`].
 const FAST_PREDICTOR_MODES: [u8; 6] = [0, 1, 2, 7, 11, 12];
 
-/// Analyzes `view` and selects per-tile Predictor modes (`0..=13`) minimizing combined
-/// accumulated + tile channel entropy, without allocating a full-resolution residual buffer.
-///
-/// When `fast_mode` is `true`, searches only the 6 core modes on coarser tiles.
+/// Selects per-tile Predictor modes (`0..=13`) minimizing combined channel entropy.
 /// When `exact` is `false` and `channels.is_alpha` is `true`, RGB residuals of `alpha == 0` pixels
 /// are treated as `0` (matching [`smooth_transparent_for_predictor`]).
 pub(crate) fn select_predictor_modes(
@@ -415,16 +384,12 @@ pub(crate) fn apply_fixed_avg2_predictor_in_place(
     (SIZE_BITS, block_width, modes)
 }
 
-/// Component-wise wrapping addition `(a_c + b_c) mod 256` on all 4 channels in parallel.
-#[inline]
 const fn add_pixels(a: u32, b: u32) -> u32 {
     let rb = ((a & 0x00ff_00ff) + (b & 0x00ff_00ff)) & 0x00ff_00ff;
     let ag = (((a >> 8) & 0x00ff_00ff) + ((b >> 8) & 0x00ff_00ff)) & 0x00ff_00ff;
     rb | (ag << 8)
 }
 
-/// Exact in-place inverse of [`apply_predictor_in_place`] in forward raster order (`0` extra
-/// allocations), used to roll back a speculative palette predictor without retaining a 3rd raster.
 pub(crate) fn undo_predictor_in_place(
     argb: &mut [u32],
     width: usize,
@@ -459,12 +424,10 @@ pub(crate) fn undo_predictor_in_place(
     }
 }
 
-/// Applies the forward tiled Predictor transform in place in reverse raster order (`0` extra
-/// full-resolution allocations).
+/// Applies the forward tiled Predictor transform in place in reverse raster order.
 ///
-/// Order invariant: rows decrease `y = height - 1 ..= 1` so row `y - 1` is untouched; within each
-/// row, tile spans decrease `tx = block_width - 1 ..= 0` and pixels decrease `x = x_end - 1 ..= 1`
-/// before `x = 0`, so both `L = (x - 1, y)` and right-edge `TR = (0, y)` remain unmodified.
+/// Rows decrease `height - 1 ..= 1` so row `y - 1` stays untouched; within each row, pixels
+/// decrease `x_end - 1 ..= 1` before `x = 0`, preserving `L = (x - 1, y)` and right-edge `TR = (0, y)`.
 pub(crate) fn apply_predictor_in_place(
     argb: &mut [u32],
     width: usize,
@@ -489,20 +452,16 @@ pub(crate) fn apply_predictor_in_place(
             let mode = argb_green(modes[mode_row_off + tx]);
             dispatch_apply_row_span_in_place(mode, argb, width, row_off, x_start..x_end);
         }
-        // Left border (`x == 0, y >= 1`) always predicts Top.
         argb[row_off] = sub_pixels(argb[row_off], argb[row_off - width]);
     }
 
-    // Top border (`y == 0, x >= 1`) always predicts Left.
     for x in (1..width).rev() {
         argb[x] = sub_pixels(argb[x], argb[x - 1]);
     }
 
-    // Origin `(0, 0)` always predicts `0xFF00_0000`.
     argb[0] = sub_pixels(argb[0], 0xff00_0000);
 }
 
-#[inline]
 fn apply_row_span_in_place<const MODE: u8>(
     argb: &mut [u32],
     width: usize,

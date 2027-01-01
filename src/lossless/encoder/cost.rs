@@ -1,4 +1,4 @@
-//! Bit-cost estimation and VP8L integer prefix-coding helpers.
+//! Bit-cost estimation and VP8L integer prefix coding.
 
 use std::sync::OnceLock;
 
@@ -6,7 +6,6 @@ pub(crate) const SLOG2_TABLE_SIZE: usize = 4096;
 
 static SLOG2_TABLE: OnceLock<[f64; SLOG2_TABLE_SIZE]> = OnceLock::new();
 
-#[inline]
 pub(crate) fn slog2_table() -> &'static [f64; SLOG2_TABLE_SIZE] {
     SLOG2_TABLE.get_or_init(|| {
         let mut table = [0.0f64; SLOG2_TABLE_SIZE];
@@ -20,9 +19,7 @@ pub(crate) fn slog2_table() -> &'static [f64; SLOG2_TABLE_SIZE] {
     })
 }
 
-/// Fast deterministic IEEE-754 `log2(x)` for positive finite `x` (exact at all powers of 2,
-/// max error `< 1e-9` across all positive `f64` via range-reduced series in `(m - 1)/(m + 1)`).
-#[inline]
+/// Deterministic IEEE-754 `log2(x)` for positive finite `x` (max error `< 1e-9`).
 fn fast_log2_f64(x: f64) -> f64 {
     let bits = x.to_bits();
     let mut exp = ((bits >> 52) as i64 - 1023) as f64;
@@ -40,7 +37,6 @@ fn fast_log2_f64(x: f64) -> f64 {
     exp + frac
 }
 
-#[inline]
 pub(crate) fn x_log2_x_u64(x: u64, table: &[f64; SLOG2_TABLE_SIZE]) -> f64 {
     if x < SLOG2_TABLE_SIZE as u64 {
         table[x as usize]
@@ -52,7 +48,6 @@ pub(crate) fn x_log2_x_u64(x: u64, table: &[f64; SLOG2_TABLE_SIZE]) -> f64 {
 
 /// Encodes a positive LZ77 length (`1..=4096`) or distance plane code (`1..=1_048_576`)
 /// into `(prefix_code, extra_bits_count, extra_bits_value)` per RFC 9649 Section 3.4.2.
-#[inline]
 pub(crate) const fn prefix_encode(value: u32) -> (u8, u8, u32) {
     debug_assert!(value >= 1);
     if value <= 4 {
@@ -68,8 +63,6 @@ pub(crate) const fn prefix_encode(value: u32) -> (u8, u8, u32) {
     }
 }
 
-/// Returns the number of extra bits associated with a VP8L length/distance `prefix_code`.
-#[inline]
 pub(crate) const fn prefix_extra_bits(prefix_code: u8) -> u8 {
     if prefix_code < 4 {
         0
@@ -78,8 +71,6 @@ pub(crate) const fn prefix_extra_bits(prefix_code: u8) -> u8 {
     }
 }
 
-/// Computes the exact Huffman payload bit cost given symbol frequencies and assigned code lengths.
-#[inline]
 pub(crate) fn literal_bit_cost(freqs: &[u32], lengths: &[u8]) -> u64 {
     debug_assert_eq!(freqs.len(), lengths.len());
     freqs
@@ -89,9 +80,6 @@ pub(crate) fn literal_bit_cost(freqs: &[u32], lengths: &[u8]) -> u64 {
         .sum()
 }
 
-/// Computes the total raw extra-bit cost for length (`prefix_offset = 256`, `num_codes = 24`)
-/// or distance (`prefix_offset = 0`, `num_codes = 40`) symbols in `freqs`.
-#[inline]
 pub(crate) fn extra_bits_cost(freqs: &[u32], prefix_offset: usize, num_codes: usize) -> u64 {
     debug_assert!(prefix_offset + num_codes <= freqs.len());
     let mut bits = 0u64;
@@ -104,15 +92,11 @@ pub(crate) fn extra_bits_cost(freqs: &[u32], prefix_offset: usize, num_codes: us
     bits
 }
 
-/// Fast estimate of the total VP8L bit cost (prefix tree header + coded payload) for `freqs`.
-///
-/// Accounts for exact 0/1/2-symbol prefix code costs (including normal-code scaling for symbols
-/// `>= 256`) and RLE-compressed normal tree headers.
+/// Estimates total VP8L bit cost (prefix tree header + coded payload) for `freqs`.
 pub(crate) fn population_cost(freqs: &[u32]) -> f64 {
     population_cost_iter(freqs.iter().map(|&f| u64::from(f)))
 }
 
-/// Zero-allocation `population_cost` of the element-wise sum `a + b` for histogram clustering.
 pub(crate) fn combined_population_cost(a: &[u32], b: &[u32]) -> f64 {
     debug_assert_eq!(a.len(), b.len());
     population_cost_iter(
@@ -176,9 +160,7 @@ fn population_cost_iter<I: Iterator<Item = u64>>(iter: I) -> f64 {
             } else if first_sym < 256 {
                 11.0
             } else {
-                // Single symbol >= 256 requires a normal prefix code:
-                // 1 (normal) + 4 (num_cl) + 12 (4x3-bit CL lengths) + ~6 (max_symbol) + 1 (lit 1)
-                // + ceil(first_sym / 138) * 8 bits for RLE18 (1-bit code + 7 extra bits).
+                // Single symbol >= 256 requires a normal prefix code with RLE18 zero-run chunks.
                 24.0 + (first_sym.div_ceil(138) as f64) * 8.0
             }
         }
@@ -202,22 +184,18 @@ fn population_cost_iter<I: Iterator<Item = u64>>(iter: I) -> f64 {
     }
 }
 
-#[inline]
 fn zero_run_header_estimate(run: usize) -> f64 {
     if run <= 2 {
         (run as f64) * 3.0
     } else if run <= 10 {
         6.5
     } else {
-        // Each 138-zero RLE18 token costs ~10.5 bits (3.5 Huffman + 7 extra).
         let chunks = run.div_ceil(138);
         (chunks as f64) * 10.5
     }
 }
 
-#[inline]
 fn non_zero_run_header_estimate(run: usize) -> f64 {
-    // Typical code-length entropy is ~2.8-3.2 bits per non-zero symbol.
     (run as f64) * 3.0
 }
 

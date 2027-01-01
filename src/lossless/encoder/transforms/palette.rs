@@ -1,49 +1,39 @@
-//! RFC 9649 VP8L Color Indexing transform with ordered delta palette and 1/2/4/8-bit packing.
+//! RFC 9649 VP8L Color Indexing transform.
 
 use crate::lossless::encoder::lz77::{argb_alpha, argb_blue, argb_green, argb_red, pack_argb};
 
 use super::{sub_pixels, subsample_size};
 
-/// Maximum palette size supported by RFC 9649 Section 3.3.4 (`1..=256`).
 pub(crate) const MAX_PALETTE_SIZE: usize = 256;
 
 const PALETTE_HASH_SIZE: usize = 512;
 const PALETTE_HASH_MASK: usize = PALETTE_HASH_SIZE - 1;
 
-/// Output of the forward Color Indexing transform.
 pub(crate) struct ColorIndexingOutput {
-    /// Number of horizontal pixels packed per byte as a shift (`3` -> 1-bit, `2` -> 2-bit,
-    /// `1` -> 4-bit, `0` -> 8-bit).
     pub(crate) pack_bits: u8,
-    /// Width of the transformed image (`subsample_size(width, pack_bits)`).
     pub(crate) packed_width: usize,
-    /// Delta-encoded palette sub-image (`table_size x 1`, `1..=256`).
     pub(crate) delta_palette: Vec<u32>,
-    /// Transformed pixels (`packed_width * height`), packed index byte stored in Green (`A=255, R=B=0`).
+    /// Transformed pixels (`packed_width * height`), index byte in Green (`A=255, R=B=0`).
     pub(crate) pixels: Vec<u32>,
 }
 
-/// Returns the RFC 9649 horizontal subsampling shift (`0..=3`) for `table_size` (`1..=256`).
-#[inline]
 pub(crate) const fn palette_pack_bits(table_size: usize) -> u8 {
     debug_assert!(table_size >= 1 && table_size <= MAX_PALETTE_SIZE);
     if table_size <= 2 {
-        3 // 1 bit per pixel, 8 pixels per byte
+        3
     } else if table_size <= 4 {
-        2 // 2 bits per pixel, 4 pixels per byte
+        2
     } else if table_size <= 16 {
-        1 // 4 bits per pixel, 2 pixels per byte
+        1
     } else {
-        0 // 8 bits per pixel, 1 pixel per byte
+        0
     }
 }
 
-#[inline]
 const fn palette_hash(argb: u32) -> usize {
     (argb.wrapping_mul(0x9e37_79b1) >> 23) as usize & PALETTE_HASH_MASK
 }
 
-/// Fixed 512-slot open-addressing lookup mapping `<= 256` unique ARGB colors to palette indices.
 struct PaletteLookup {
     slots: [Option<(u32, u8)>; PALETTE_HASH_SIZE],
 }
@@ -62,7 +52,6 @@ impl PaletteLookup {
         Self { slots }
     }
 
-    #[inline]
     fn index_of(&self, color: u32) -> u8 {
         let mut slot = palette_hash(color);
         loop {
@@ -75,7 +64,6 @@ impl PaletteLookup {
     }
 }
 
-/// Returns the index of the highest-frequency palette entry (tie-breaking by smallest ARGB).
 fn most_frequent_index(entries: &[(u32, u32)]) -> usize {
     entries
         .iter()
@@ -85,8 +73,6 @@ fn most_frequent_index(entries: &[(u32, u32)]) -> usize {
         .unwrap()
 }
 
-/// Scans `argb` for unique colors, returning `None` immediately upon seeing more than
-/// `max_colors` unique colors (`max_colors <= 256`).
 pub(crate) fn extract_unique_colors(argb: &[u32], max_colors: usize) -> Option<Vec<(u32, u32)>> {
     debug_assert!((1..=MAX_PALETTE_SIZE).contains(&max_colors));
     if argb.is_empty() {
@@ -122,7 +108,6 @@ pub(crate) fn extract_unique_colors(argb: &[u32], max_colors: usize) -> Option<V
     Some(entries)
 }
 
-#[inline]
 fn argb_l1_distance(a: u32, b: u32) -> u32 {
     u32::from(argb_alpha(a).abs_diff(argb_alpha(b)))
         + u32::from(argb_red(a).abs_diff(argb_red(b)))

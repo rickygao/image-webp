@@ -17,18 +17,13 @@ use super::meta_huffman::{build_meta_huffman_plan, MetaHuffmanPlan};
 use super::optimal_dp::{optimal_dp_parse_into, CostModel, DpConfig};
 use super::ImageView;
 
-/// A concrete stream token yielded during histogram accumulation or bitstream emission.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum EmittedToken {
-    /// Unmatched packed `0xAARRGGBB` literal pixel.
     Literal(u32),
-    /// Color cache hit index in `0..(1 << cache_bits)`.
     CacheIdx(u16),
-    /// Backward copy of `len` pixels from `dist` pixels back.
     Copy { len: u16, dist: u32 },
 }
 
-/// The 5 channel frequency histograms for one VP8L Huffman code group.
 #[derive(Clone, Debug)]
 pub(crate) struct HistogramSet {
     pub(crate) green: Vec<u32>,
@@ -38,7 +33,6 @@ pub(crate) struct HistogramSet {
     pub(crate) dist: [u32; NUM_DISTANCE_CODES],
 }
 
-/// The 5 compiled Huffman trees for one VP8L Huffman code group.
 #[derive(Clone, Debug)]
 pub(crate) struct HuffmanTreeGroup {
     pub(crate) green: HuffmanCode,
@@ -49,9 +43,6 @@ pub(crate) struct HuffmanTreeGroup {
 }
 
 impl HuffmanTreeGroup {
-    /// Returns `true` when all 4 literal color channels are 0-bit single-literal trees
-    /// (meaning every pixel in a `cache_bits == 0` stream emits 0 payload bits).
-    #[inline]
     pub(crate) const fn is_uniform_literal(&self) -> bool {
         self.green.is_single_literal()
             && self.red.is_single_literal()
@@ -59,7 +50,6 @@ impl HuffmanTreeGroup {
             && self.alpha.is_single_literal()
     }
 
-    /// Writes all 5 prefix-code headers in RFC 9649 order (`green, red, blue, alpha, dist`).
     pub(crate) fn write_headers<W: Write>(&self, w: &mut BitWriter<W>) -> io::Result<()> {
         self.green.write_header(w)?;
         self.red.write_header(w)?;
@@ -70,7 +60,6 @@ impl HuffmanTreeGroup {
 }
 
 impl HistogramSet {
-    /// Allocates an empty histogram set sized for `cache_bits` (`0..=11`).
     pub(crate) fn new(cache_bits: u8) -> Self {
         let cache_size = if cache_bits > 0 {
             1usize << cache_bits
@@ -86,7 +75,6 @@ impl HistogramSet {
         }
     }
 
-    /// Copies `src` into `self`, resizing `green` to `280 + (1 << cache_bits)` with cache slots zeroed.
     fn copy_base_with_cache_bits(&mut self, src: &HistogramSet, cache_bits: u8) {
         let cache_size = if cache_bits > 0 {
             1usize << cache_bits
@@ -104,8 +92,6 @@ impl HistogramSet {
         self.dist = src.dist;
     }
 
-    /// Accumulates one literal pixel into the 4 color histograms.
-    #[inline]
     pub(crate) fn add_literal(&mut self, argb: u32) {
         self.green[usize::from(argb_green(argb))] += 1;
         self.red[usize::from(argb_red(argb))] += 1;
@@ -113,8 +99,6 @@ impl HistogramSet {
         self.alpha[usize::from(argb_alpha(argb))] += 1;
     }
 
-    /// Accumulates one emitted token into the 5 histograms.
-    #[inline]
     pub(crate) fn add_emitted(&mut self, token: EmittedToken, width: usize) {
         match token {
             EmittedToken::Literal(argb) => self.add_literal(argb),
@@ -131,7 +115,6 @@ impl HistogramSet {
         }
     }
 
-    /// Fast estimated total bits (5 tree headers + Shannon payload + length/distance extra bits).
     pub(crate) fn estimated_bit_cost(&self, cache_bits: u8) -> f64 {
         let cache_header_bits = if cache_bits > 0 { 4.0 } else { 0.0 };
         cache_header_bits
@@ -144,8 +127,6 @@ impl HistogramSet {
             + extra_bits_cost(&self.dist, 0, NUM_DISTANCE_CODES) as f64
     }
 
-    /// Builds the 5 exact RFC 9649 Huffman trees and returns `(trees, group_exact_bits)`
-    /// (5 tree headers + 5 coded payloads + length/distance extra bits, excluding cache framing).
     pub(crate) fn build_trees_with_group_cost(&self) -> (HuffmanTreeGroup, u64) {
         let green = HuffmanCode::build(&self.green);
         let red = HuffmanCode::build(&self.red);
@@ -173,8 +154,6 @@ impl HistogramSet {
         )
     }
 
-    /// Builds the 5 exact RFC 9649 Huffman trees and returns `(trees, exact_bits_with_cache_header)`
-    /// for a single-group stream.
     pub(crate) fn build_trees_with_exact_cost(&self, cache_bits: u8) -> (HuffmanTreeGroup, u64) {
         let (trees, group_bits) = self.build_trees_with_group_cost();
         let cache_header_bits = if cache_bits > 0 { 4u64 } else { 0u64 };
@@ -182,7 +161,6 @@ impl HistogramSet {
     }
 }
 
-/// Single source of truth for streaming `tokens` with an optional `cache_bits`-bit color cache.
 pub(crate) fn stream_tokens_with_cache<E, F>(
     argb: &[u32],
     tokens: &TokenSource,
@@ -426,15 +404,13 @@ pub(crate) fn choose_best_color_cache(
         probed: [false; (MAX_COLOR_CACHE_BITS as usize) + 1],
     };
 
-    // Stage 1: widest-first monotonic probe. Because VP8L's color-cache hash for width `k` is a
-    // top-bit prefix of `k_max`, `hits(k) <= hits(k_max)` for all `1 <= k <= k_max`.
+    // Widest-first monotonic probe: VP8L's color-cache hash for width `k` is a top-bit prefix of
+    // `k_max`, so `hits(k) <= hits(k_max)` for all `1 <= k <= k_max`.
     let (max_est, max_hits, used_slots) = state.probe(effective_max_bits);
     if max_hits == 0 || (max_hits <= 2 && single_pixel_tokens > 32) {
         return (0, best_trees, best_exact_bits);
     }
 
-    // Stage 2: refine around the slot-density sweet spot `ceil(log2(used_slots))` plus local
-    // neighbors so typical streams finish in 2-4 passes instead of scanning all 11 widths.
     let hint =
         (used_slots.max(2).next_power_of_two().trailing_zeros() as u8).clamp(1, effective_max_bits);
     let (hint_est, _, _) = state.probe(hint);
@@ -450,7 +426,6 @@ pub(crate) fn choose_best_color_cache(
         let hi = (best_anchor + 1).min(effective_max_bits);
         let (lo_est, _, _) = state.probe(lo);
         let (hi_est, _, _) = state.probe(hi);
-        // Step one further in the improving direction only.
         if lo_est < best_anchor_est && lo > 1 {
             state.probe(lo - 1);
         } else if hi_est < best_anchor_est && hi < effective_max_bits {
@@ -461,7 +436,6 @@ pub(crate) fn choose_best_color_cache(
         }
     }
 
-    // Stage 3: verify retained top-2 shortlisted HistogramSets directly (zero re-traversal).
     for slot in &state.shortlist {
         if slot.bits == 0 {
             continue;
@@ -477,30 +451,22 @@ pub(crate) fn choose_best_color_cache(
     (best_bits, best_trees, best_exact_bits)
 }
 
-/// Entropy coding mode for a compiled VP8L image stream.
 #[derive(Clone)]
 pub(crate) enum EntropyCoding {
-    /// One shared 5-tree Huffman group across the entire image stream.
     Single(Box<HuffmanTreeGroup>),
-    /// Spatially varying Meta-Huffman groups indexed by a recursive entropy sub-image.
     Meta(MetaHuffmanPlan),
 }
 
-/// Output of backward-reference, color-cache, and entropy-coding search, ready for on-the-fly
-/// bitstream writing.
 #[derive(Clone)]
 pub(crate) struct BestStreamPlan {
     pub(crate) tokens: TokenSource,
     pub(crate) cache_bits: u8,
     pub(crate) coding: EntropyCoding,
-    /// Whether greedy Box local-2D (`plane_code <= 32`) won the greedy stage (guides Box-aware DP).
     pub(crate) box_preferred: bool,
-    /// Exact total bitstream bits written by `write_image_stream_plan` (including cache/meta flags).
     pub(crate) exact_stream_bits: u64,
 }
 
 impl BestStreamPlan {
-    /// Builds a zero-allocation singleton plan when every pixel in the stream equals `first`.
     pub(crate) fn uniform(first: u32, is_argb_img: bool) -> Self {
         let mut green_f = [0u32; NUM_GREEN_AND_LENGTH_CODES];
         let mut red_f = [0u32; 256];
@@ -543,9 +509,8 @@ impl BestStreamPlan {
     }
 }
 
-/// Attempts Meta-Huffman spatial clustering on `(view, tokens)`, probing compact cache widths
-/// (`0` / `5`) when the single-tree winner used a large color cache (`> 7` bits) so per-group
-/// cache alphabets do not bloat Meta-Huffman headers.
+/// Probes compact cache widths (`0` / `5`) when the single-tree winner used `> 7` cache bits so
+/// per-group cache alphabets do not bloat Meta-Huffman headers.
 fn try_meta_huffman(
     view: ImageView<'_>,
     tokens: &TokenSource,
@@ -593,8 +558,6 @@ fn try_meta_huffman(
     (win_cb, win_coding, win_bits)
 }
 
-/// Evaluates `tokens` at a fixed `cache_bits` (1 histogram pass + optional Meta-Huffman), avoiding
-/// redundant multi-width cache probing after a 1-pass DP optimized specifically for `cache_bits`.
 fn evaluate_tokens_at_fixed_cache(
     view: ImageView<'_>,
     tokens: &TokenSource,
@@ -633,8 +596,6 @@ fn evaluate_tokens_at_fixed_cache(
     )
 }
 
-/// Evaluates `tokens` with adaptive Color Cache + optional Meta-Huffman clustering, returning
-/// `(cache_bits, EntropyCoding, exact_stream_bits)`.
 pub(crate) fn evaluate_tokens_with_entropy(
     argb: &[u32],
     tokens: &TokenSource,
@@ -665,8 +626,6 @@ pub(crate) fn evaluate_tokens_with_entropy(
     }
 }
 
-/// Evaluates a transform or entropy sub-image stream (`is_argb_img = false`, no Meta-Huffman),
-/// deriving its cache cap and LZ77 budget strictly from `parent_config`.
 pub(crate) fn select_subimage_stream_plan(
     argb: &[u32],
     width: usize,
@@ -683,9 +642,6 @@ pub(crate) fn select_subimage_stream_plan(
     select_stream_plan_with_config(argb, width, height, false, cfg)
 }
 
-/// Stage 1: evaluates zero-allocation RLE, Standard lazy LZ77, and zero-hash-chain 32-offset Box
-/// local-2D modes paired with single-group adaptive Color Cache, returning the winning greedy plan
-/// and reusable hash chain.
 pub(crate) fn select_greedy_stream_plan(
     argb: &[u32],
     width: usize,
@@ -698,7 +654,6 @@ pub(crate) fn select_greedy_stream_plan(
         }
     }
 
-    // Candidate 1: zero-allocation horizontal RLE.
     let mut best_tokens = TokenSource::Rle;
     let (mut best_cache_bits, mut best_trees, mut best_exact_bits) =
         choose_best_color_cache(argb, &best_tokens, width, config.max_cache_bits);
@@ -707,41 +662,38 @@ pub(crate) fn select_greedy_stream_plan(
     let hard_token_cap = argb.len().min(MAX_SPECULATIVE_TOKENS);
     let mut scratch_refs = BackwardRefs::default();
 
-    // Skip allocating the 256 KiB SlidingHashChain when `< 4` pixels (no 2-pixel copy possible).
     let mut chain = (argb.len() >= 4 && (config.lz77_chain_depth > 0 || config.dp_iterations > 0))
         .then(|| SlidingHashChain::new(argb.len()));
 
     if let Some(chain_ref) = chain.as_mut() {
-        if config.lz77_chain_depth > 0 {
-            // Candidate 2: Standard lazy LZ77.
-            if find_lz77_refs_into(
+        if config.lz77_chain_depth > 0
+            && find_lz77_refs_into(
                 argb,
                 width,
                 chain_ref,
                 config.lz77_chain_depth,
                 hard_token_cap,
                 &mut scratch_refs,
-            ) && !best_tokens.eq_refs(argb, &scratch_refs)
-            {
-                let cand_tokens = TokenSource::Explicit(std::mem::take(&mut scratch_refs));
-                let (cb, trees, bits) =
-                    choose_best_color_cache(argb, &cand_tokens, width, config.max_cache_bits);
-                if bits < best_exact_bits {
-                    best_exact_bits = bits;
-                    best_cache_bits = cb;
-                    best_trees = trees;
-                    let prev = std::mem::replace(&mut best_tokens, cand_tokens);
-                    if let TokenSource::Explicit(refs) = prev {
-                        scratch_refs = refs;
-                    }
-                } else if let TokenSource::Explicit(refs) = cand_tokens {
+            )
+            && !best_tokens.eq_refs(argb, &scratch_refs)
+        {
+            let cand_tokens = TokenSource::Explicit(std::mem::take(&mut scratch_refs));
+            let (cb, trees, bits) =
+                choose_best_color_cache(argb, &cand_tokens, width, config.max_cache_bits);
+            if bits < best_exact_bits {
+                best_exact_bits = bits;
+                best_cache_bits = cb;
+                best_trees = trees;
+                let prev = std::mem::replace(&mut best_tokens, cand_tokens);
+                if let TokenSource::Explicit(refs) = prev {
                     scratch_refs = refs;
                 }
+            } else if let TokenSource::Explicit(refs) = cand_tokens {
+                scratch_refs = refs;
             }
         }
     }
 
-    // Candidate 3: zero-hash-chain Box local-2D neighborhood mode (`plane_code <= 32`).
     if is_argb_img
         && config.use_box_lz77
         && config.lz77_chain_depth > 0
@@ -772,8 +724,6 @@ pub(crate) fn select_greedy_stream_plan(
     (plan, chain)
 }
 
-/// Stage 2a: upgrades a single-group [`BestStreamPlan`] to Meta-Huffman spatial coding when
-/// profitable.
 pub(crate) fn apply_meta_huffman(
     argb: &[u32],
     width: usize,
@@ -801,8 +751,6 @@ pub(crate) fn apply_meta_huffman(
     plan
 }
 
-/// Stage 2b: runs iterative TraceBack Optimal DP on an existing (already Meta-Huffman-evaluated)
-/// [`BestStreamPlan`], reusing `chain` without repeating an earlier Meta-Huffman pass.
 pub(crate) fn apply_optimal_dp(
     argb: &[u32],
     width: usize,
@@ -872,8 +820,6 @@ pub(crate) fn apply_optimal_dp(
     plan
 }
 
-/// Stage 2: refines a greedy [`BestStreamPlan`] with Meta-Huffman spatial clustering followed by
-/// iterative TraceBack Optimal DP.
 pub(crate) fn refine_stream_plan(
     argb: &[u32],
     width: usize,
@@ -887,7 +833,6 @@ pub(crate) fn refine_stream_plan(
     apply_optimal_dp(argb, width, height, is_argb_img, config, with_meta, chain)
 }
 
-/// Evaluates greedy RLE/LZ77/Box + Color Cache followed by Meta-Huffman and Optimal DP refinement.
 pub(crate) fn select_stream_plan_with_config(
     argb: &[u32],
     width: usize,

@@ -1,4 +1,4 @@
-//! TraceBack Optimal Backward Reference Parsing (bounded-memory segmented forward shortest-path DP).
+//! Segmented TraceBack Optimal Backward Reference Parsing.
 
 use super::color_cache::ColorCache;
 use super::cost::{prefix_encode, prefix_extra_bits};
@@ -12,25 +12,16 @@ use super::lz77::{
 use super::stream_plan::{EntropyCoding, HuffmanTreeGroup};
 use super::ImageView;
 
-/// Maximum pixels per DP segment (`256 Ki` -> ~2.5 MiB fixed scratch even on `16384x16384` images).
 pub(crate) const DP_SEGMENT_SIZE: usize = 262_144;
-
-/// Bit-cost penalty for symbols absent from the current iteration's Huffman tree.
 const UNSEEN_SYMBOL_PENALTY: f32 = 16.0;
-
-/// Exact sub-length relaxation ceiling; lengths `> 24` sample VP8L prefix-code boundaries plus tail.
 const EXACT_SUBLEN_LIMIT: usize = 24;
-
-/// Constant-run length threshold triggering the O(1) RLE fast path inside DP.
 const CONSTANT_RUN_FAST_THRESHOLD: usize = 64;
 
-/// VP8L length prefix boundaries strictly above `EXACT_SUBLEN_LIMIT`, covering all 24 length
-/// prefix classes (`0..=23`, including symbol 22 upper bound `3072`).
+// VP8L length prefix boundaries strictly above `EXACT_SUBLEN_LIMIT` across all 24 length classes.
 const LONG_LEN_BOUNDARIES: [usize; 18] = [
     25, 32, 33, 48, 49, 64, 65, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072,
 ];
 
-/// Compact cache-friendly bit-cost tables for one VP8L Huffman tree group.
 struct GroupCost {
     green: Vec<f32>,
     red: [f32; 256],
@@ -118,7 +109,6 @@ impl GroupCost {
         }
     }
 
-    #[inline]
     fn literal_cost(&self, argb: u32) -> f32 {
         self.green[usize::from(argb_green(argb))]
             + self.red[usize::from(argb_red(argb))]
@@ -126,12 +116,10 @@ impl GroupCost {
             + self.alpha[usize::from(argb_alpha(argb))]
     }
 
-    #[inline]
     fn cache_cost(&self, idx: u16) -> f32 {
         self.green[NUM_GREEN_AND_LENGTH_CODES + usize::from(idx)]
     }
 
-    #[inline]
     fn length_cost(&self, len: usize) -> f32 {
         if len < self.short_len.len() {
             self.short_len[len]
@@ -141,7 +129,6 @@ impl GroupCost {
         }
     }
 
-    #[inline]
     fn dist_cost(&self, plane_code: u32) -> f32 {
         if plane_code <= 120 {
             self.plane_code_2d[plane_code as usize]
@@ -152,13 +139,11 @@ impl GroupCost {
     }
 }
 
-#[inline]
 fn tree_sym_cost(tree: &HuffmanCode, sym: usize) -> f32 {
     tree.symbol_bit_length(sym)
         .map_or(UNSEEN_SYMBOL_PENALTY, f32::from)
 }
 
-/// Spatial or global bit-cost model derived from compiled VP8L Huffman trees.
 pub(crate) struct CostModel(CostModelInner);
 
 enum CostModelInner {
@@ -191,7 +176,6 @@ impl CostModel {
         Self(inner)
     }
 
-    #[inline]
     fn group_at(&self, x: usize, y: usize) -> &GroupCost {
         match &self.0 {
             CostModelInner::Single(g) => g,
@@ -215,11 +199,7 @@ struct MatchCand {
     dist_cost: f32,
 }
 
-/// Inserts `(len, dist, dist_cost)` into a small Pareto-optimal list ordered by ascending `len`
-/// and strictly ascending `dist_cost`.
-#[inline]
 fn insert_pareto(cands: &mut [MatchCand; 24], count: &mut usize, len: u16, dist: u32, dc: f32) {
-    // Drop if an existing candidate is already >= len with <= dc.
     let mut i = 0usize;
     while i < *count {
         let c = cands[i];
@@ -229,7 +209,6 @@ fn insert_pareto(cands: &mut [MatchCand; 24], count: &mut usize, len: u16, dist:
         i += 1;
     }
 
-    // Remove any existing candidate dominated by the new one (c.len <= len && c.dist_cost >= dc).
     let mut write = 0usize;
     for read in 0..*count {
         let c = cands[read];
@@ -244,7 +223,6 @@ fn insert_pareto(cands: &mut [MatchCand; 24], count: &mut usize, len: u16, dist:
         return;
     }
 
-    // Keep sorted by ascending `len`.
     let mut pos = *count;
     while pos > 0 && cands[pos - 1].len > len {
         cands[pos] = cands[pos - 1];
@@ -258,7 +236,6 @@ fn insert_pareto(cands: &mut [MatchCand; 24], count: &mut usize, len: u16, dist:
     *count += 1;
 }
 
-/// Configuration for one TraceBack Optimal DP pass.
 #[derive(Copy, Clone)]
 pub(crate) struct DpConfig<'a> {
     pub(crate) box_only: bool,
@@ -268,7 +245,6 @@ pub(crate) struct DpConfig<'a> {
     pub(crate) max_tokens: usize,
 }
 
-/// Reusable bounded DP arrays (`<= 2.5 MiB` for the default 262_144-pixel segment).
 struct SegmentDpScratch {
     cost: Vec<f32>,
     len: Vec<u16>,
@@ -292,7 +268,6 @@ impl SegmentDpScratch {
         self.len[0] = 0;
     }
 
-    #[inline]
     fn relax(&mut self, dst: usize, cost: f32, len: u16, dist: u32) {
         if cost < self.cost[dst] {
             self.cost[dst] = cost;
@@ -335,7 +310,6 @@ impl SegmentDpScratch {
     }
 }
 
-/// Amortized O(N) extent trackers and 2D neighbor tables persisted monotonically across segments.
 struct MatchTrackers {
     dists: BoxNeighborDists,
     direct_end: [usize; 4],
@@ -355,8 +329,6 @@ impl MatchTrackers {
         }
     }
 
-    /// Collects Pareto-optimal length `>= 2` matches and the cheapest 1-pixel 2D neighbor copy
-    /// at `step.pos`.
     fn collect_matches_at(
         &mut self,
         view: ImageView<'_>,
@@ -411,7 +383,6 @@ impl MatchTrackers {
         }
 
         if cfg.box_only {
-            // Direct zero-hash-chain scan over remaining `<= 28` offsets with `plane_code <= 32`.
             for (i, &dist) in self.dists.box_only_slice().iter().enumerate() {
                 if dist > pos {
                     continue;
@@ -480,7 +451,6 @@ impl MatchTrackers {
     }
 }
 
-#[inline]
 fn advance_xy(x: &mut usize, y: &mut usize, width: usize) {
     *x += 1;
     if *x == width {
@@ -498,7 +468,6 @@ struct PosStep {
     cache_hit: Option<u16>,
 }
 
-/// O(1) fast path inside long constant runs (`argb[pos - 1] == argb[pos] == ...`).
 fn try_relax_constant_run(
     dp: &mut SegmentDpScratch,
     view: ImageView<'_>,
@@ -527,7 +496,6 @@ fn try_relax_constant_run(
     true
 }
 
-/// Relaxes DP states along every Pareto-optimal match candidate's sub-lengths.
 fn relax_pareto_candidates(
     dp: &mut SegmentDpScratch,
     rel: usize,
@@ -579,10 +547,7 @@ fn relax_pareto_candidates(
     }
 }
 
-/// Computes the minimum-cost backward-reference parse for `view` under `cfg` using
-/// bounded-memory segmented TraceBack DP, writing coalesced tokens into `out`.
-///
-/// Returns `false` (clearing `out`) if the emitted token count would exceed `cfg.max_tokens`.
+/// Returns `false` (clearing `out`) if emitted tokens would exceed `cfg.max_tokens`.
 pub(crate) fn optimal_dp_parse_into(
     view: ImageView<'_>,
     cfg: DpConfig<'_>,

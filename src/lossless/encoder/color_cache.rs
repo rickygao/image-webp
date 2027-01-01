@@ -1,15 +1,13 @@
-//! RFC 9649 VP8L Color Cache and adaptive cache-size selection.
+//! RFC 9649 VP8L color cache.
 
-/// Maximum valid VP8L color cache size in bits (`1..=11`; `0` disables the cache).
 pub(crate) const MAX_COLOR_CACHE_BITS: u8 = 11;
 
-/// Multiplicative hash constant defined in RFC 9649 Section 3.4.3.
 const COLOR_CACHE_HASH_MUL: u32 = 0x1e35_a7bd;
 
-/// Tracks recently seen packed `0xAARRGGBB` pixels for VP8L color-cache coding.
+/// Tracks recently seen packed `0xAARRGGBB` pixels.
 ///
-/// Each slot holds `Option<u32>` so uninitialized slots (`None`) can never match `Some(0)`,
-/// ensuring identical decoding across both `image-webp` and `libwebp`.
+/// Uses `Option<u32>` so uninitialized slots (`None`) never match `0x0000_0000`, keeping output
+/// compatible with decoders that initialize slots to zero differently.
 #[derive(Clone, Debug)]
 pub(crate) struct ColorCache {
     bits: u8,
@@ -17,7 +15,6 @@ pub(crate) struct ColorCache {
 }
 
 impl ColorCache {
-    /// Creates a new empty color cache with `1 << bits` slots (`1..=11`).
     pub(crate) fn new(bits: u8) -> Self {
         assert!((1..=MAX_COLOR_CACHE_BITS).contains(&bits));
         Self {
@@ -26,7 +23,6 @@ impl ColorCache {
         }
     }
 
-    /// Resets the cache to empty, resizing if `bits` changed.
     pub(crate) fn reset(&mut self, bits: u8) {
         assert!((1..=MAX_COLOR_CACHE_BITS).contains(&bits));
         self.bits = bits;
@@ -34,33 +30,24 @@ impl ColorCache {
         self.slots.fill(None);
     }
 
-    /// Computes the RFC 9649 color cache slot index for packed `0xAARRGGBB` pixel `argb`.
-    #[inline]
     pub(crate) const fn hash(argb: u32, bits: u8) -> usize {
         (argb.wrapping_mul(COLOR_CACHE_HASH_MUL) >> (32 - bits)) as usize
     }
 
-    /// Inserts `argb` into its hash slot.
-    #[inline]
     pub(crate) fn insert(&mut self, argb: u32) {
         let idx = Self::hash(argb, self.bits);
         self.slots[idx] = Some(argb);
     }
 
-    /// Inserts a slice of pixels in stream order.
-    #[inline]
     pub(crate) fn insert_slice(&mut self, pixels: &[u32]) {
         for &argb in pixels {
             self.insert(argb);
         }
     }
 
-    /// Inserts pixels emitted by a backward copy `(pos, len, dist)` into the cache.
-    ///
     /// Overlapping copies (`len >= dist`) repeat `argb[pos - dist .. pos]`, which was already
     /// inserted in raster order immediately prior to `pos`. Full periods are idempotent on the
     /// cache state, so only the trailing `rem = len % dist` pixels can update any slot.
-    #[inline]
     pub(crate) fn insert_copy(&mut self, argb: &[u32], pos: usize, len: usize, dist: usize) {
         if len >= dist {
             let rem = len % dist;
@@ -72,9 +59,6 @@ impl ColorCache {
         }
     }
 
-    /// Returns `Some(slot_index)` if `argb` is already stored in its initialized slot;
-    /// otherwise inserts `argb` into that slot and returns `None` (single hash & slot access).
-    #[inline]
     pub(crate) fn lookup_or_insert(&mut self, argb: u32) -> Option<u16> {
         let idx = Self::hash(argb, self.bits);
         let slot = &mut self.slots[idx];
@@ -86,15 +70,12 @@ impl ColorCache {
         }
     }
 
-    /// Returns `Some(slot_index)` if `argb` is currently stored in an initialized cache slot.
     #[cfg(test)]
-    #[inline]
     pub(crate) fn lookup(&self, argb: u32) -> Option<u16> {
         let idx = Self::hash(argb, self.bits);
         (self.slots[idx] == Some(argb)).then_some(idx as u16)
     }
 
-    /// Reads the raw slot state for test verification without duplicating cache logic.
     #[cfg(test)]
     pub(crate) fn slot(&self, idx: u16) -> Option<u32> {
         self.slots[usize::from(idx)]

@@ -1,31 +1,22 @@
-//! Internal orthogonal VP8L encoder configuration and preset profiles.
+//! Internal VP8L encoder configuration and preset profiles.
 
 use super::color_cache::MAX_COLOR_CACHE_BITS;
 use super::{EncoderParams, LosslessPreset};
 
-/// Predictor transform search strategy.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum PredictorStrategy {
-    /// Predictor transform disabled.
     Disabled,
-    /// Single-pass O(N) fixed Mode 7 (`Avg2(L, T)`) with a uniform singleton mode sub-image.
     FixedAvg2,
-    /// Fast tiled search over 6 core predictor modes (`0, 1, 2, 7, 11, 12`).
     TiledFast,
-    /// Full tiled search over all 14 RFC 9649 predictor modes (`0..=13`).
     TiledFull,
 }
 
-/// Transform-pipeline search strategy.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum CrunchMode {
-    /// Single fast pipeline (Color Indexing vs Spatial).
     Standard,
-    /// Multi-config crunch evaluating distinct transform pipelines by exact bitstream bits.
     MultiConfig,
 }
 
-/// Orthogonal algorithm switches controlling the VP8L encoder pipeline.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) struct EncodeConfig {
     pub(crate) exact: bool,

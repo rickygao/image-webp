@@ -27,7 +27,6 @@ use stream_plan::{
 };
 use transforms::{select_best_transform_plan, write_transforms, FramePixels};
 
-/// Read-only view of a packed `0xAARRGGBB` pixel raster with validated dimensions.
 #[derive(Copy, Clone)]
 pub(crate) struct ImageView<'a> {
     pub(crate) argb: &'a [u32],
@@ -36,7 +35,6 @@ pub(crate) struct ImageView<'a> {
 }
 
 impl<'a> ImageView<'a> {
-    #[inline]
     pub(crate) fn new(argb: &'a [u32], width: usize, height: usize) -> Self {
         debug_assert_eq!(width * height, argb.len());
         Self {
@@ -46,7 +44,6 @@ impl<'a> ImageView<'a> {
         }
     }
 
-    #[inline]
     pub(crate) fn len(self) -> usize {
         self.argb.len()
     }
@@ -153,8 +150,6 @@ impl Default for EncoderParams {
     }
 }
 
-/// Encodes a VP8L image stream (either the main ARGB image or a transform/entropy sub-image)
-/// using backward references, adaptive color cache, and RFC 9649 prefix codes.
 #[cfg(test)]
 pub(crate) fn encode_image_stream<W: Write>(
     w: &mut BitWriter<W>,
@@ -169,7 +164,6 @@ pub(crate) fn encode_image_stream<W: Write>(
     write_image_stream_plan(w, argb, &plan, width, is_argb_img)
 }
 
-#[inline]
 fn write_emitted_token<W: Write>(
     w: &mut BitWriter<W>,
     group: &HuffmanTreeGroup,
@@ -213,8 +207,6 @@ fn write_emitted_token<W: Write>(
     }
 }
 
-/// Serializes a compiled `BestStreamPlan` (color cache header, optional meta-Huffman header and
-/// entropy sub-image, prefix trees, and on-the-fly cached token bitstream) to `w`.
 pub(crate) fn write_image_stream_plan<W: Write>(
     w: &mut BitWriter<W>,
     argb: &[u32],
@@ -222,7 +214,6 @@ pub(crate) fn write_image_stream_plan<W: Write>(
     width: usize,
     is_argb_img: bool,
 ) -> io::Result<()> {
-    // Color cache header
     if plan.cache_bits > 0 {
         w.write_bit(true)?;
         w.write_bits(u64::from(plan.cache_bits), 4)?;
@@ -306,8 +297,6 @@ pub(crate) fn write_image_stream_plan<W: Write>(
     }
 }
 
-/// Detects uniform single-color frames directly on the caller's raw `&[u8]` buffer before
-/// allocating a `Vec<u32>` raster (including `exact == false` all-`alpha == 0` images).
 fn detect_uniform_pixel(data: &[u8], color: ColorType, exact: bool) -> Option<u32> {
     match color {
         ColorType::L8 => {
@@ -374,7 +363,6 @@ pub(crate) fn encode_frame_lossless<W: Write>(
     )
 }
 
-/// Internal lossless frame entry point parameterized by orthogonal [`EncodeConfig`].
 pub(crate) fn encode_frame_lossless_with_config<W: Write>(
     writer: W,
     data: &[u8],
@@ -403,15 +391,14 @@ pub(crate) fn encode_frame_lossless_with_config<W: Write>(
     }
 
     if !implicit_dimensions {
-        w.write_bits(0x2f, 8)?; // signature
+        w.write_bits(0x2f, 8)?;
         w.write_bits(u64::from(width) - 1, 14)?;
         w.write_bits(u64::from(height) - 1, 14)?;
 
-        w.write_bit(is_alpha)?; // alpha used
-        w.write_bits(0x0, 3)?; // version
+        w.write_bit(is_alpha)?;
+        w.write_bits(0x0, 3)?;
     }
 
-    // Zero-allocation uniform-frame fast path directly on caller's raw input bytes.
     if let Some(uniform_argb) = detect_uniform_pixel(data, color, config.exact) {
         let uniform_plan = BestStreamPlan::uniform(uniform_argb, true);
         write_transforms(w, &[])?;
@@ -426,7 +413,6 @@ pub(crate) fn encode_frame_lossless_with_config<W: Write>(
         return Ok(());
     }
 
-    // Pack input pixels into endian-independent 0xAARRGGBB u32s
     let pixels: Vec<u32> = match color {
         ColorType::L8 => data.iter().map(|&l| pack_argb(255, l, l, l)).collect(),
         ColorType::La8 => data
