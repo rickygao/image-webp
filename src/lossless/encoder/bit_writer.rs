@@ -2,7 +2,6 @@
 
 pub(crate) struct BitWriter<'a> {
     out: &'a mut Vec<u8>,
-    #[cfg(test)]
     start_len: usize,
     buffer: u64,
     nbits: u8,
@@ -11,18 +10,15 @@ pub(crate) struct BitWriter<'a> {
 impl<'a> BitWriter<'a> {
     pub(crate) fn new(out: &'a mut Vec<u8>, additional_bytes: usize) -> Self {
         out.reserve_exact(additional_bytes);
-        #[cfg(test)]
         let start_len = out.len();
         Self {
             out,
-            #[cfg(test)]
             start_len,
             buffer: 0,
             nbits: 0,
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn bits_written(&self) -> u64 {
         ((self.out.len() - self.start_len) as u64) * 8 + u64::from(self.nbits)
     }

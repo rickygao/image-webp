@@ -1,7 +1,6 @@
 //! RFC 9649 VP8L prefix-code construction and serialization.
 
 use super::bit_writer::BitWriter;
-#[cfg(test)]
 use super::cost::literal_bit_cost;
 use crate::lossless::{CODE_LENGTH_CODES, CODE_LENGTH_CODE_ORDER};
 
@@ -104,7 +103,6 @@ struct NormalTreePlan {
     use_length: bool,
     length_bits_code: u8,
     tokens: Vec<ClToken>,
-    #[cfg(test)]
     header_bits: u64,
 }
 
@@ -226,7 +224,10 @@ impl HuffmanCode {
         self.symbol_bit_length(symbol).unwrap_or(0)
     }
 
-    #[cfg(test)]
+    pub(crate) const fn is_single_literal(&self) -> bool {
+        matches!(self.encoding, TreeEncoding::SimpleOne { .. })
+    }
+
     pub(crate) fn header_bits(&self) -> u64 {
         match &self.encoding {
             TreeEncoding::SimpleOne { symbol } => {
@@ -245,6 +246,18 @@ impl HuffmanCode {
             }
             TreeEncoding::Normal(plan) => plan.header_bits,
         }
+    }
+
+    pub(crate) fn total_bits(&self, frequencies: &[u32]) -> u64 {
+        let payload = match &self.table {
+            CodeTable::Empty | CodeTable::Single(_) => 0,
+            CodeTable::Two { zero, one } => {
+                u64::from(frequencies[usize::from(*zero)])
+                    + u64::from(frequencies[usize::from(*one)])
+            }
+            CodeTable::Full { lengths, .. } => literal_bit_cost(frequencies, lengths),
+        };
+        self.header_bits() + payload
     }
 
     pub(crate) fn write_header(&self, w: &mut BitWriter<'_>) {
@@ -836,7 +849,6 @@ fn finalize_plan(
         use_length,
         length_bits_code: m.length_bits_code,
         tokens,
-        #[cfg(test)]
         header_bits: m.header_bits,
     }
 }
