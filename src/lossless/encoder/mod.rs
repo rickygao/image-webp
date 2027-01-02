@@ -2,20 +2,25 @@ use crate::{ColorType, EncodingError};
 
 mod bit_writer;
 mod color_cache;
+mod config;
 mod cost;
 mod huffman;
 mod lz77;
+mod meta_huffman;
 mod pixel;
 mod stream_plan;
 mod transforms;
 
 use bit_writer::BitWriter;
 use color_cache::ColorCache;
+use config::EncodeConfig;
 use cost::prefix_encode;
 use lz77::{distance_to_plane_code, NUM_GREEN_AND_LENGTH_CODES};
+use meta_huffman::RasterCursor;
 use pixel::{argb_alpha, argb_blue, argb_green, argb_red, pack_argb};
 use stream_plan::{
-    stream_tokens_with_cache, EmittedToken, HuffmanTreeGroup, LeafStreamPlan, MainStreamPlan,
+    stream_tokens_with_cache, EmittedToken, EntropyCoding, HuffmanTreeGroup, LeafStreamPlan,
+    MainStreamPlan,
 };
 use transforms::{select_best_transform_plan, write_transforms};
 
@@ -34,6 +39,10 @@ impl<'a> ImageView<'a> {
             width,
             height,
         }
+    }
+
+    pub(crate) fn len(self) -> usize {
+        self.argb.len()
     }
 }
 
@@ -152,8 +161,38 @@ pub(crate) fn write_main_stream_plan(
 ) {
     let start_bits = w.bits_written();
     write_color_cache_header(w, plan.cache_bits);
-    w.write_bit(false);
-    write_single_tree_body(w, argb, &plan.tokens, plan.cache_bits, &plan.trees, width);
+
+    match &plan.coding {
+        EntropyCoding::Single(trees) => {
+            w.write_bit(false);
+            write_single_tree_body(w, argb, &plan.tokens, plan.cache_bits, trees, width);
+        }
+        EntropyCoding::Meta(meta) => {
+            w.write_bit(true);
+            w.write_bits(u64::from(meta.grid.huffman_bits - 2), 3);
+            write_leaf_stream_plan(
+                w,
+                &meta.entropy_image_data,
+                &meta.entropy_image_plan,
+                meta.grid.block_width,
+            );
+
+            for group in &meta.groups {
+                group.write_headers(w);
+            }
+
+            let mut cursor = RasterCursor::new(width);
+            let mut cache = (plan.cache_bits > 0).then(|| ColorCache::new(plan.cache_bits));
+
+            stream_tokens_with_cache(argb, &plan.tokens, width, cache.as_mut(), |tok| {
+                let (x, y) = cursor.coords();
+                let tile_idx = meta.grid.tile_index(x, y);
+                let group = &meta.groups[usize::from(meta.tile_to_group[tile_idx])];
+                write_emitted_token(w, group, width, tok);
+                cursor.advance_token(tok);
+            });
+        }
+    }
     debug_assert_eq!(w.bits_written() - start_bits, plan.exact_bits.0);
 }
 
@@ -207,6 +246,26 @@ pub(crate) fn encode_frame_lossless(
     height: u32,
     color: ColorType,
     params: EncoderParams,
+    implicit_dimensions: bool,
+) -> Result<(), EncodingError> {
+    encode_frame_lossless_with_config(
+        out,
+        data,
+        width,
+        height,
+        color,
+        EncodeConfig::from_params(params),
+        implicit_dimensions,
+    )
+}
+
+pub(crate) fn encode_frame_lossless_with_config(
+    out: &mut Vec<u8>,
+    data: &[u8],
+    width: u32,
+    height: u32,
+    color: ColorType,
+    config: EncodeConfig,
     implicit_dimensions: bool,
 ) -> Result<(), EncodingError> {
     let (is_alpha, bytes_per_pixel) = match color {
@@ -264,7 +323,7 @@ pub(crate) fn encode_frame_lossless(
             .collect(),
     };
 
-    let frame_plan = select_best_transform_plan(argb, width_usize, height_usize, color, params);
+    let frame_plan = select_best_transform_plan(argb, width_usize, height_usize, color, config);
     let total_bytes = header_bytes + frame_plan.total_bits.0.div_ceil(8) as usize;
     let final_len = out.len() + total_bytes;
     out.reserve_exact(total_bytes + (final_len & 1));
@@ -359,7 +418,7 @@ mod tests {
         MainStreamPlan {
             tokens,
             cache_bits,
-            trees,
+            coding: EntropyCoding::Single(Box::new(trees)),
             exact_bits: SerializedBits(exact_bits + 2),
         }
     }
@@ -529,7 +588,8 @@ mod tests {
             .map(|&m| pack_argb(255, 0, m, 0))
             .collect();
 
-        let pred_plan = select_subimage_stream_plan(&pred_argb, pred_w, 4);
+        let pred_plan =
+            select_subimage_stream_plan(&pred_argb, pred_w, 4, EncodeConfig::balanced());
         let mut pred_has_2d_copy = false;
         pred_plan.tokens.for_each_token(&pred_argb, |t| {
             if let RefToken::Copy { dist, .. } = t {

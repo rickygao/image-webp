@@ -97,7 +97,6 @@ pub(crate) fn population_cost(freqs: &[u32]) -> f64 {
     population_cost_iter(freqs.iter().map(|&f| u64::from(f)))
 }
 
-#[cfg(test)]
 pub(crate) fn combined_population_cost(a: &[u32], b: &[u32]) -> f64 {
     debug_assert_eq!(a.len(), b.len());
     population_cost_iter(

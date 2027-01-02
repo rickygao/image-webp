@@ -106,6 +106,56 @@ struct NormalTreePlan {
     header_bits: u64,
 }
 
+/// Length-only Huffman bit lengths for provisional Meta-Huffman tile scoring.
+#[derive(Clone, Debug)]
+pub(crate) struct ProvisionalHuffmanLengths {
+    table: ProvisionalTable,
+}
+
+#[derive(Clone, Debug)]
+enum ProvisionalTable {
+    Empty,
+    Single(u16),
+    Two { zero: u16, one: u16 },
+    Full(Vec<u8>),
+}
+
+impl ProvisionalHuffmanLengths {
+    pub(crate) fn build(frequencies: &[u32]) -> Self {
+        assert!(!frequencies.is_empty());
+        assert!(frequencies.len() <= usize::from(u16::MAX));
+
+        let table = match scan_active_symbols(frequencies) {
+            ActiveSymbols::Empty => ProvisionalTable::Empty,
+            ActiveSymbols::One(first_sym) => ProvisionalTable::Single(first_sym as u16),
+            ActiveSymbols::Two(first_sym, second_sym) => ProvisionalTable::Two {
+                zero: first_sym as u16,
+                one: second_sym as u16,
+            },
+            ActiveSymbols::Many => {
+                let mut lengths = vec![0u8; frequencies.len()];
+                build_huffman_lengths(frequencies, MAX_HUFFMAN_BITS, &mut lengths);
+                ProvisionalTable::Full(lengths)
+            }
+        };
+        Self { table }
+    }
+
+    pub(crate) fn symbol_bit_length(&self, symbol: usize) -> Option<u8> {
+        match &self.table {
+            ProvisionalTable::Empty => None,
+            ProvisionalTable::Single(s) => (symbol == usize::from(*s)).then_some(0),
+            ProvisionalTable::Two { zero, one } => {
+                (symbol == usize::from(*zero) || symbol == usize::from(*one)).then_some(1)
+            }
+            ProvisionalTable::Full(lengths) => {
+                let len = *lengths.get(symbol)?;
+                (len > 0).then_some(len)
+            }
+        }
+    }
+}
+
 enum ActiveSymbols {
     Empty,
     One(usize),

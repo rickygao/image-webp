@@ -217,6 +217,7 @@ pub(crate) fn try_apply_color_indexing(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lossless::encoder::config::EncodeConfig;
     use crate::lossless::encoder::transforms::{
         tests::decode_single_transform_dual, AppliedTransform, CompiledSubImage,
     };
@@ -264,7 +265,12 @@ mod tests {
                 );
 
                 let transform = AppliedTransform::ColorIndexing {
-                    subimage: CompiledSubImage::compile(out.delta_palette, actual_colors, 0),
+                    subimage: CompiledSubImage::compile(
+                        out.delta_palette,
+                        actual_colors,
+                        0,
+                        EncodeConfig::fastest(),
+                    ),
                 };
                 let decoded = decode_single_transform_dual(
                     transform,

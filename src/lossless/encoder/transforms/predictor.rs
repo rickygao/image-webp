@@ -989,6 +989,7 @@ fn score_tile_mode_smoothed<const MODE: u8>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lossless::encoder::config::EncodeConfig;
     use crate::lossless::encoder::transforms::{
         tests::decode_single_transform_dual, AppliedTransform, CompiledSubImage,
     };
@@ -1009,7 +1010,7 @@ mod tests {
         let bw = subsample_size(width, size_bits);
         let transform = AppliedTransform::Predictor {
             size_bits,
-            subimage: CompiledSubImage::compile(modes.to_vec(), bw, 0),
+            subimage: CompiledSubImage::compile(modes.to_vec(), bw, 0, EncodeConfig::fastest()),
         };
         decode_single_transform_dual(transform, residuals, width, width, height)
     }

@@ -577,6 +577,7 @@ impl BlueTileCtx<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lossless::encoder::config::EncodeConfig;
     use crate::lossless::encoder::transforms::{
         tests::decode_single_transform_dual, AppliedTransform, CompiledSubImage,
     };
@@ -597,7 +598,7 @@ mod tests {
         let bw = subsample_size(width, size_bits);
         let transform = AppliedTransform::CrossColor {
             size_bits,
-            subimage: CompiledSubImage::compile(sub.to_vec(), bw, 0),
+            subimage: CompiledSubImage::compile(sub.to_vec(), bw, 0, EncodeConfig::fastest()),
         };
         decode_single_transform_dual(transform, transformed, width, width, height)
     }

@@ -3,14 +3,14 @@
 use crate::ColorType;
 
 use super::bit_writer::BitWriter;
-use super::color_cache::MAX_COLOR_CACHE_BITS;
+use super::config::EncodeConfig;
 use super::huffman::HuffmanCode;
 use super::pixel::{argb_alpha, argb_blue, argb_green, argb_red, pack_argb};
 use super::stream_plan::{
-    select_best_stream_plan, select_subimage_stream_plan, LeafStreamPlan, MainStreamPlan,
+    select_stream_plan_with_config, select_subimage_stream_plan, LeafStreamPlan, MainStreamPlan,
     SerializedBits,
 };
-use super::{write_leaf_stream_plan, EncoderParams, ImageView};
+use super::{write_leaf_stream_plan, ImageView};
 
 pub(crate) mod color;
 pub(crate) mod palette;
@@ -157,8 +157,13 @@ pub(crate) struct CompiledSubImage {
 }
 
 impl CompiledSubImage {
-    pub(super) fn compile(data: Vec<u32>, width: usize, max_cache_bits: u8) -> Self {
-        let plan = select_subimage_stream_plan(&data, width, max_cache_bits);
+    pub(super) fn compile(
+        data: Vec<u32>,
+        width: usize,
+        local_cache_cap: u8,
+        parent_config: EncodeConfig,
+    ) -> Self {
+        let plan = select_subimage_stream_plan(&data, width, local_cache_cap, parent_config);
         Self { width, data, plan }
     }
 }
@@ -266,7 +271,7 @@ pub(crate) fn select_best_transform_plan(
     width: usize,
     height: usize,
     color: ColorType,
-    params: EncoderParams,
+    config: EncodeConfig,
 ) -> TransformedFramePlan {
     let mut channels = WorkingChannels::from_ingress(color);
     let is_rgb_ingress = matches!(color, ColorType::Rgb8 | ColorType::Rgba8);
@@ -283,14 +288,18 @@ pub(crate) fn select_best_transform_plan(
             let pal_pack_bits = pal.pack_bits;
             let pal_width = pal.packed_width;
             let pal_len = pal.delta_palette.len();
-            let pal_sub =
-                CompiledSubImage::compile(pal.delta_palette, pal_len, PALETTE_SUBIMAGE_CACHE_BITS);
-            let main_plan = select_best_stream_plan(&pal.pixels, pal_width, MAX_COLOR_CACHE_BITS);
+            let pal_sub = CompiledSubImage::compile(
+                pal.delta_palette,
+                pal_len,
+                PALETTE_SUBIMAGE_CACHE_BITS,
+                config,
+            );
+            let main_plan = select_stream_plan_with_config(&pal.pixels, pal_width, height, config);
             let plain_bits =
                 SerializedBits(pal_sub.plan.exact_bits.0 + 11 + 1 + main_plan.exact_bits.0);
 
             let mut pred_winner: Option<(AppliedTransform, MainStreamPlan)> = None;
-            if pal_pack_bits == 0 && params.use_predictor_transform && pal.pixels.len() >= 256 {
+            if pal_pack_bits == 0 && config.use_predictor && pal.pixels.len() >= 256 {
                 let orig_cost = ChannelHistograms::from_argb(&pal.pixels, false, false)
                     .screening_cost(false, false);
                 let pred = select_predictor_modes(
@@ -306,6 +315,7 @@ pub(crate) fn select_best_transform_plan(
                     pred.modes,
                     pred.block_width,
                     PREDICTOR_SUBIMAGE_CACHE_BITS,
+                    config,
                 );
                 let pred_cost = pred.residual_hists.screening_cost(false, false);
                 if ScreeningCost(pred_cost.0 + pred_sub.plan.exact_bits.0 + 6) < orig_cost {
@@ -317,7 +327,7 @@ pub(crate) fn select_best_transform_plan(
                         &pred_sub.data,
                     );
                     let pred_main_plan =
-                        select_best_stream_plan(&pal.pixels, pal_width, MAX_COLOR_CACHE_BITS);
+                        select_stream_plan_with_config(&pal.pixels, pal_width, height, config);
                     let pred_total_bits = SerializedBits(
                         pal_sub.plan.exact_bits.0
                             + 11
@@ -408,7 +418,7 @@ pub(crate) fn select_best_transform_plan(
         channels.has_chroma = false;
     }
 
-    if params.use_predictor_transform && work.len() >= 16 {
+    if config.use_predictor && work.len() >= 16 {
         let orig_cost = current_hists.screening_cost(channels.has_chroma, channels.has_alpha);
         let view = ImageView::new(&work, width, height);
         let eval_size_bits =
@@ -419,6 +429,7 @@ pub(crate) fn select_best_transform_plan(
                     pred.modes,
                     pred.block_width,
                     PREDICTOR_SUBIMAGE_CACHE_BITS,
+                    config,
                 );
                 let pred_cost = pred
                     .residual_hists
@@ -453,8 +464,12 @@ pub(crate) fn select_best_transform_plan(
             select_cross_color_multipliers(ImageView::new(&work, width, height), &current_hists)
         {
             apply_cross_color_in_place(&mut work, width, height, cc.size_bits, &cc.data);
-            let cc_sub =
-                CompiledSubImage::compile(cc.data, cc.block_width, CROSS_COLOR_SUBIMAGE_CACHE_BITS);
+            let cc_sub = CompiledSubImage::compile(
+                cc.data,
+                cc.block_width,
+                CROSS_COLOR_SUBIMAGE_CACHE_BITS,
+                config,
+            );
             transforms.push(AppliedTransform::CrossColor {
                 size_bits: cc.size_bits,
                 subimage: cc_sub,
@@ -462,7 +477,7 @@ pub(crate) fn select_best_transform_plan(
         }
     }
 
-    let main_plan = select_best_stream_plan(&work, width, MAX_COLOR_CACHE_BITS);
+    let main_plan = select_stream_plan_with_config(&work, width, height, config);
     let spatial = TransformedFramePlan::from_parts(transforms, width, work, main_plan);
 
     match palette_plan {
@@ -485,7 +500,12 @@ mod tests {
         orig_width: usize,
         orig_height: usize,
     ) -> Vec<u8> {
-        let main_plan = select_best_stream_plan(transformed_pixels, encoded_width, 0);
+        let main_plan = select_stream_plan_with_config(
+            transformed_pixels,
+            encoded_width,
+            orig_height,
+            EncodeConfig::fastest(),
+        );
         let mut vp8l = Vec::new();
         let mut w = BitWriter::new(&mut vp8l, 0);
         w.write_bits(0x2f, 8);
