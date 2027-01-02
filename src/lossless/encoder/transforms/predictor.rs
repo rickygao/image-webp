@@ -639,7 +639,6 @@ fn exact_smoothed_residual_hists(
 /// Forward-raster `exact = false` pre-pass replacing RGB of `alpha == 0` pixels with their exact
 /// predicted RGB so [`apply_predictor_in_place`] produces `(0, 0, 0)` RGB residuals across
 /// transparent cutouts while keeping every `alpha > 0` pixel bit-exact and `alpha == 0` unchanged.
-#[cfg(test)]
 pub(crate) fn smooth_transparent_for_predictor(
     argb: &mut [u32],
     width: usize,
@@ -683,7 +682,6 @@ pub(crate) fn smooth_transparent_for_predictor(
 
 /// Single-pass O(N) fixed Mode 7 (`Avg2(L, T)`) Predictor applied in place (`size_bits = 9`),
 /// returning `(size_bits, block_width, uniform_mode_data)`.
-#[cfg(test)]
 pub(crate) fn apply_fixed_avg2_predictor_in_place(
     argb: &mut [u32],
     width: usize,

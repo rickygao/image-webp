@@ -1,10 +1,10 @@
 mod decoder;
 mod encoder;
 
-pub use encoder::EncoderParams;
+pub use encoder::{EncoderParams, LosslessPreset};
 
 pub(crate) use decoder::LosslessDecoder;
-pub(crate) use encoder::encode_frame_lossless;
+pub(crate) use encoder::{encode_alpha_plane_lossless, encode_frame_lossless};
 
 const CODE_LENGTH_CODES: usize = 19;
 const CODE_LENGTH_CODE_ORDER: [usize; CODE_LENGTH_CODES] = [
