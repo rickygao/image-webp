@@ -959,42 +959,109 @@ mod tests {
         }
     }
 
+    struct CanonicalTable {
+        bl_count: [u16; MAX_HUFFMAN_BITS as usize + 1],
+        first_code: [u32; MAX_HUFFMAN_BITS as usize + 1],
+        first_symbol: [usize; MAX_HUFFMAN_BITS as usize + 1],
+        symbols: Vec<u16>,
+    }
+
     enum DecodedHuffman {
         Single(u16),
-        Table(Vec<(u16, u8, u16)>),
+        Canonical(Box<CanonicalTable>),
     }
 
     impl DecodedHuffman {
-        fn from_lengths(lengths: &[u8]) -> Self {
-            let active: Vec<usize> = lengths
-                .iter()
-                .enumerate()
-                .filter_map(|(s, &l)| (l > 0).then_some(s))
-                .collect();
-            if active.len() <= 1 {
-                return Self::Single(active.first().copied().unwrap_or(0) as u16);
+        fn from_lengths(lengths: &[u8]) -> Result<Self, &'static str> {
+            let mut bl_count = [0u16; MAX_HUFFMAN_BITS as usize + 1];
+            let mut active = 0usize;
+            let mut single_sym = 0u16;
+            let mut max_len = 0usize;
+            for (sym, &len) in lengths.iter().enumerate() {
+                if len == 0 {
+                    continue;
+                }
+                if len > MAX_HUFFMAN_BITS {
+                    return Err("code length exceeds 15");
+                }
+                let l = usize::from(len);
+                bl_count[l] += 1;
+                active += 1;
+                single_sym = sym as u16;
+                if l > max_len {
+                    max_len = l;
+                }
             }
-            let max_bits = *lengths.iter().max().unwrap();
-            let mut codes = vec![0u16; lengths.len()];
-            assign_canonical_codes(lengths, max_bits, &mut codes);
-            let entries = active
-                .into_iter()
-                .map(|s| (codes[s], lengths[s], s as u16))
-                .collect();
-            Self::Table(entries)
+
+            if active == 0 {
+                return Err("empty Huffman tree");
+            }
+            if active == 1 {
+                return Ok(Self::Single(single_sym));
+            }
+
+            // Verify Kraft completeness matching `src/lossless/decoder/huffman.rs`:
+            // `sum(bl_count[l] * 2^(max_len - l)) == 2^max_len`.
+            let mut codespace_used = 0u32;
+            let mut first_code = [0u32; MAX_HUFFMAN_BITS as usize + 1];
+            let mut first_symbol = [0usize; MAX_HUFFMAN_BITS as usize + 1];
+            let mut code = 0u32;
+            let mut sym_offset = 0usize;
+            for len in 1..=max_len {
+                first_code[len] = code;
+                first_symbol[len] = sym_offset;
+                let count = u32::from(bl_count[len]);
+                codespace_used = (codespace_used << 1) + count;
+                code = (code + count) << 1;
+                sym_offset += count as usize;
+            }
+            if codespace_used != (1u32 << max_len) {
+                return Err("incomplete or oversubscribed Huffman tree");
+            }
+
+            let mut next_slot = first_symbol;
+            let mut symbols = vec![0u16; active];
+            for (sym, &len) in lengths.iter().enumerate() {
+                if len > 0 {
+                    let l = usize::from(len);
+                    symbols[next_slot[l]] = sym as u16;
+                    next_slot[l] += 1;
+                }
+            }
+
+            Ok(Self::Canonical(Box::new(CanonicalTable {
+                bl_count,
+                first_code,
+                first_symbol,
+                symbols,
+            })))
+        }
+
+        fn simple_two(sym0: u16, sym1: u16) -> Self {
+            let mut bl_count = [0u16; MAX_HUFFMAN_BITS as usize + 1];
+            bl_count[1] = 2;
+            Self::Canonical(Box::new(CanonicalTable {
+                bl_count,
+                first_code: [0; MAX_HUFFMAN_BITS as usize + 1],
+                first_symbol: [0; MAX_HUFFMAN_BITS as usize + 1],
+                symbols: vec![sym0, sym1],
+            }))
         }
 
         fn read_symbol(&self, r: &mut TestBitReader<'_>) -> u16 {
             match self {
                 Self::Single(s) => *s,
-                Self::Table(entries) => {
-                    let mut acc = 0u16;
-                    for len in 1..=MAX_HUFFMAN_BITS {
-                        acc |= (r.read_bits(1) as u16) << (len - 1);
-                        if let Some(&(_, _, sym)) =
-                            entries.iter().find(|&&(c, l, _)| l == len && c == acc)
+                Self::Canonical(t) => {
+                    let mut code = 0u32;
+                    for len in 1..=usize::from(MAX_HUFFMAN_BITS) {
+                        code = (code << 1) | (r.read_bits(1) as u32);
+                        let count = u32::from(t.bl_count[len]);
+                        if count > 0
+                            && code >= t.first_code[len]
+                            && code < t.first_code[len] + count
                         {
-                            return sym;
+                            return t.symbols
+                                [t.first_symbol[len] + (code - t.first_code[len]) as usize];
                         }
                     }
                     panic!("invalid Huffman code in bitstream");
@@ -1016,7 +1083,7 @@ mod tests {
                 return DecodedHuffman::Single(sym0);
             }
             let sym1 = r.read_bits(8) as u16;
-            return DecodedHuffman::Table(vec![(0, 1, sym0), (1, 1, sym1)]);
+            return DecodedHuffman::simple_two(sym0, sym1);
         }
 
         // Normal prefix code (RFC 9649 Section 3.5.2.2)
@@ -1026,7 +1093,8 @@ mod tests {
         for &sym in &CODE_LENGTH_CODE_ORDER[..num_code_lengths] {
             cl_lengths[sym] = r.read_bits(3) as u8;
         }
-        let cl_tree = DecodedHuffman::from_lengths(&cl_lengths);
+        let cl_tree = DecodedHuffman::from_lengths(&cl_lengths)
+            .expect("code-length Huffman tree must be non-empty and Kraft-complete");
 
         let max_symbol = if r.read_bits(1) == 1 {
             let length_nbits = 2 + 2 * (r.read_bits(3) as u8);
@@ -1069,6 +1137,17 @@ mod tests {
         }
         assert!(sym <= alphabet_size);
         DecodedHuffman::from_lengths(&lengths)
+            .expect("primary Huffman tree must be non-empty and Kraft-complete")
+    }
+
+    #[test]
+    fn test_decoder_rejects_empty_and_incomplete_huffman_trees() {
+        assert!(DecodedHuffman::from_lengths(&[0, 0, 0]).is_err());
+        assert!(DecodedHuffman::from_lengths(&[2, 2, 0]).is_err());
+        assert!(DecodedHuffman::from_lengths(&[1, 2, 0]).is_err());
+        assert!(DecodedHuffman::from_lengths(&[1, 1, 1]).is_err());
+        assert!(DecodedHuffman::from_lengths(&[1, 2, 2]).is_ok());
+        assert!(DecodedHuffman::from_lengths(&[0, 1, 0]).is_ok());
     }
 
     fn verify_huffman_roundtrip(freqs: &[u32]) -> HuffmanCode {

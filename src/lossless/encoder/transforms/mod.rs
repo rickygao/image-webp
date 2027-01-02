@@ -745,6 +745,23 @@ fn apply_spatial_cross_color_stage(
     });
 }
 
+fn refine_frame_plan_dp(
+    plan: TransformedFramePlan,
+    height: usize,
+    config: EncodeConfig,
+    chain: Option<super::lz77::SlidingHashChain>,
+) -> TransformedFramePlan {
+    let refined = apply_optimal_dp(
+        &plan.pixels,
+        plan.width,
+        height,
+        config,
+        plan.main_plan,
+        chain,
+    );
+    TransformedFramePlan::from_parts(plan.transforms, plan.width, plan.pixels, refined)
+}
+
 /// Evaluates the VP8L transform pipelines according to `config` and returns the exact bit-minimum
 /// `TransformedFramePlan`.
 pub(crate) fn select_best_transform_plan(
@@ -901,26 +918,32 @@ pub(crate) fn select_best_transform_plan(
     let spatial_plan =
         TransformedFramePlan::from_parts(spatial_transforms, width, spatial_pixels, spatial_main);
 
-    let (mut winner, winner_chain) = match (best_plan, spatial_plan, spatial_chain) {
-        (Some(prev), spatial, _) if prev.total_bits < spatial.total_bits => (prev, None),
-        (_, spatial, chain) => (spatial, chain),
+    let (primary, primary_chain, runner_up) = match (best_plan, spatial_plan, spatial_chain) {
+        (Some(prev), spatial, chain) if prev.total_bits < spatial.total_bits => {
+            (prev, None, Some((spatial, chain)))
+        }
+        (prev, spatial, chain) => (spatial, chain, prev.map(|p| (p, None))),
     };
 
-    if defer_dp_to_winner {
-        let refined = apply_optimal_dp(
-            &winner.pixels,
-            winner.width,
-            height,
-            config,
-            winner.main_plan,
-            winner_chain,
-        );
-        winner = TransformedFramePlan::from_parts(
-            winner.transforms,
-            winner.width,
-            winner.pixels,
-            refined,
-        );
+    if !defer_dp_to_winner {
+        return primary;
+    }
+
+    // On `Best`, when a runner-up pipeline is within 10% pre-DP, refine both so optimal DP can
+    // overturn close greedy ties (e.g. Cross-Color vs no-Cross-Color). Otherwise drop the loser
+    // before DP to keep peak memory unchanged.
+    let close_runner_up = if config.extra_crunch_candidates {
+        runner_up.filter(|(r, _)| r.total_bits.0 * 10 <= primary.total_bits.0 * 11)
+    } else {
+        None
+    };
+
+    let winner = refine_frame_plan_dp(primary, height, config, primary_chain);
+    if let Some((alt, alt_chain)) = close_runner_up {
+        let alt_refined = refine_frame_plan_dp(alt, height, config, alt_chain);
+        if alt_refined.total_bits < winner.total_bits {
+            return alt_refined;
+        }
     }
 
     winner
@@ -1865,6 +1888,69 @@ mod tests {
         let mut out = Vec::new();
         let mut enc = WebPEncoder::new(&mut out);
         enc.set_params(p);
+        enc.encode(&rgb, width as u32, height as u32, ColorType::Rgb8)
+            .unwrap();
+        assert_dual_decode(&out, width as u32, height as u32, &rgb, false);
+    }
+
+    #[test]
+    fn best_post_dp_runner_up_retains_smaller_cross_color_encoding_on_80x1_bitstream() {
+        // 80x1 RGB fixture from bit pattern `A5555B5556AA94AE9554` mapped to `(v, v, v)`:
+        // pre-DP greedy slightly prefers no-Cross-Color due to Cross-Color's header overhead,
+        // while post-DP Cross-Color strictly wins because zeroing R and B drops literal cost from
+        // 3 bits to 1 bit. Refining close runner-ups (<= 1.10x) on `Best` recovers the post-DP
+        // optimum instead of regressing.
+        let bytes: [u8; 10] = [0xa5, 0x55, 0x5b, 0x55, 0x56, 0xaa, 0x94, 0xae, 0x95, 0x54];
+        let width = 80usize;
+        let height = 1usize;
+        let mut argb = Vec::with_capacity(width);
+        let mut rgb = Vec::with_capacity(width * 3);
+        for &byte in &bytes {
+            for shift in (0..8).rev() {
+                let v = if ((byte >> shift) & 1) != 0 { 1u8 } else { 0u8 };
+                argb.push(pack_argb(255, v, v, v));
+                rgb.extend_from_slice(&[v, v, v]);
+            }
+        }
+
+        let mut cfg_best = EncodeConfig::best();
+        cfg_best.predictor = PredictorStrategy::Disabled;
+        cfg_best.use_subtract_green = false;
+        cfg_best.use_color_indexing = false;
+        cfg_best.use_meta_huffman = false;
+        cfg_best.max_cache_bits = 0;
+
+        let mut cfg_no_cc = cfg_best;
+        cfg_no_cc.use_cross_color = false;
+
+        let plan_best =
+            select_best_transform_plan(argb.clone(), width, height, ColorType::Rgb8, cfg_best);
+        let plan_no_cc =
+            select_best_transform_plan(argb, width, height, ColorType::Rgb8, cfg_no_cc);
+
+        assert!(
+            plan_best
+                .transforms
+                .iter()
+                .any(|t| matches!(t, AppliedTransform::CrossColor { .. })),
+            "expected Best post-DP runner-up refinement to keep Cross-Color on 80x1 fixture"
+        );
+        assert!(
+            plan_best.total_bits < plan_no_cc.total_bits,
+            "expected Best with Cross-Color ({} bits) < no-Cross-Color ({} bits)",
+            plan_best.total_bits.0,
+            plan_no_cc.total_bits.0
+        );
+
+        let mut params = EncoderParams::lossless(crate::LosslessPreset::Best);
+        params.use_predictor_transform = false;
+        params.use_subtract_green_transform = false;
+        params.use_color_indexing_transform = false;
+        params.use_meta_huffman = false;
+        params.max_color_cache_bits = None;
+        let mut out = Vec::new();
+        let mut enc = WebPEncoder::new(&mut out);
+        enc.set_params(params);
         enc.encode(&rgb, width as u32, height as u32, ColorType::Rgb8)
             .unwrap();
         assert_dual_decode(&out, width as u32, height as u32, &rgb, false);

@@ -652,7 +652,7 @@ mod tests {
     use crate::lossless::encoder::pixel::pack_argb;
     use crate::lossless::encoder::stream_plan::{
         evaluate_tokens_with_entropy, select_stream_plan_with_config, stream_tokens_with_cache,
-        EmittedToken, MainStreamPlan,
+        EmittedToken, HistogramSet, MainStreamPlan,
     };
     use crate::lossless::encoder::write_main_stream_plan;
     use crate::{ColorType, WebPDecoder};
@@ -693,54 +693,90 @@ mod tests {
     #[test]
     fn segmented_dp_handles_cross_segment_copies_and_color_cache_hits() {
         let width = 16usize;
-        let height = 16usize;
-        // 4 segments of 64 pixels each: repeat segment 0's rich pattern verbatim in segments 1..3
-        // with interspersed single cached colors to force cross-segment copies AND cross-segment
-        // color-cache hits.
-        let mut state = 0x517c_c1b7_2722_0a95u64;
-        let base_seg: Vec<u32> = (0..64)
-            .map(|i| {
-                if i % 9 == 0 {
-                    pack_argb(255, 250, 10, 20)
-                } else {
-                    state ^= state << 13;
-                    state ^= state >> 7;
-                    state ^= state << 17;
-                    pack_argb(
-                        255,
-                        (state & 0xff) as u8,
-                        ((state >> 8) & 0xff) as u8,
-                        ((state >> 16) & 0xff) as u8,
-                    )
-                }
-            })
-            .collect();
+        let height = 8usize;
+        let seg_len = 64usize;
+        let cache_bits = 6u8;
+        let target = pack_argb(255, 250, 10, 20);
+        let target_slot = ColorCache::hash(target, cache_bits);
+
+        // Segment 0 (`0..64`): 64 distinct colors where `target` appears ONLY at `pos = 48`
+        // (`64 - width`, directly above `pos = 64`), and no pixel in `49..64` collides with
+        // `target_slot` so `target` remains live in the color cache at `pos = 64`.
+        // Segment 1 (`64..128`): `pos = 64` repeats `target` with `argb[65] != argb[49]` (so only
+        // a 1-px vertical copy at `dist = 16, plane_code = 1` exists at `pos = 64`), while
+        // `66..128` copies `2..64` verbatim (`dist = 64`) to force a cross-segment backward copy.
         let mut argb = Vec::with_capacity(width * height);
-        for seg in 0..4usize {
-            if seg == 2 {
-                // Alternate cached colors from seg 0 with a copy from seg 0.
-                for i in 0..16 {
-                    argb.push(base_seg[(i * 3) % 64]);
-                }
-                argb.extend_from_slice(&base_seg[16..64]);
+        let mut next_id = 1u32;
+        for pos in 0..seg_len {
+            if pos == 48 {
+                argb.push(target);
             } else {
-                argb.extend_from_slice(&base_seg);
+                loop {
+                    let p = pack_argb(
+                        255,
+                        ((next_id * 37) & 0xff) as u8,
+                        ((next_id * 73 + 11) & 0xff) as u8,
+                        ((next_id * 113 + 29) & 0xff) as u8,
+                    );
+                    next_id += 1;
+                    if p != target
+                        && !argb.contains(&p)
+                        && (pos < 48 || ColorCache::hash(p, cache_bits) != target_slot)
+                    {
+                        argb.push(p);
+                        break;
+                    }
+                }
             }
         }
+        assert_eq!(argb.iter().filter(|&&p| p == target).count(), 1);
+        assert_eq!(argb[48], target);
 
-        let mut cfg = EncodeConfig::balanced();
-        cfg.use_meta_huffman = false;
-        cfg.max_cache_bits = 6;
-        let initial = select_stream_plan_with_config(&argb, width, height, cfg);
-        assert!(
-            initial.cache_bits > 0,
-            "expected segmented DP fixture to enable color cache"
-        );
-        let cache_bits = initial.cache_bits;
-        let cost_model = CostModel::from_coding(&initial.coding, cache_bits);
+        argb.push(target); // pos = 64 (start of segment 1)
+        let alt65 = pack_argb(255, 7, 13, 19);
+        assert_ne!(alt65, argb[49]);
+        argb.push(alt65); // pos = 65 breaks any length >= 2 match at pos = 64
+        argb.extend_from_within(2..64); // pos = 66..128 repeats 2..64 at dist = 64
 
+        // Craft a real HuffmanTreeGroup where at `pos = 64`:
+        //   cache_cost(target_slot) [1 bit] < copy(len=1, pc=1) [3 bits] < literal_cost(target) [>= 20 bits].
+        // Therefore retaining the color cache across the segment boundary (`pos = 48 -> 64`)
+        // strictly flips DP's optimal traceback at `pos = 64` from `Copy { len: 1, dist: 16 }`
+        // to `Literals` (emitting `CacheIdx(target_slot)`).
+        let mut hist = HistogramSet::new(cache_bits);
+        for c in 0..256usize {
+            hist.green[c] = 1;
+            hist.red[c] = 1;
+            hist.blue[c] = 1;
+            hist.alpha[c] = 1;
+        }
+        hist.green[256] = 200; // len = 1
+        hist.green[NUM_GREEN_AND_LENGTH_CODES + target_slot] = 1000;
+        hist.dist[0] = 200; // plane_code = 1 (dist = width = 16)
+        hist.dist[1] = 100;
+        let (trees, _) = hist.build_trees_with_exact_cost(cache_bits);
+        let coding = EntropyCoding::Single(Box::new(trees));
+        let cost_model = CostModel::from_coding(&coding, cache_bits);
+
+        let token_at_pos = |refs: &BackwardRefs, query_pos: usize| -> RefToken {
+            let mut p = 0usize;
+            for &tok in &refs.tokens {
+                let step = match tok {
+                    RefToken::Literals(c) => c as usize,
+                    RefToken::Copy { len, .. } => usize::from(len),
+                };
+                if query_pos >= p && query_pos < p + step {
+                    return tok;
+                }
+                p += step;
+            }
+            panic!("position {query_pos} out of bounds");
+        };
+
+        // 1. With cache_bits = 6 retained across `seg_len = 64`, DP must choose the cross-segment
+        // cache hit (`Literals`) at `pos = 64` over the 1-px vertical copy (`dist = 16`).
         let mut chain = SlidingHashChain::new(argb.len());
-        let mut refs = BackwardRefs::default();
+        let mut refs_cached = BackwardRefs::default();
         let dp_cfg = DpConfig {
             box_only: false,
             cache_bits,
@@ -751,61 +787,93 @@ mod tests {
         assert!(optimal_dp_parse_segmented(
             ImageView::new(&argb, width, height),
             dp_cfg,
-            64,
+            seg_len,
             Some(&mut chain),
-            &mut refs,
+            &mut refs_cached,
         ));
-
-        // Verify at least one copy reaches across a 64-pixel segment boundary (`dist >= 64`).
         assert!(
-            refs.tokens
-                .iter()
-                .any(|t| matches!(t, RefToken::Copy { dist, .. } if *dist >= 64)),
-            "expected cross-segment backward copy with dist >= 64"
+            matches!(token_at_pos(&refs_cached, seg_len), RefToken::Literals(_)),
+            "expected DP with retained cross-segment cache to pick cache-hit literal at pos={seg_len}, got {:?}",
+            token_at_pos(&refs_cached, seg_len)
         );
 
-        // Verify cross-segment color-cache reuse (`CacheIdx` emitted at pos >= 64).
+        // 2. Negative control (`cache_bits = 0`, same CostModel): without the cross-segment cache
+        // hit, DP must choose `Copy { len: 1, dist: 16 }` at `pos = 64` (proving cache continuity
+        // strictly changed the DP traceback decision).
+        let mut refs_uncached = BackwardRefs::default();
+        let dp_cfg_no_cache = DpConfig {
+            cache_bits: 0,
+            ..dp_cfg
+        };
+        assert!(optimal_dp_parse_segmented(
+            ImageView::new(&argb, width, height),
+            dp_cfg_no_cache,
+            seg_len,
+            Some(&mut chain),
+            &mut refs_uncached,
+        ));
+        assert_eq!(
+            token_at_pos(&refs_uncached, seg_len),
+            RefToken::Copy {
+                len: 1,
+                dist: width as u32,
+            },
+            "negative control without color cache must choose 1-px vertical copy at pos={seg_len}"
+        );
+
+        // 3. Verify cross-segment backward copy (`dist >= 64`) and verify streamed token at
+        // `pos == 64` is `CacheIdx(target_slot)` whose unique prior insertion was `pos = 48 < 64`.
+        assert!(
+            refs_cached
+                .tokens
+                .iter()
+                .any(|t| matches!(t, RefToken::Copy { dist, .. } if *dist >= seg_len as u32)),
+            "expected cross-segment backward copy with dist >= {seg_len}"
+        );
+        let tokens = TokenSource::Explicit(refs_cached);
         let mut emitted_pos = 0usize;
-        let mut saw_cross_seg_cache_hit = false;
+        let mut tok_at_boundary = None;
         let mut enc_cache = ColorCache::new(cache_bits);
-        let tokens = TokenSource::Explicit(refs);
         stream_tokens_with_cache(
             &argb,
             &tokens,
             cache_bits,
             width,
             Some(&mut enc_cache),
-            |tok| match tok {
-                EmittedToken::CacheIdx(_) => {
-                    if emitted_pos >= 64 {
-                        saw_cross_seg_cache_hit = true;
-                    }
-                    emitted_pos += 1;
+            |tok| {
+                if emitted_pos == seg_len {
+                    tok_at_boundary = Some(tok);
                 }
-                EmittedToken::Literal(_) => emitted_pos += 1,
-                EmittedToken::Copy { len, .. } => emitted_pos += usize::from(len),
+                emitted_pos += match tok {
+                    EmittedToken::Literal(_) | EmittedToken::CacheIdx(_) => 1,
+                    EmittedToken::Copy { len, .. } => usize::from(len),
+                };
             },
         );
-        assert!(
-            saw_cross_seg_cache_hit,
-            "expected segmented DP stream to reuse color cache across segment boundary"
+        assert_eq!(
+            tok_at_boundary,
+            Some(EmittedToken::CacheIdx(target_slot as u16)),
+            "pos={seg_len} must emit cross-segment CacheIdx from pos=48 < {seg_len}"
         );
 
-        // Verify DP token-budget abort returns `false` and leaves `out` empty cleanly.
+        // 4. Verify DP token-budget abort returns `false` and leaves `out` empty cleanly.
         let mut aborted = BackwardRefs::default();
         let tight_cfg = DpConfig {
-            max_tokens: 2,
+            max_tokens: 1,
             ..dp_cfg
         };
         assert!(!optimal_dp_parse_segmented(
             ImageView::new(&argb, width, height),
             tight_cfg,
-            64,
+            seg_len,
             Some(&mut chain),
             &mut aborted,
         ));
         assert!(aborted.tokens.is_empty());
 
+        let mut cfg = EncodeConfig::balanced();
+        cfg.use_meta_huffman = false;
+        cfg.max_cache_bits = cache_bits;
         let (cb, coding, exact_bits) =
             evaluate_tokens_with_entropy(&argb, &tokens, width, height, cfg);
         let plan = MainStreamPlan {
@@ -1042,6 +1110,38 @@ mod tests {
             p4_h as u32,
             &p4_argb,
         );
+    }
+
+    #[test]
+    fn dist_extent_cache_reuses_and_extends_verified_end_without_rescanning() {
+        let colors = [
+            pack_argb(255, 10, 20, 30),
+            pack_argb(255, 200, 50, 80),
+            pack_argb(255, 40, 220, 90),
+            pack_argb(255, 90, 110, 240),
+        ];
+        // Period-4 run covering `0..150` followed by a mismatch at `150`.
+        let mut argb: Vec<u32> = (0..180).map(|i| colors[i & 3]).collect();
+        argb[150] = pack_argb(255, 1, 2, 3);
+
+        let mut cache = DistExtentCache::default();
+        // 1. Initial capped scan (`max_len = 64`) caches `verified_end = 4 + 64 = 68`.
+        assert_eq!(cache.match_len_from_2(&argb, 0, 4, 64), 64);
+        assert_eq!(cache.verified_end_for(4), Some(68));
+
+        // 2. Subsequent query inside `[pos, verified_end)` reuses `verified_end` in O(1) without
+        // rescanning interior elements (verified by mutating an interior pixel `argb[20]` that
+        // any rescanning path would stop at).
+        let saved = argb[20];
+        argb[20] = pack_argb(255, 99, 99, 99);
+        assert_eq!(cache.match_len_from_2(&argb, 1, 5, 50), 50);
+        assert_eq!(cache.verified_end_for(4), Some(68));
+        argb[20] = saved;
+
+        // 3. Query extending past cached `verified_end = 68` scans only the suffix `68..150` and
+        // updates `verified_end` to `150`.
+        assert_eq!(cache.match_len_from_2(&argb, 6, 10, 160), 140);
+        assert_eq!(cache.verified_end_for(4), Some(150));
     }
 
     #[test]

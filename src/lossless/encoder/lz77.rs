@@ -718,7 +718,13 @@ pub(crate) struct DistExtentCache {
 }
 
 impl DistExtentCache {
-    fn match_len_from_2(&mut self, argb: &[u32], cand: usize, pos: usize, max_len: usize) -> usize {
+    pub(crate) fn match_len_from_2(
+        &mut self,
+        argb: &[u32],
+        cand: usize,
+        pos: usize,
+        max_len: usize,
+    ) -> usize {
         let dist = pos - cand;
         for (slot_dist, verified_end) in &mut self.slots {
             if *slot_dist == dist {
@@ -744,6 +750,13 @@ impl DistExtentCache {
             self.next_evict = (self.next_evict + 1) & 3;
         }
         len
+    }
+
+    #[cfg(test)]
+    pub(crate) fn verified_end_for(&self, dist: usize) -> Option<usize> {
+        self.slots
+            .iter()
+            .find_map(|&(d, end)| (d == dist).then_some(end))
     }
 }
 
