@@ -1,121 +1,55 @@
-use std::io::{self, Write};
 use std::slice::ChunksExact;
 
 use crate::{ColorType, EncodingError};
-use huffman::{write_huffman_tree, write_single_entry_huffman_tree};
 
+mod bit_writer;
+mod cost;
 mod huffman;
 
-struct BitWriter<W> {
-    writer: W,
-    buffer: u64,
-    nbits: u8,
-}
+use bit_writer::BitWriter;
+use cost::prefix_encode;
+use huffman::{write_single_symbol_tree, HuffmanCode};
 
-impl<W: Write> BitWriter<W> {
-    #[inline(always)]
-    fn write_bits(&mut self, bits: u64, nbits: u8) -> io::Result<()> {
-        debug_assert!(nbits <= 64);
-
-        self.buffer |= bits << self.nbits;
-        self.nbits += nbits;
-
-        if self.nbits >= 64 {
-            self.write_bits_cold(bits, nbits)?;
-        }
-        debug_assert!(self.nbits < 64);
-        Ok(())
-    }
-
-    #[inline(never)]
-    fn write_bits_cold(&mut self, bits: u64, nbits: u8) -> io::Result<()> {
-        self.writer.write_all(&self.buffer.to_le_bytes())?;
-        self.nbits -= 64;
-        self.buffer = bits.checked_shr(u32::from(nbits - self.nbits)).unwrap_or(0);
-        Ok(())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        if self.nbits % 8 != 0 {
-            self.write_bits(0, 8 - self.nbits % 8)?;
-        }
-        if self.nbits > 0 {
-            self.writer
-                .write_all(&self.buffer.to_le_bytes()[..self.nbits as usize / 8])
-                .unwrap();
-            self.buffer = 0;
-            self.nbits = 0;
-        }
-        Ok(())
-    }
-}
-
-const fn length_to_symbol(len: u16) -> (u16, u8) {
-    let len = len - 1;
-    let highest_bit = len.ilog2() as u16;
-    let second_highest_bit = (len >> (highest_bit - 1)) & 1;
-    let extra_bits = highest_bit - 1;
-    let symbol = 2 * highest_bit + second_highest_bit;
-    (symbol, extra_bits as u8)
-}
-
-#[inline(always)]
 fn count_run(
     pixel: &[u8],
     it: &mut std::iter::Peekable<ChunksExact<u8>>,
     frequencies1: &mut [u32; 280],
 ) {
-    let mut run_length = 0;
+    let mut run_length = 0u32;
     while run_length < 4096 && it.peek() == Some(&pixel) {
         run_length += 1;
         it.next();
     }
     if run_length > 0 {
-        if run_length <= 4 {
-            let symbol = 256 + run_length - 1;
-            frequencies1[symbol] += 1;
-        } else {
-            let (symbol, _extra_bits) = length_to_symbol(run_length as u16);
-            frequencies1[256 + symbol as usize] += 1;
-        }
+        let (symbol, _, _) = prefix_encode(run_length);
+        frequencies1[256 + usize::from(symbol)] += 1;
     }
 }
 
-#[inline(always)]
-fn write_run<W: Write>(
-    w: &mut BitWriter<W>,
+fn write_run(
+    w: &mut BitWriter<'_>,
     pixel: &[u8],
     it: &mut std::iter::Peekable<ChunksExact<u8>>,
-    codes1: &[u16; 280],
-    lengths1: &[u8; 280],
-) -> io::Result<()> {
-    let mut run_length = 0;
+    green_code: &HuffmanCode,
+) {
+    let mut run_length = 0u32;
     while run_length < 4096 && it.peek() == Some(&pixel) {
         run_length += 1;
         it.next();
     }
     if run_length > 0 {
-        if run_length <= 4 {
-            let symbol = 256 + run_length - 1;
-            w.write_bits(u64::from(codes1[symbol]), lengths1[symbol])?;
-        } else {
-            let (symbol, extra_bits) = length_to_symbol(run_length as u16);
-            w.write_bits(
-                u64::from(codes1[256 + symbol as usize]),
-                lengths1[256 + symbol as usize],
-            )?;
-            w.write_bits(
-                (run_length as u64 - 1) & ((1 << extra_bits) - 1),
-                extra_bits,
-            )?;
+        let (symbol, extra_bits, extra_val) = prefix_encode(run_length);
+        let (code, len) = green_code.encode(256 + usize::from(symbol));
+        w.write_bits(u64::from(code), len);
+        if extra_bits > 0 {
+            w.write_bits(u64::from(extra_val), extra_bits);
         }
     }
-    Ok(())
 }
 
 /// Allows fine-tuning some encoder parameters.
 ///
-/// Pass to [`WebPEncoder::set_params()`].
+/// Pass to [`crate::WebPEncoder::set_params()`].
 #[non_exhaustive]
 #[derive(Clone, Debug)]
 pub struct EncoderParams {
@@ -142,8 +76,8 @@ impl Default for EncoderParams {
 /// # Panics
 ///
 /// Panics if the image data is not of the indicated dimensions.
-pub(crate) fn encode_frame_lossless<W: Write>(
-    writer: W,
+pub(crate) fn encode_frame_lossless(
+    out: &mut Vec<u8>,
     data: &[u8],
     width: u32,
     height: u32,
@@ -151,12 +85,6 @@ pub(crate) fn encode_frame_lossless<W: Write>(
     params: EncoderParams,
     implicit_dimensions: bool,
 ) -> Result<(), EncodingError> {
-    let w = &mut BitWriter {
-        writer,
-        buffer: 0,
-        nbits: 0,
-    };
-
     let (is_color, is_alpha, bytes_per_pixel) = match color {
         ColorType::L8 => (false, false, 1),
         ColorType::La8 => (false, true, 2),
@@ -173,35 +101,37 @@ pub(crate) fn encode_frame_lossless<W: Write>(
         return Err(EncodingError::InvalidDimensions);
     }
 
-    if !implicit_dimensions {
-        w.write_bits(0x2f, 8)?; // signature
-        w.write_bits(u64::from(width) - 1, 14)?;
-        w.write_bits(u64::from(height) - 1, 14)?;
+    let mut w = BitWriter::new(out, 0);
 
-        w.write_bits(u64::from(is_alpha), 1)?; // alpha used
-        w.write_bits(0x0, 3)?; // version
+    if !implicit_dimensions {
+        w.write_bits(0x2f, 8); // signature
+        w.write_bits(u64::from(width) - 1, 14);
+        w.write_bits(u64::from(height) - 1, 14);
+
+        w.write_bits(u64::from(is_alpha), 1); // alpha used
+        w.write_bits(0x0, 3); // version
     }
     // subtract green transform
-    w.write_bits(0b101, 3)?;
+    w.write_bits(0b101, 3);
 
     // predictor transform
     if params.use_predictor_transform {
-        w.write_bits(0b111001, 6)?;
-        w.write_bits(0x0, 1)?; // no color cache
-        write_single_entry_huffman_tree(w, 2)?;
+        w.write_bits(0b111001, 6);
+        w.write_bit(false); // no color cache
+        write_single_symbol_tree(&mut w, 2);
         for _ in 0..4 {
-            write_single_entry_huffman_tree(w, 0)?;
+            write_single_symbol_tree(&mut w, 0);
         }
     }
 
     // transforms done
-    w.write_bits(0x0, 1)?;
+    w.write_bit(false);
 
     // color cache
-    w.write_bits(0x0, 1)?;
+    w.write_bit(false);
 
     // meta-huffman codes
-    w.write_bits(0x0, 1)?;
+    w.write_bit(false);
 
     // expand to RGBA
     let mut pixels = match color {
@@ -285,87 +215,83 @@ pub(crate) fn encode_frame_lossless<W: Write>(
     }
 
     // compute and write huffman codes
-    let mut lengths0 = [0u8; 256];
-    let mut lengths1 = [0u8; 280];
-    let mut lengths2 = [0u8; 256];
-    let mut lengths3 = [0u8; 256];
-    let mut codes0 = [0u16; 256];
-    let mut codes1 = [0u16; 280];
-    let mut codes2 = [0u16; 256];
-    let mut codes3 = [0u16; 256];
-    write_huffman_tree(w, &frequencies1, &mut lengths1, &mut codes1)?;
-    if is_color {
-        write_huffman_tree(w, &frequencies0, &mut lengths0, &mut codes0)?;
-        write_huffman_tree(w, &frequencies2, &mut lengths2, &mut codes2)?;
+    let green_code = HuffmanCode::build(&frequencies1);
+    green_code.write_header(&mut w);
+    let (red_code, blue_code) = if is_color {
+        let r = HuffmanCode::build(&frequencies0);
+        let b = HuffmanCode::build(&frequencies2);
+        r.write_header(&mut w);
+        b.write_header(&mut w);
+        (Some(r), Some(b))
     } else {
-        write_single_entry_huffman_tree(w, 0)?;
-        write_single_entry_huffman_tree(w, 0)?;
-    }
-    if is_alpha {
-        write_huffman_tree(w, &frequencies3, &mut lengths3, &mut codes3)?;
+        write_single_symbol_tree(&mut w, 0);
+        write_single_symbol_tree(&mut w, 0);
+        (None, None)
+    };
+    let alpha_code = if is_alpha {
+        let a = HuffmanCode::build(&frequencies3);
+        a.write_header(&mut w);
+        Some(a)
     } else if params.use_predictor_transform {
-        write_single_entry_huffman_tree(w, 0)?;
+        write_single_symbol_tree(&mut w, 0);
+        None
     } else {
-        write_single_entry_huffman_tree(w, 255)?;
-    }
-    write_single_entry_huffman_tree(w, 1)?;
+        write_single_symbol_tree(&mut w, 255);
+        None
+    };
+    write_single_symbol_tree(&mut w, 1);
 
     // Write image data
     let mut it = pixels.chunks_exact(4).peekable();
     match color {
         ColorType::L8 => {
             while let Some(pixel) = it.next() {
-                w.write_bits(
-                    u64::from(codes1[pixel[1] as usize]),
-                    lengths1[pixel[1] as usize],
-                )?;
-                write_run(w, pixel, &mut it, &codes1, &lengths1)?;
+                let (c1, l1) = green_code.encode(usize::from(pixel[1]));
+                w.write_bits(u64::from(c1), l1);
+                write_run(&mut w, pixel, &mut it, &green_code);
             }
         }
         ColorType::La8 => {
+            let alpha_code = alpha_code.as_ref().unwrap();
             while let Some(pixel) = it.next() {
-                let len1 = lengths1[pixel[1] as usize];
-                let len3 = lengths3[pixel[3] as usize];
-
-                let code = u64::from(codes1[pixel[1] as usize])
-                    | (u64::from(codes3[pixel[3] as usize]) << len1);
-
-                w.write_bits(code, len1 + len3)?;
-                write_run(w, pixel, &mut it, &codes1, &lengths1)?;
+                let (c1, l1) = green_code.encode(usize::from(pixel[1]));
+                let (c3, l3) = alpha_code.encode(usize::from(pixel[3]));
+                let code = u64::from(c1) | (u64::from(c3) << l1);
+                w.write_bits(code, l1 + l3);
+                write_run(&mut w, pixel, &mut it, &green_code);
             }
         }
         ColorType::Rgb8 => {
+            let red_code = red_code.as_ref().unwrap();
+            let blue_code = blue_code.as_ref().unwrap();
             while let Some(pixel) = it.next() {
-                let len1 = lengths1[pixel[1] as usize];
-                let len0 = lengths0[pixel[0] as usize];
-                let len2 = lengths2[pixel[2] as usize];
-
-                let code = u64::from(codes1[pixel[1] as usize])
-                    | (u64::from(codes0[pixel[0] as usize]) << len1)
-                    | (u64::from(codes2[pixel[2] as usize]) << (len1 + len0));
-
-                w.write_bits(code, len1 + len0 + len2)?;
-                write_run(w, pixel, &mut it, &codes1, &lengths1)?;
+                let (c1, l1) = green_code.encode(usize::from(pixel[1]));
+                let (c0, l0) = red_code.encode(usize::from(pixel[0]));
+                let (c2, l2) = blue_code.encode(usize::from(pixel[2]));
+                let code = u64::from(c1) | (u64::from(c0) << l1) | (u64::from(c2) << (l1 + l0));
+                w.write_bits(code, l1 + l0 + l2);
+                write_run(&mut w, pixel, &mut it, &green_code);
             }
         }
         ColorType::Rgba8 => {
+            let red_code = red_code.as_ref().unwrap();
+            let blue_code = blue_code.as_ref().unwrap();
+            let alpha_code = alpha_code.as_ref().unwrap();
             while let Some(pixel) = it.next() {
-                let len1 = lengths1[pixel[1] as usize];
-                let len0 = lengths0[pixel[0] as usize];
-                let len2 = lengths2[pixel[2] as usize];
-                let len3 = lengths3[pixel[3] as usize];
-
-                let code = u64::from(codes1[pixel[1] as usize])
-                    | (u64::from(codes0[pixel[0] as usize]) << len1)
-                    | (u64::from(codes2[pixel[2] as usize]) << (len1 + len0))
-                    | (u64::from(codes3[pixel[3] as usize]) << (len1 + len0 + len2));
-
-                w.write_bits(code, len1 + len0 + len2 + len3)?;
-                write_run(w, pixel, &mut it, &codes1, &lengths1)?;
+                let (c1, l1) = green_code.encode(usize::from(pixel[1]));
+                let (c0, l0) = red_code.encode(usize::from(pixel[0]));
+                let (c2, l2) = blue_code.encode(usize::from(pixel[2]));
+                let (c3, l3) = alpha_code.encode(usize::from(pixel[3]));
+                let code = u64::from(c1)
+                    | (u64::from(c0) << l1)
+                    | (u64::from(c2) << (l1 + l0))
+                    | (u64::from(c3) << (l1 + l0 + l2));
+                w.write_bits(code, l1 + l0 + l2 + l3);
+                write_run(&mut w, pixel, &mut it, &green_code);
             }
         }
     }
 
-    w.flush()?;
+    w.finish();
     Ok(())
 }

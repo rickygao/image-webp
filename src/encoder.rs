@@ -56,8 +56,8 @@ quick_error! {
 /// # Panics
 ///
 /// Panics if the image data is not of the indicated dimensions.
-fn encode_alpha_lossless<W: Write>(
-    mut writer: W,
+fn encode_alpha_lossless(
+    out: &mut Vec<u8>,
     data: &[u8],
     width: u32,
     height: u32,
@@ -80,7 +80,7 @@ fn encode_alpha_lossless<W: Write>(
 
     let initial_byte = preprocessing << 4 | filtering_method << 2 | compression_method;
 
-    writer.write_all(&[initial_byte])?;
+    out.push(initial_byte);
 
     // uncompressed raw alpha data
     let alpha_data: Vec<u8> = data
@@ -93,16 +93,14 @@ fn encode_alpha_lossless<W: Write>(
     debug_assert_eq!(alpha_data.len(), (width * height) as usize);
 
     encode_frame_lossless(
-        writer,
+        out,
         &alpha_data,
         width,
         height,
         ColorType::L8,
         EncoderParams::default(),
         true,
-    )?;
-
-    Ok(())
+    )
 }
 
 const fn chunk_size(inner_bytes: usize) -> u32 {
@@ -123,6 +121,24 @@ fn write_chunk<W: Write>(mut w: W, name: &[u8], data: &[u8]) -> io::Result<()> {
         w.write_all(&[0])?;
     }
     Ok(())
+}
+
+/// Writes an owned RIFF chunk, absorbing the odd-length pad byte in place when spare capacity was
+/// pre-reserved (VP8L/ALPH) so `w` never sees a trailing 1-byte `write_all` after a large frame.
+fn write_owned_chunk<W: Write>(mut w: W, name: &[u8], mut data: Vec<u8>) -> io::Result<()> {
+    debug_assert!(name.len() == 4);
+
+    let unpadded_len = data.len();
+    if unpadded_len % 2 == 1 {
+        if data.capacity() > unpadded_len {
+            data.push(0);
+        } else {
+            return write_chunk(w, name, &data);
+        }
+    }
+    w.write_all(name)?;
+    w.write_all(&(unpadded_len as u32).to_le_bytes())?;
+    w.write_all(&data)
 }
 
 /// WebP Encoder.
@@ -209,7 +225,7 @@ impl<W: Write> WebPEncoder<W> {
             self.writer
                 .write_all(&(chunk_size(frame.len()) + 4).to_le_bytes())?;
             self.writer.write_all(b"WEBP")?;
-            write_chunk(&mut self.writer, frame_chunk, &frame)?;
+            write_owned_chunk(&mut self.writer, frame_chunk, frame)?;
         } else {
             let mut total_bytes = 22 + chunk_size(frame.len());
             if !self.icc_profile.is_empty() {
@@ -262,10 +278,10 @@ impl<W: Write> WebPEncoder<W> {
             }
 
             if let Some(alpha_chunk) = alpha_chunk_data {
-                write_chunk(&mut self.writer, b"ALPH", &alpha_chunk)?;
+                write_owned_chunk(&mut self.writer, b"ALPH", alpha_chunk)?;
             }
 
-            write_chunk(&mut self.writer, frame_chunk, &frame)?;
+            write_owned_chunk(&mut self.writer, frame_chunk, frame)?;
 
             if !self.exif_metadata.is_empty() {
                 write_chunk(&mut self.writer, b"EXIF", &self.exif_metadata)?;
