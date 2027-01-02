@@ -258,6 +258,35 @@ fn single_pixel_entropy_gain(
     gain
 }
 
+fn select_uniform_tile_mode(
+    p: u32,
+    tile_pixels: usize,
+    accum: &ChannelHistograms,
+    channels: WorkingChannels,
+    candidate_modes: &[u8],
+    neighbors: [Option<u8>; 2],
+    table: &[f64; SLOG2_TABLE_SIZE],
+) -> (u8, u32) {
+    let count = tile_pixels as u64;
+    let res0 = sub_pixels(p, 0xff00_0000);
+    let mode0_gain = single_pixel_entropy_gain(res0, count, accum, channels, table);
+    let zero_gain = single_pixel_entropy_gain(0, count, accum, channels, table);
+
+    let mut best_mode = 0u8;
+    let mut best_gain = f64::NEG_INFINITY;
+    for &mode in candidate_modes {
+        let mut gain = if mode == 0 { mode0_gain } else { zero_gain };
+        if neighbors[0] == Some(mode) || neighbors[1] == Some(mode) {
+            gain += NEIGHBOR_MODE_BONUS_BITS;
+        }
+        if gain > best_gain {
+            best_gain = gain;
+            best_mode = mode;
+        }
+    }
+    (best_mode, if best_mode == 0 { res0 } else { 0 })
+}
+
 const FAST_PREDICTOR_MODES: [u8; 6] = [0, 1, 2, 7, 11, 12];
 
 /// Selects per-tile Predictor modes (`0..=13`) minimizing combined channel entropy.
@@ -425,25 +454,15 @@ pub(crate) fn select_predictor_modes_with_size_bits(
 
             if let Some(p) = uniform_tile_neighborhood(view, tile, smooth_boundary) {
                 let tile_pixels = (tile.x_end - tile.x_start) * (tile.y_end - tile.y_start);
-                let count = tile_pixels as u64;
-                let res0 = sub_pixels(p, 0xff00_0000);
-                let mode0_gain =
-                    single_pixel_entropy_gain(res0, count, &residual_hists, channels, table);
-                let zero_gain =
-                    single_pixel_entropy_gain(0, count, &residual_hists, channels, table);
-
-                let mut best_mode = 0u8;
-                let mut best_gain = f64::NEG_INFINITY;
-                for &mode in candidate_modes {
-                    let mut gain = if mode == 0 { mode0_gain } else { zero_gain };
-                    if left_mode == Some(mode) || top_mode == Some(mode) {
-                        gain += NEIGHBOR_MODE_BONUS_BITS;
-                    }
-                    if gain > best_gain {
-                        best_gain = gain;
-                        best_mode = mode;
-                    }
-                }
+                let (best_mode, win_res) = select_uniform_tile_mode(
+                    p,
+                    tile_pixels,
+                    &residual_hists,
+                    channels,
+                    candidate_modes,
+                    [left_mode, top_mode],
+                    table,
+                );
 
                 modes[ty * block_width + tx] = pack_argb(255, 0, best_mode, 0);
                 if smooth_transparent {
@@ -451,7 +470,6 @@ pub(crate) fn select_predictor_modes_with_size_bits(
                     next_band_row[tile.x_start..tile.x_end].fill(p);
                 }
 
-                let win_res = if best_mode == 0 { res0 } else { 0 };
                 let n = tile_pixels as u32;
                 residual_hists.channels[0][usize::from(argb_green(win_res))] += n;
                 if has_chroma {
@@ -1177,252 +1195,200 @@ mod tests {
     }
 
     #[test]
-    fn uniform_tile_fast_path_matches_exhaustive_scoring_bit_for_bit() {
-        // 32x24 RGBA image mixing uniform opaque tiles, uniform zero-transparent tiles,
-        // textured tiles, and a right-edge uniform tile whose wrapped `TR` at `(0, y)` differs
-        // (proving the right-edge halo check rejects false positives and matches exhaustive
-        // per-pixel mode scoring bit-for-bit).
-        let width = 32usize;
-        let height = 24usize;
+    fn uniform_tile_halo_and_fast_path_match_exhaustive_scoring() {
+        let width = 48usize;
+        let height = 32usize;
         let bg = pack_argb(255, 40, 80, 120);
         let mut argb = vec![bg; width * height];
-        for y in 0..height {
-            for x in 0..width {
-                let idx = y * width + x;
-                if x < 8 && y < 8 {
-                    // Textured top-left tile so left/top neighbor modes are non-trivial.
-                    argb[idx] = pack_argb(
-                        255,
-                        ((x * 19 + y * 7) & 0xff) as u8,
-                        ((x * 11 + y * 23) & 0xff) as u8,
-                        ((x * 5 + y * 13) & 0xff) as u8,
-                    );
-                } else if (8..24).contains(&x) && (8..16).contains(&y) {
-                    // Uniform fully transparent cutout.
-                    argb[idx] = 0;
-                } else if x == 0 && (16..24).contains(&y) {
-                    // Differs at column 0 so the rightmost tile `(24..32, 16..24)` has non-uniform
-                    // wrapped `TR = (0, y)` even though its own pixels and L/T/TL all equal `bg`.
-                    argb[idx] = pack_argb(255, 200, 10, 10);
-                }
-            }
-        }
-
         let channels = WorkingChannels {
             has_chroma: true,
             has_alpha: true,
         };
+
+        // 1. Positive uniform-halo control on right-edge tile -> mutating ONLY wrapped `(0, y)`
+        //    must reject the shortcut.
+        let right_tile = TileRect {
+            x_start: 32,
+            x_end: 48,
+            y_start: 16,
+            y_end: 32,
+        };
+        assert_eq!(
+            uniform_tile_neighborhood(ImageView::new(&argb, width, height), right_tile, None),
+            Some(bg)
+        );
+        argb[17 * width] = pack_argb(255, 200, 10, 10);
+        assert_eq!(
+            uniform_tile_neighborhood(ImageView::new(&argb, width, height), right_tile, None),
+            None
+        );
+
+        // 2. Build a mixed 48x32 RGBA image with a top-left all-zero transparent quadrant
+        //    (preserving exact all-zero smoothed halo), a textured strip, and uniform opaque tiles.
+        for y in 0..16 {
+            for x in 0..18 {
+                argb[y * width + x] = 0;
+            }
+        }
+        for y in 0..8 {
+            for x in 18..26 {
+                argb[y * width + x] = pack_argb(
+                    255,
+                    ((x * 19 + y * 7) & 0xff) as u8,
+                    ((x * 11 + y * 23) & 0xff) as u8,
+                    ((x * 5 + y * 13) & 0xff) as u8,
+                );
+            }
+        }
         let view = ImageView::new(&argb, width, height);
+        let zero_tile = TileRect {
+            x_start: 1,
+            x_end: 16,
+            y_start: 1,
+            y_end: 16,
+        };
+        let zero_top = vec![0u32; width];
+        let zero_left = [0u32; MAX_PRED_TILE_SIZE];
+        let zero_col0 = [0u32; MAX_PRED_TILE_SIZE];
+        let zero_boundary = SmoothTileBoundary {
+            top_row: &zero_top,
+            left_col: &zero_left,
+            band_col0: &zero_col0,
+        };
+        assert_eq!(
+            uniform_tile_neighborhood(view, zero_tile, Some(zero_boundary)),
+            Some(0)
+        );
 
-        // Independent exhaustive reference scorer using the exact same mode set and tie-breaking.
-        let exhaustive_score = |fast_mode: bool, smooth_transparent: bool| -> PredictorPlan {
-            let base_bits = choose_predictor_size_bits(width, height);
-            let size_bits = if fast_mode {
-                (base_bits + 1).min(6)
-            } else {
-                base_bits
-            };
-            let tile_size = 1usize << size_bits;
-            let bw = subsample_size(width, size_bits);
-            let bh = subsample_size(height, size_bits);
-            let mut modes = vec![0u32; bw * bh];
-            let mut accum = ChannelHistograms::default();
-            let mut prev_band = if smooth_transparent {
-                let mut r0 = vec![0u32; width];
-                r0[0] = if argb_alpha(argb[0]) == 0 { 0 } else { argb[0] };
-                accum.add_pixel(sub_pixels(r0[0], 0xff00_0000), true, true);
-                for x in 1..width {
-                    let p = if argb_alpha(argb[x]) == 0 {
-                        r0[x - 1] & 0x00ff_ffff
-                    } else {
-                        argb[x]
-                    };
-                    r0[x] = p;
-                    accum.add_pixel(sub_pixels(p, r0[x - 1]), true, true);
-                }
-                r0
-            } else {
-                accum.add_pixel(sub_pixels(argb[0], 0xff00_0000), true, true);
-                for x in 1..width {
-                    accum.add_pixel(sub_pixels(argb[x], argb[x - 1]), true, true);
-                }
-                for y in 1..height {
-                    accum.add_pixel(
-                        sub_pixels(argb[y * width], argb[(y - 1) * width]),
-                        true,
-                        true,
-                    );
-                }
-                Vec::new()
-            };
-            let mut next_band = if smooth_transparent {
-                vec![0u32; width]
-            } else {
-                Vec::new()
-            };
-            let mut band_col0 = [0u32; MAX_PRED_TILE_SIZE];
-            let mut left_col = [0u32; MAX_PRED_TILE_SIZE];
-            let mut rc = [[0u32; MAX_PRED_TILE_SIZE]; 2];
-            let mut br = [[0u32; MAX_PRED_TILE_SIZE]; 2];
-            let mut hp = [
-                [
-                    SparseHist::new(),
-                    SparseHist::new(),
-                    SparseHist::new(),
-                    SparseHist::new(),
-                ],
-                [
-                    SparseHist::new(),
-                    SparseHist::new(),
-                    SparseHist::new(),
-                    SparseHist::new(),
-                ],
-            ];
-            let mut cur = 0usize;
-            let mut best = 1usize;
-            let all_modes: [u8; 14] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
-            let cands: &[u8] = if fast_mode {
-                &FAST_PREDICTOR_MODES
-            } else {
-                &all_modes
-            };
-            let table = slog2_table();
+        // Verify `select_uniform_tile_mode` matches exhaustive per-mode scoring across both
+        // opaque and smoothed all-zero transparent tiles and both mode sets.
+        let mut accum = ChannelHistograms::default();
+        for i in 0..32u8 {
+            accum.add_pixel(pack_argb(255 - i, i * 3, i * 5, i * 7), true, true);
+        }
+        let table = slog2_table();
+        let all_modes: [u8; 14] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+        let opaque_tile = TileRect {
+            x_start: 32,
+            x_end: 40,
+            y_start: 1,
+            y_end: 8,
+        };
+        assert_eq!(uniform_tile_neighborhood(view, opaque_tile, None), Some(bg));
 
-            for ty in 0..bh {
-                let y_start = (ty * tile_size).max(1);
-                let y_end = ((ty + 1) * tile_size).min(height);
-                let band_h = y_end.saturating_sub(y_start);
-                if smooth_transparent && band_h > 0 {
-                    let mut top0 = prev_band[0];
-                    for (dy, y) in (y_start..y_end).enumerate() {
-                        let o = argb[y * width];
-                        let s = if argb_alpha(o) == 0 {
-                            top0 & 0x00ff_ffff
-                        } else {
-                            o
-                        };
-                        band_col0[dy] = s;
-                        accum.add_pixel(sub_pixels(s, top0), true, true);
-                        top0 = s;
-                    }
-                    next_band[0] = top0;
-                    left_col[..band_h].copy_from_slice(&band_col0[..band_h]);
-                }
-                for tx in 0..bw {
-                    let tile = TileRect {
-                        x_start: (tx * tile_size).max(1),
-                        x_end: ((tx + 1) * tile_size).min(width),
-                        y_start,
-                        y_end,
-                    };
-                    let lm = (tx > 0).then(|| argb_green(modes[ty * bw + tx - 1]));
-                    let tm = (ty > 0).then(|| argb_green(modes[(ty - 1) * bw + tx]));
-                    if tile.is_empty() {
-                        modes[ty * bw + tx] = pack_argb(255, 0, lm.or(tm).unwrap_or(0), 0);
-                        continue;
-                    }
-                    let ctx = TileScoreCtx {
-                        view,
-                        tile,
+        for (tile, p, boundary) in [(opaque_tile, bg, None), (zero_tile, 0, Some(zero_boundary))] {
+            let tile_pixels = (tile.x_end - tile.x_start) * (tile.y_end - tile.y_start);
+            let ctx = TileScoreCtx {
+                view,
+                tile,
+                channels,
+            };
+            for cands in [&all_modes[..], &FAST_PREDICTOR_MODES[..]] {
+                for (lm, tm) in [
+                    (None, None),
+                    (Some(0), None),
+                    (None, Some(7)),
+                    (Some(11), Some(2)),
+                ] {
+                    let (fast_mode, fast_res) = select_uniform_tile_mode(
+                        p,
+                        tile_pixels,
+                        &accum,
                         channels,
-                    };
+                        cands,
+                        [lm, tm],
+                        table,
+                    );
                     let mut best_m = 0u8;
                     let mut best_g = f64::NEG_INFINITY;
+                    let mut best_h = [
+                        SparseHist::new(),
+                        SparseHist::new(),
+                        SparseHist::new(),
+                        SparseHist::new(),
+                    ];
+                    let mut cur_h = [
+                        SparseHist::new(),
+                        SparseHist::new(),
+                        SparseHist::new(),
+                        SparseHist::new(),
+                    ];
+                    let mut rc = [0u32; MAX_PRED_TILE_SIZE];
+                    let mut br = [0u32; MAX_PRED_TILE_SIZE];
                     for &m in cands {
-                        if smooth_transparent {
+                        if let Some(sb) = boundary {
                             dispatch_score_tile_mode_smoothed(
-                                m,
-                                ctx,
-                                SmoothTileBoundary {
-                                    top_row: &prev_band,
-                                    left_col: &left_col,
-                                    band_col0: &band_col0,
-                                },
-                                &mut hp[cur],
-                                &mut rc[cur],
-                                &mut br[cur],
+                                m, ctx, sb, &mut cur_h, &mut rc, &mut br,
                             );
                         } else {
-                            dispatch_score_tile_mode(m, ctx, &mut hp[cur]);
+                            dispatch_score_tile_mode(m, ctx, &mut cur_h);
                         }
-                        let mut g = hp[cur][0].combined_entropy_gain(&accum.channels[0], table)
-                            + hp[cur][1].combined_entropy_gain(&accum.channels[1], table)
-                            + hp[cur][2].combined_entropy_gain(&accum.channels[2], table)
-                            + hp[cur][3].combined_entropy_gain(&accum.channels[3], table);
+                        let mut g: f64 = (0..4)
+                            .map(|c| cur_h[c].combined_entropy_gain(&accum.channels[c], table))
+                            .sum();
                         if lm == Some(m) || tm == Some(m) {
                             g += NEIGHBOR_MODE_BONUS_BITS;
                         }
                         if g > best_g {
                             best_g = g;
                             best_m = m;
-                            std::mem::swap(&mut cur, &mut best);
+                            std::mem::swap(&mut cur_h, &mut best_h);
                         }
-                        for h in &mut hp[cur] {
+                        for h in &mut cur_h {
                             h.clear();
                         }
                     }
-                    modes[ty * bw + tx] = pack_argb(255, 0, best_m, 0);
-                    if smooth_transparent {
-                        let tw = tile.x_end - tile.x_start;
-                        left_col[..band_h].copy_from_slice(&rc[best][..band_h]);
-                        next_band[tile.x_start..tile.x_end].copy_from_slice(&br[best][..tw]);
-                    }
+                    assert_eq!(fast_mode, best_m);
+                    let mut fast_accum = accum.clone();
+                    let n = tile_pixels as u32;
+                    fast_accum.channels[0][usize::from(argb_green(fast_res))] += n;
+                    fast_accum.channels[1][usize::from(argb_red(fast_res))] += n;
+                    fast_accum.channels[2][usize::from(argb_blue(fast_res))] += n;
+                    fast_accum.channels[3][usize::from(argb_alpha(fast_res))] += n;
+                    let mut ref_accum = accum.clone();
                     for ch in 0..4 {
-                        hp[best][ch].commit_into(&mut accum.channels[ch]);
+                        best_h[ch].commit_into(&mut ref_accum.channels[ch]);
                     }
-                }
-                if smooth_transparent && band_h > 0 {
-                    std::mem::swap(&mut prev_band, &mut next_band);
+                    assert_eq!(fast_accum.channels, ref_accum.channels);
                 }
             }
-            if smooth_transparent
-                && bw > 1
-                && (0..bh).any(|ty| {
-                    (0..bw - 1).any(|tx| matches!(argb_green(modes[ty * bw + tx]), 3 | 5 | 9 | 10))
-                })
-            {
-                accum = exact_smoothed_residual_hists(view, channels, size_bits, &modes);
-            }
-            PredictorPlan {
-                size_bits,
-                block_width: bw,
-                modes,
-                residual_hists: accum,
-            }
-        };
+        }
 
-        // Confirm at least one tile genuinely hits the uniform fast path AND the right-edge
-        // wrapped-TR tile is properly rejected.
-        let uniform_tile = TileRect {
-            x_start: 16,
-            x_end: 24,
-            y_start: 1,
-            y_end: 8,
-        };
-        assert_eq!(
-            uniform_tile_neighborhood(view, uniform_tile, None),
-            Some(bg)
-        );
-        let wrapped_tr_tile = TileRect {
-            x_start: 24,
-            x_end: 32,
-            y_start: 16,
-            y_end: 24,
-        };
-        assert_eq!(uniform_tile_neighborhood(view, wrapped_tr_tile, None), None);
-
+        // 3. End-to-end verification across all 4 (fast_mode, smooth_transparent) combos,
+        //    confirming > 0 qualifying uniform tiles are exercised and residual_hists stay exact.
         for fast_mode in [false, true] {
             for smooth_transparent in [false, true] {
-                let got = select_predictor_modes(view, channels, fast_mode, smooth_transparent);
-                let expected = exhaustive_score(fast_mode, smooth_transparent);
-                assert_eq!(
-                    got.modes, expected.modes,
-                    "mode mismatch for fast={fast_mode}, smooth={smooth_transparent}"
-                );
-                assert_eq!(
-                    got.residual_hists.channels, expected.residual_hists.channels,
-                    "residual_hists mismatch for fast={fast_mode}, smooth={smooth_transparent}"
-                );
+                let plan = select_predictor_modes(view, channels, fast_mode, smooth_transparent);
+                let ts = 1usize << plan.size_bits;
+                let bw = plan.block_width;
+                let bh = subsample_size(height, plan.size_bits);
+                let uniform_hits = (0..bh)
+                    .flat_map(|ty| (0..bw).map(move |tx| (tx, ty)))
+                    .filter(|&(tx, ty)| {
+                        let t = TileRect {
+                            x_start: (tx * ts).max(1),
+                            x_end: ((tx + 1) * ts).min(width),
+                            y_start: (ty * ts).max(1),
+                            y_end: ((ty + 1) * ts).min(height),
+                        };
+                        !t.is_empty() && uniform_tile_neighborhood(view, t, None).is_some()
+                    })
+                    .count();
+                assert!(uniform_hits > 0, "expected qualifying uniform tiles");
+
+                let mut work = argb.clone();
+                if smooth_transparent {
+                    smooth_transparent_for_predictor(
+                        &mut work,
+                        width,
+                        height,
+                        plan.size_bits,
+                        &plan.modes,
+                    );
+                }
+                apply_predictor_in_place(&mut work, width, height, plan.size_bits, &plan.modes);
+                let actual = ChannelHistograms::from_argb(&work, true, true);
+                assert_eq!(plan.residual_hists.channels, actual.channels);
             }
         }
     }

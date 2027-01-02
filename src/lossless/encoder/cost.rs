@@ -184,9 +184,10 @@ fn population_cost_iter<I: Iterator<Item = u64>>(iter: I) -> f64 {
         _ => {
             let rem = total - max_count;
             let payload = if max_count > rem {
-                // When one symbol holds > 50% of mass, optimal prefix codes assign it length 1
-                // (`max_count` bits) and place the remaining `rem` symbols in the sibling subtree
-                // (`rem` prefix bits + sibling Shannon entropy); C0-continuous at `max_count == rem`.
+                // Dominant-symbol Huffman payload estimate: when one symbol exceeds 50% of mass,
+                // optimal prefix codes assign it length 1 (`max_count` bits) and place the
+                // remaining `rem` symbols in the sibling subtree (`rem` prefix bits + estimated
+                // sibling Shannon entropy via `x_log2_x_u64`); C0-continuous at `max_count == rem`.
                 let sibling_entropy = (x_log2_x_u64(rem, table)
                     - (sum_x_log2_x - x_log2_x_u64(max_count, table)))
                 .max(0.0);
@@ -302,7 +303,7 @@ mod tests {
     }
 
     #[test]
-    fn population_cost_dominant_symbol_bound_is_exact_and_continuous() {
+    fn population_cost_dominant_symbol_estimate_is_accurate_and_continuous() {
         // Header estimate for 3 contiguous active symbols `[0, 1, 2]` with no trailing zeros:
         // `38.0 + 3 * 3.0 = 47.0`.
         let header_3 = 47.0;

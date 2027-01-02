@@ -19,7 +19,9 @@ pub(crate) mod color;
 pub(crate) mod palette;
 pub(crate) mod predictor;
 
-use color::{apply_cross_color_in_place, select_cross_color_multipliers};
+use color::{
+    apply_cross_color_in_place, select_cross_color_multipliers, undo_cross_color_in_place,
+};
 use palette::{
     extract_unique_colors, materialize_color_indexing, order_palette_color_delta,
     order_palette_cooccurrence, palette_pack_bits, ColorIndexingOutput, MAX_PALETTE_SIZE,
@@ -311,15 +313,6 @@ fn exact_frame_bits(transforms: &[AppliedTransform], main_plan: &MainStreamPlan)
     SerializedBits(transform_bits + 1 + main_plan.exact_bits.0)
 }
 
-fn consider_candidate(best: &mut Option<TransformedFramePlan>, candidate: TransformedFramePlan) {
-    if best
-        .as_ref()
-        .map_or(true, |b| candidate.total_bits < b.total_bits)
-    {
-        *best = Some(candidate);
-    }
-}
-
 fn consider_candidate_reusing_buf(
     best: &mut Option<TransformedFramePlan>,
     transforms: Vec<AppliedTransform>,
@@ -584,7 +577,8 @@ enum SubtractGreenDecision {
 }
 
 /// Screens `Raw -> Predictor` vs `SubtractGreen -> Predictor` using Mode 7 (`Avg2(L, T)`) R/B
-/// residual histograms on an evenly strided row sample (full scan for images <= 65,536 px).
+/// residual histograms on stratified rows with varying within-stratum offsets (full scan for
+/// images <= 65,536 px or height <= 128).
 fn screen_predictive_subtract_green(
     pixels: &[u32],
     width: usize,
@@ -596,26 +590,19 @@ fn screen_predictive_subtract_green(
     let mut sg_r = [0u32; 256];
     let mut sg_b = [0u32; 256];
 
-    let mut record = |p: u32, p_sg: u32, pred_raw: u32, pred_sg: u32| {
-        if skip_transparent && argb_alpha(p) == 0 {
-            return;
-        }
-        let res_raw = sub_pixels(p, pred_raw);
-        let res_sg = sub_pixels(p_sg, pred_sg);
-        raw_r[usize::from(argb_red(res_raw))] += 1;
-        raw_b[usize::from(argb_blue(res_raw))] += 1;
-        sg_r[usize::from(argb_red(res_sg))] += 1;
-        sg_b[usize::from(argb_blue(res_sg))] += 1;
-    };
+    let mut sample_row = |y: usize| {
+        let mut record = |p: u32, p_sg: u32, pred_raw: u32, pred_sg: u32| {
+            if skip_transparent && argb_alpha(p) == 0 {
+                return;
+            }
+            let res_raw = sub_pixels(p, pred_raw);
+            let res_sg = sub_pixels(p_sg, pred_sg);
+            raw_r[usize::from(argb_red(res_raw))] += 1;
+            raw_b[usize::from(argb_blue(res_raw))] += 1;
+            sg_r[usize::from(argb_red(res_sg))] += 1;
+            sg_b[usize::from(argb_blue(res_sg))] += 1;
+        };
 
-    let row_step = if pixels.len() > 65_536 && height > 128 {
-        height / 128
-    } else {
-        1
-    };
-
-    let mut y = 0;
-    while y < height {
         let row = &pixels[y * width..(y + 1) * width];
         let mut left_raw = row[0];
         let mut left_sg = subtract_green_pixel(left_raw);
@@ -643,7 +630,24 @@ fn screen_predictive_subtract_green(
                 left_sg = p_sg;
             }
         }
-        y += row_step;
+    };
+
+    const SAMPLE_ROWS: usize = 128;
+    if pixels.len() > 65_536 && height > SAMPLE_ROWS {
+        let interior_h = height - 1;
+        for r in 0..SAMPLE_ROWS {
+            let base = 1 + (r * interior_h) / SAMPLE_ROWS;
+            let next_base = 1 + ((r + 1) * interior_h) / SAMPLE_ROWS;
+            let span = next_base.saturating_sub(base).max(1);
+            // Consecutive increments of `r * 7 + (r >> 2)` alternate between 7 and 8 (coprime),
+            // preventing periodic row textures from aliasing onto a single phase.
+            let y = (base + (r * 7 + (r >> 2)) % span).min(height - 1);
+            sample_row(y);
+        }
+    } else {
+        for y in 0..height {
+            sample_row(y);
+        }
     }
 
     let raw_bits = HuffmanCode::build(&raw_r).total_bits(&raw_r)
@@ -914,34 +918,80 @@ fn apply_spatial_cross_color_stage(
     });
 }
 
-fn build_spatial_candidate(
-    mut pixels: Vec<u32>,
-    mut transforms: Vec<AppliedTransform>,
+fn undo_spatial_transforms_in_place(
+    pixels: &mut [u32],
+    width: usize,
+    height: usize,
+    transforms: &[AppliedTransform],
+    rezero_transparent: bool,
+) {
+    for transform in transforms.iter().rev() {
+        match transform {
+            AppliedTransform::CrossColor {
+                size_bits,
+                subimage,
+            } => undo_cross_color_in_place(pixels, width, height, *size_bits, &subimage.data),
+            AppliedTransform::Predictor {
+                size_bits,
+                subimage,
+            } => undo_predictor_in_place(pixels, width, height, *size_bits, &subimage.data),
+            AppliedTransform::SubtractGreen | AppliedTransform::ColorIndexing { .. } => {
+                unreachable!("CompeteBoth raw candidate only applies Predictor and CrossColor")
+            }
+        }
+    }
+    if rezero_transparent {
+        for p in pixels {
+            if argb_alpha(*p) == 0 {
+                *p = 0;
+            }
+        }
+    }
+}
+
+fn evaluate_spatial_stages_in_place(
+    pixels: &mut [u32],
+    transforms: &mut Vec<AppliedTransform>,
     initial_hists: Option<ChannelHistograms>,
+    fallback_sg_rb: Option<([u32; 256], [u32; 256])>,
     stage_ctx: SpatialStageCtx,
     defer_dp_to_winner: bool,
     best_plan: &mut Option<TransformedFramePlan>,
-) -> (TransformedFramePlan, Option<super::lz77::SlidingHashChain>) {
-    let current_hists = apply_spatial_predictor_stage(
-        &mut pixels,
-        stage_ctx,
-        initial_hists,
-        &mut transforms,
-        best_plan,
-    );
-    apply_spatial_cross_color_stage(
-        &mut pixels,
-        stage_ctx,
-        current_hists,
-        &mut transforms,
-        best_plan,
-    );
+) -> (MainStreamPlan, Option<super::lz77::SlidingHashChain>) {
+    let mut current_hists =
+        apply_spatial_predictor_stage(pixels, stage_ctx, initial_hists, transforms, best_plan);
 
-    let (greedy, chain) = select_greedy_stream_plan(&pixels, stage_ctx.width, stage_ctx.cand_cfg);
-    let (main_plan, chain) = if defer_dp_to_winner {
+    // If predictive screening skipped SubtractGreen expecting Predictor to win, but tiled
+    // Predictor was subsequently rejected, fall back to SubtractGreen whenever it beats Raw.
+    if let Some((sg_r, sg_b)) = fallback_sg_rb {
+        let predictor_applied = transforms
+            .iter()
+            .any(|t| matches!(t, AppliedTransform::Predictor { .. }));
+        if !predictor_applied {
+            debug_assert!(stage_ctx.is_rgb_ingress);
+            let orig_rb = current_hists
+                .as_ref()
+                .map_or(0, |h| h.rb_screening_cost().0);
+            let sg_rb = HuffmanCode::build(&sg_r).total_bits(&sg_r)
+                + HuffmanCode::build(&sg_b).total_bits(&sg_b);
+            if sg_rb + 3 < orig_rb {
+                apply_subtract_green(pixels);
+                transforms.push(AppliedTransform::SubtractGreen);
+                if let Some(ref mut h) = current_hists {
+                    h.channels[1] = sg_r;
+                    h.channels[2] = sg_b;
+                }
+            }
+        }
+    }
+
+    apply_spatial_cross_color_stage(pixels, stage_ctx, current_hists, transforms, best_plan);
+
+    let (greedy, chain) = select_greedy_stream_plan(pixels, stage_ctx.width, stage_ctx.cand_cfg);
+    if defer_dp_to_winner {
         (
             apply_meta_huffman(
-                &pixels,
+                pixels,
                 stage_ctx.width,
                 stage_ctx.height,
                 stage_ctx.cand_cfg,
@@ -952,7 +1002,7 @@ fn build_spatial_candidate(
     } else {
         (
             refine_stream_plan(
-                &pixels,
+                pixels,
                 stage_ctx.width,
                 stage_ctx.height,
                 stage_ctx.cand_cfg,
@@ -961,11 +1011,7 @@ fn build_spatial_candidate(
             ),
             None,
         )
-    };
-    (
-        TransformedFramePlan::from_parts(transforms, stage_ctx.width, pixels, main_plan),
-        chain,
-    )
+    }
 }
 
 fn refine_frame_plan_dp(
@@ -1089,57 +1135,91 @@ pub(crate) fn select_best_transform_plan(
     }
 
     if sg_decision == SubtractGreenDecision::CompeteBoth {
-        let mut raw_pixels = Vec::new();
-        if raw_pixels.try_reserve_exact(spatial_pixels.len()).is_ok() {
-            raw_pixels.extend_from_slice(&spatial_pixels);
-            let raw_ctx = SpatialStageCtx {
+        let raw_ctx = SpatialStageCtx {
+            width,
+            height,
+            is_rgb_ingress,
+            channels,
+            config,
+            cand_cfg,
+        };
+        let raw_hists = scan.as_ref().map(|s| s.orig.clone());
+        let rezero_transparent = !config.exact
+            && channels.has_alpha
+            && scan.as_ref().map_or(true, |s| s.orig.channels[3][0] > 0);
+        let mut raw_transforms = Vec::with_capacity(2);
+        let (raw_main, _raw_chain) = evaluate_spatial_stages_in_place(
+            &mut spatial_pixels,
+            &mut raw_transforms,
+            raw_hists,
+            None,
+            raw_ctx,
+            defer_dp_to_winner,
+            &mut best_plan,
+        );
+        let raw_wins = best_plan.as_ref().map_or(true, |b| {
+            exact_frame_bits(&raw_transforms, &raw_main) < b.total_bits
+        });
+        if raw_wins {
+            consider_candidate_reusing_buf(
+                &mut best_plan,
+                raw_transforms,
+                width,
+                &spatial_pixels,
+                raw_main,
+            );
+            let applied = &best_plan.as_ref().unwrap().transforms;
+            undo_spatial_transforms_in_place(
+                &mut spatial_pixels,
                 width,
                 height,
-                is_rgb_ingress,
-                channels,
-                config,
-                cand_cfg,
-            };
-            let raw_hists = scan.as_ref().map(|s| s.orig.clone());
-            let (raw_plan, _raw_chain) = build_spatial_candidate(
-                raw_pixels,
-                Vec::with_capacity(2),
-                raw_hists,
-                raw_ctx,
-                defer_dp_to_winner,
-                &mut best_plan,
+                applied,
+                rezero_transparent,
             );
-            consider_candidate(&mut best_plan, raw_plan);
+        } else {
+            undo_spatial_transforms_in_place(
+                &mut spatial_pixels,
+                width,
+                height,
+                &raw_transforms,
+                rezero_transparent,
+            );
         }
     }
 
-    let initial_hists = match sg_decision {
+    let (initial_hists, fallback_sg_rb) = match sg_decision {
         SubtractGreenDecision::Apply | SubtractGreenDecision::CompeteBoth => {
             apply_subtract_green(&mut spatial_pixels);
             spatial_transforms.push(AppliedTransform::SubtractGreen);
             channels = channels.after_subtract_green(color);
-            scan.map(|mut s| {
+            let hists = scan.map(|mut s| {
                 if is_rgb_ingress {
                     s.orig.channels[1] = s.sg_r;
                     s.orig.channels[2] = s.sg_b;
                 }
                 s.orig
-            })
+            });
+            (hists, None)
         }
         SubtractGreenDecision::Skip => {
             if !is_rgb_ingress && all_green_zero {
                 // For L8/La8, G == 0 everywhere implies R == B == 0 everywhere as well.
                 channels.has_chroma = false;
             }
-            scan.map(|mut s| {
-                if !record_orig_rb && record_sg_rb {
-                    // When G == 0 everywhere, `r - 0 == r` and `b - 0 == b`, so `sg_r`/`sg_b`
-                    // already hold the exact original R/B histograms.
-                    s.orig.channels[1] = s.sg_r;
-                    s.orig.channels[2] = s.sg_b;
+            let allow_sg_fallback = screen_predictive_sg && !all_green_zero;
+            match scan {
+                Some(mut s) => {
+                    let fallback = allow_sg_fallback.then_some((s.sg_r, s.sg_b));
+                    if !record_orig_rb && record_sg_rb {
+                        // When G == 0 everywhere, `r - 0 == r` and `b - 0 == b`, so `sg_r`/`sg_b`
+                        // already hold the exact original R/B histograms.
+                        s.orig.channels[1] = s.sg_r;
+                        s.orig.channels[2] = s.sg_b;
+                    }
+                    (Some(s.orig), fallback)
                 }
-                s.orig
-            })
+                None => (None, None),
+            }
         }
     };
 
@@ -1151,14 +1231,17 @@ pub(crate) fn select_best_transform_plan(
         config,
         cand_cfg,
     };
-    let (spatial_plan, spatial_chain) = build_spatial_candidate(
-        spatial_pixels,
-        spatial_transforms,
+    let (spatial_main, spatial_chain) = evaluate_spatial_stages_in_place(
+        &mut spatial_pixels,
+        &mut spatial_transforms,
         initial_hists,
+        fallback_sg_rb,
         stage_ctx,
         defer_dp_to_winner,
         &mut best_plan,
     );
+    let spatial_plan =
+        TransformedFramePlan::from_parts(spatial_transforms, width, spatial_pixels, spatial_main);
 
     let (primary, primary_chain, runner_up) = match (best_plan, spatial_plan, spatial_chain) {
         (Some(prev), spatial, chain) if prev.total_bits < spatial.total_bits => {
@@ -2373,5 +2456,188 @@ mod tests {
         enc4.set_params(EncoderParams::lossless(crate::LosslessPreset::Best));
         enc4.encode(&rgb4, 128, 128, ColorType::Rgb8).unwrap();
         assert_dual_decode(&out4, 128, 128, &rgb4, false);
+    }
+
+    #[test]
+    fn undo_spatial_transforms_restores_pixels_bit_for_bit() {
+        let width = 32usize;
+        let height = 32usize;
+        let mut state = 0x1357_9bdf_2468_ace0u64;
+        let mut orig = Vec::with_capacity(width * height);
+        for y in 0..height {
+            for x in 0..width {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let a = if (x + y) % 5 == 0 { 0u8 } else { 255u8 };
+                let g = ((x * 5 + y * 3 + (state as usize & 7)) & 0xff) as u8;
+                let r = g.wrapping_add(((state >> 8) & 15) as u8);
+                let b = g.wrapping_sub(((state >> 16) & 15) as u8);
+                orig.push(pack_argb(a, r, g, b));
+            }
+        }
+
+        let channels = WorkingChannels {
+            has_chroma: true,
+            has_alpha: true,
+        };
+        for exact in [true, false] {
+            let mut expected = orig.clone();
+            if !exact {
+                for p in &mut expected {
+                    if argb_alpha(*p) == 0 {
+                        *p = 0;
+                    }
+                }
+            }
+            let mut work = expected.clone();
+            let pred = select_predictor_modes(
+                ImageView::new(&work, width, height),
+                channels,
+                false,
+                !exact,
+            );
+            if !exact {
+                smooth_transparent_for_predictor(
+                    &mut work,
+                    width,
+                    height,
+                    pred.size_bits,
+                    &pred.modes,
+                );
+            }
+            apply_predictor_in_place(&mut work, width, height, pred.size_bits, &pred.modes);
+            let pred_sub =
+                CompiledSubImage::compile(pred.modes, pred.block_width, 0, EncodeConfig::fastest());
+            let cc_hists = ChannelHistograms::from_argb(&work, true, true);
+            let cc =
+                select_cross_color_multipliers(ImageView::new(&work, width, height), &cc_hists)
+                    .expect("correlated residuals should produce a Cross-Color transform");
+            apply_cross_color_in_place(&mut work, width, height, cc.size_bits, &cc.data);
+            let cc_sub =
+                CompiledSubImage::compile(cc.data, cc.block_width, 0, EncodeConfig::fastest());
+
+            let transforms = vec![
+                AppliedTransform::Predictor {
+                    size_bits: pred.size_bits,
+                    subimage: pred_sub,
+                },
+                AppliedTransform::CrossColor {
+                    size_bits: cc.size_bits,
+                    subimage: cc_sub,
+                },
+            ];
+            assert_ne!(work, expected);
+            undo_spatial_transforms_in_place(&mut work, width, height, &transforms, !exact);
+            assert_eq!(
+                work, expected,
+                "in-place spatial undo mismatch (exact={exact})"
+            );
+        }
+    }
+
+    #[test]
+    fn screen_predictive_subtract_green_resists_periodic_row_aliasing() {
+        // 64x2048 (> 65,536 px, height = 16 * 128): fixed `row_step = height / 128 = 16` would
+        // sample ONLY rows `y % 16 == 0`. Make `y % 16 == 0` perfectly correlated grayscale while
+        // all other 15/16 of rows are independently noisy RGB gradients where Raw -> Predictor wins.
+        let width = 64usize;
+        let height = 2048usize;
+        let mut state = 0xfeed_face_dead_beefu64;
+        let mut next_noise = || -> i32 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state & 0x3f) as i32) - 32
+        };
+
+        let mut argb = Vec::with_capacity(width * height);
+        for y in 0..height {
+            for x in 0..width {
+                let (r, g, b) = if y % 16 == 0 {
+                    let v = ((x * 7 + y * 3) as i32 + next_noise()).clamp(0, 255) as u8;
+                    (v, v, v)
+                } else {
+                    let r = ((x * 4) as i32 + next_noise()).clamp(0, 255) as u8;
+                    let g = (((y * 2) & 0xff) as i32 + next_noise()).clamp(0, 255) as u8;
+                    let b = ((255 - x * 4) as i32 + next_noise()).clamp(0, 255) as u8;
+                    (r, g, b)
+                };
+                argb.push(pack_argb(255, r, g, b));
+            }
+        }
+
+        let (raw_bits, sg_bits) = screen_predictive_subtract_green(&argb, width, height, false);
+        assert!(
+            raw_bits < sg_bits,
+            "stratified screening must not alias y % 16 == 0: raw={raw_bits}, sg={sg_bits}"
+        );
+    }
+
+    #[test]
+    fn rejected_predictor_after_predictive_sg_skip_falls_back_to_subtract_green() {
+        // Spatially i.i.d. RGBA noise so Predictor is rejected, with `R = B` uniform in 8
+        // multiples of 32 (3.0 bpp unpredicted, ~3.75 bpp under Avg2) and `G = R + e` where `e`
+        // is `0` half the time and `1..=7` half the time (~2.40 bpp unpredicted so SG beats Raw,
+        // yet wrapping `0` against `249..=255` splits Avg2 across ~27 symbols so predictive
+        // screening skips SG).
+        let width = 64usize;
+        let height = 64usize;
+        let mut state = 0xabcd_ef01_2345_6789u64;
+        let mut next = || -> u64 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        let mut rgba = Vec::with_capacity(width * height * 4);
+        let mut argb = Vec::with_capacity(width * height);
+        for _ in 0..width * height {
+            let v = next();
+            let rb = ((v & 7) as u8) * 32;
+            let e = if (v >> 3) & 1 == 0 {
+                0u8
+            } else {
+                1 + (((v >> 4) % 7) as u8)
+            };
+            let g = rb.wrapping_add(e);
+            let a = ((v >> 16) & 0xff) as u8;
+            rgba.extend_from_slice(&[rb, g, rb, a]);
+            argb.push(pack_argb(a, rb, g, rb));
+        }
+
+        let (raw_pred, sg_pred) = screen_predictive_subtract_green(&argb, width, height, false);
+        assert!(
+            raw_pred < sg_pred,
+            "fixture must trigger predictive SG skip: raw_pred={raw_pred}, sg_pred={sg_pred}"
+        );
+
+        let plan = select_best_transform_plan(
+            argb,
+            width,
+            height,
+            ColorType::Rgba8,
+            EncodeConfig::balanced(),
+        );
+        assert!(
+            !plan
+                .transforms
+                .iter()
+                .any(|t| matches!(t, AppliedTransform::Predictor { .. })),
+            "fixture must reject tiled Predictor"
+        );
+        assert!(
+            plan.transforms
+                .iter()
+                .any(|t| matches!(t, AppliedTransform::SubtractGreen)),
+            "expected non-predictive SubtractGreen fallback when tiled Predictor is rejected"
+        );
+
+        let mut out = Vec::new();
+        WebPEncoder::new(&mut out)
+            .encode(&rgba, width as u32, height as u32, ColorType::Rgba8)
+            .unwrap();
+        assert_dual_decode(&out, width as u32, height as u32, &rgba, true);
     }
 }

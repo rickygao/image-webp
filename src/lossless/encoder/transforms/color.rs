@@ -228,12 +228,24 @@ pub(crate) fn select_cross_color_multipliers(
     })
 }
 
-pub(crate) fn apply_cross_color_in_place(
+fn undo_pixel_color(pixel: u32, green_to_red: i8, green_to_blue: i8, red_to_blue: i8) -> u32 {
+    let g = argb_green(pixel);
+    let g_i8 = g as i8;
+    // RFC 9649 Section 3.5.2 inverse: restore original red first so `red_to_blue` multiplies it.
+    let r = argb_red(pixel).wrapping_add(color_transform_delta(green_to_red, g_i8));
+    let b = argb_blue(pixel)
+        .wrapping_add(color_transform_delta(green_to_blue, g_i8))
+        .wrapping_add(color_transform_delta(red_to_blue, r as i8));
+    pack_argb(argb_alpha(pixel), r, g, b)
+}
+
+fn transform_cross_color_tiles(
     argb: &mut [u32],
     width: usize,
     height: usize,
     size_bits: u8,
     data: &[u32],
+    pixel_fn: fn(u32, i8, i8, i8) -> u32,
 ) {
     debug_assert_eq!(width * height, argb.len());
     let tile_size = 1usize << size_bits;
@@ -257,11 +269,31 @@ pub(crate) fn apply_cross_color_in_place(
             for y in y_start..y_end {
                 let row = &mut argb[y * width + x_start..y * width + x_end];
                 for p in row {
-                    *p = transform_pixel_color(*p, g2r, g2b, r2b);
+                    *p = pixel_fn(*p, g2r, g2b, r2b);
                 }
             }
         }
     }
+}
+
+pub(crate) fn apply_cross_color_in_place(
+    argb: &mut [u32],
+    width: usize,
+    height: usize,
+    size_bits: u8,
+    data: &[u32],
+) {
+    transform_cross_color_tiles(argb, width, height, size_bits, data, transform_pixel_color);
+}
+
+pub(super) fn undo_cross_color_in_place(
+    argb: &mut [u32],
+    width: usize,
+    height: usize,
+    size_bits: u8,
+    data: &[u32],
+) {
+    transform_cross_color_tiles(argb, width, height, size_bits, data, undo_pixel_color);
 }
 
 fn estimate_color_subimage_bits(data: &[u32]) -> f64 {
@@ -597,15 +629,18 @@ mod tests {
         ];
 
         for &(g2r, g2b, r2b) in multipliers {
-            let transformed: Vec<u32> = orig
-                .iter()
-                .map(|&p| transform_pixel_color(p, g2r, g2b, r2b))
-                .collect();
+            let mut transformed = orig.clone();
             let sub = [pack_argb(255, r2b as u8, g2b as u8, g2r as u8)];
+            apply_cross_color_in_place(&mut transformed, width, height, 4, &sub);
             let decoded = decode_color_dual(&transformed, width, height, 4, &sub);
             assert_eq!(
                 decoded, expected_rgba,
                 "cross-color mismatch for g2r={g2r}, g2b={g2b}, r2b={r2b}"
+            );
+            undo_cross_color_in_place(&mut transformed, width, height, 4, &sub);
+            assert_eq!(
+                transformed, orig,
+                "in-place cross-color inverse mismatch for g2r={g2r}, g2b={g2b}, r2b={r2b}"
             );
         }
     }
