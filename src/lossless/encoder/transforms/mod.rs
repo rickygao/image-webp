@@ -5,7 +5,9 @@ use crate::ColorType;
 use super::bit_writer::BitWriter;
 use super::config::{CrunchMode, EncodeConfig, PredictorStrategy};
 use super::huffman::HuffmanCode;
-use super::pixel::{argb_alpha, argb_blue, argb_green, argb_red, pack_argb};
+use super::pixel::{
+    argb_alpha, argb_blue, argb_green, argb_red, avg2_pixels, pack_argb, sub_pixels,
+};
 use super::stream_plan::{
     apply_meta_huffman, apply_optimal_dp, refine_stream_plan, select_greedy_stream_plan,
     select_stream_plan_with_config, select_subimage_stream_plan, LeafStreamPlan, MainStreamPlan,
@@ -23,7 +25,8 @@ use palette::{
     order_palette_cooccurrence, palette_pack_bits, ColorIndexingOutput, MAX_PALETTE_SIZE,
 };
 use predictor::{
-    apply_fixed_avg2_predictor_in_place, apply_predictor_in_place, select_predictor_modes,
+    apply_fixed_avg2_predictor_in_place, apply_predictor_in_place, choose_predictor_size_bits,
+    select_predictor_modes, select_predictor_modes_with_size_bits,
     smooth_transparent_for_predictor, undo_predictor_in_place,
 };
 
@@ -138,12 +141,19 @@ pub(crate) const fn subsample_size(size: usize, bits: u8) -> usize {
     (size + (1usize << bits) - 1) >> bits
 }
 
+const fn subtract_green_pixel(p: u32) -> u32 {
+    let g = argb_green(p);
+    pack_argb(
+        argb_alpha(p),
+        argb_red(p).wrapping_sub(g),
+        g,
+        argb_blue(p).wrapping_sub(g),
+    )
+}
+
 pub(crate) fn apply_subtract_green(argb: &mut [u32]) {
     for p in argb {
-        let g = argb_green(*p);
-        let r = argb_red(*p).wrapping_sub(g);
-        let b = argb_blue(*p).wrapping_sub(g);
-        *p = pack_argb(argb_alpha(*p), r, g, b);
+        *p = subtract_green_pixel(*p);
     }
 }
 
@@ -299,6 +309,15 @@ fn exact_frame_bits(transforms: &[AppliedTransform], main_plan: &MainStreamPlan)
     let transform_bits: u64 = transforms.iter().map(|t| t.exact_bits().0).sum();
     // +1 for the terminating `0` bit after the transform list.
     SerializedBits(transform_bits + 1 + main_plan.exact_bits.0)
+}
+
+fn consider_candidate(best: &mut Option<TransformedFramePlan>, candidate: TransformedFramePlan) {
+    if best
+        .as_ref()
+        .map_or(true, |b| candidate.total_bits < b.total_bits)
+    {
+        *best = Some(candidate);
+    }
 }
 
 fn consider_candidate_reusing_buf(
@@ -557,6 +576,108 @@ fn scan_fused_spatial_hists(
     FusedSpatialHists { orig, sg_r, sg_b }
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum SubtractGreenDecision {
+    Skip,
+    Apply,
+    CompeteBoth,
+}
+
+/// Screens `Raw -> Predictor` vs `SubtractGreen -> Predictor` using Mode 7 (`Avg2(L, T)`) R/B
+/// residual histograms on an evenly strided row sample (full scan for images <= 65,536 px).
+fn screen_predictive_subtract_green(
+    pixels: &[u32],
+    width: usize,
+    height: usize,
+    skip_transparent: bool,
+) -> (u64, u64) {
+    let mut raw_r = [0u32; 256];
+    let mut raw_b = [0u32; 256];
+    let mut sg_r = [0u32; 256];
+    let mut sg_b = [0u32; 256];
+
+    let mut record = |p: u32, p_sg: u32, pred_raw: u32, pred_sg: u32| {
+        if skip_transparent && argb_alpha(p) == 0 {
+            return;
+        }
+        let res_raw = sub_pixels(p, pred_raw);
+        let res_sg = sub_pixels(p_sg, pred_sg);
+        raw_r[usize::from(argb_red(res_raw))] += 1;
+        raw_b[usize::from(argb_blue(res_raw))] += 1;
+        sg_r[usize::from(argb_red(res_sg))] += 1;
+        sg_b[usize::from(argb_blue(res_sg))] += 1;
+    };
+
+    let row_step = if pixels.len() > 65_536 && height > 128 {
+        height / 128
+    } else {
+        1
+    };
+
+    let mut y = 0;
+    while y < height {
+        let row = &pixels[y * width..(y + 1) * width];
+        let mut left_raw = row[0];
+        let mut left_sg = subtract_green_pixel(left_raw);
+        if y == 0 {
+            record(left_raw, left_sg, 0, 0);
+            for &p in &row[1..] {
+                let p_sg = subtract_green_pixel(p);
+                record(p, p_sg, left_raw, left_sg);
+                left_raw = p;
+                left_sg = p_sg;
+            }
+        } else {
+            let prev = &pixels[(y - 1) * width..y * width];
+            record(left_raw, left_sg, prev[0], subtract_green_pixel(prev[0]));
+            for (&p, &t) in row[1..].iter().zip(&prev[1..]) {
+                let p_sg = subtract_green_pixel(p);
+                let t_sg = subtract_green_pixel(t);
+                record(
+                    p,
+                    p_sg,
+                    avg2_pixels(left_raw, t),
+                    avg2_pixels(left_sg, t_sg),
+                );
+                left_raw = p;
+                left_sg = p_sg;
+            }
+        }
+        y += row_step;
+    }
+
+    let raw_bits = HuffmanCode::build(&raw_r).total_bits(&raw_r)
+        + HuffmanCode::build(&raw_b).total_bits(&raw_b);
+    let sg_bits =
+        HuffmanCode::build(&sg_r).total_bits(&sg_r) + HuffmanCode::build(&sg_b).total_bits(&sg_b);
+    (raw_bits, sg_bits)
+}
+
+fn decide_subtract_green(
+    raw_pred_rb: u64,
+    sg_pred_rb: u64,
+    config: EncodeConfig,
+) -> SubtractGreenDecision {
+    if config.crunch == CrunchMode::MultiConfig {
+        let compete_margin = if config.extra_crunch_candidates {
+            106
+        } else {
+            103
+        };
+        if raw_pred_rb * 100 < sg_pred_rb * 95 {
+            SubtractGreenDecision::Skip
+        } else if raw_pred_rb * 100 <= sg_pred_rb * compete_margin {
+            SubtractGreenDecision::CompeteBoth
+        } else {
+            SubtractGreenDecision::Apply
+        }
+    } else if raw_pred_rb < sg_pred_rb {
+        SubtractGreenDecision::Skip
+    } else {
+        SubtractGreenDecision::Apply
+    }
+}
+
 #[derive(Copy, Clone)]
 struct SpatialStageCtx {
     width: usize,
@@ -613,24 +734,68 @@ fn apply_spatial_predictor_stage(
             let fast_mode = config.predictor == PredictorStrategy::TiledFast;
             let smooth_transparent =
                 !config.exact && channels.has_alpha && hists.channels[3][0] > 0;
-            let pred = select_predictor_modes(
-                ImageView::new(pixels, width, height),
-                channels,
-                fast_mode,
-                smooth_transparent,
-            );
-            let pred_sub = CompiledSubImage::compile(
-                pred.modes,
-                pred.block_width,
-                PREDICTOR_SUBIMAGE_CACHE_BITS,
-                config,
-            );
-            let pred_cost = pred
-                .residual_hists
-                .screening_cost(channels.has_chroma, channels.has_alpha);
-            let pred_total_est = ScreeningCost(pred_cost.0 + pred_sub.plan.exact_bits.0 + 6);
-
+            let view = ImageView::new(pixels, width, height);
             let is_crunch = config.crunch == CrunchMode::MultiConfig;
+
+            let eval_size_bits =
+                |bits: u8| -> (u8, ChannelHistograms, CompiledSubImage, ScreeningCost) {
+                    let pred = select_predictor_modes_with_size_bits(
+                        view,
+                        channels,
+                        bits,
+                        fast_mode,
+                        smooth_transparent,
+                    );
+                    let pred_sub = CompiledSubImage::compile(
+                        pred.modes,
+                        pred.block_width,
+                        PREDICTOR_SUBIMAGE_CACHE_BITS,
+                        config,
+                    );
+                    let pred_cost = pred
+                        .residual_hists
+                        .screening_cost(channels.has_chroma, channels.has_alpha);
+                    let total = ScreeningCost(pred_cost.0 + pred_sub.plan.exact_bits.0 + 6);
+                    (pred.size_bits, pred.residual_hists, pred_sub, total)
+                };
+
+            let base_bits = choose_predictor_size_bits(width, height);
+            let start_bits = if fast_mode {
+                (base_bits + 1).min(6)
+            } else {
+                base_bits
+            };
+            let (mut pred_size_bits, mut pred_residual_hists, mut pred_sub, mut pred_total_est) =
+                eval_size_bits(start_bits);
+
+            if !fast_mode {
+                let mut try_finer = |bits: u8| -> bool {
+                    let (b, h, sub, est) = eval_size_bits(bits);
+                    if est < pred_total_est {
+                        pred_size_bits = b;
+                        pred_residual_hists = h;
+                        pred_sub = sub;
+                        pred_total_est = est;
+                        true
+                    } else {
+                        false
+                    }
+                };
+
+                let finer_max_pixels = if is_crunch { 1_048_576 } else { 524_288 };
+                if start_bits >= 4 && pixels.len() <= finer_max_pixels {
+                    let finer = start_bits - 1;
+                    if try_finer(finer)
+                        && config.extra_crunch_candidates
+                        && (finer > 3 || pixels.len() <= 262_144)
+                    {
+                        try_finer(finer - 1);
+                    }
+                } else if start_bits == 3 && config.extra_crunch_candidates {
+                    try_finer(2);
+                }
+            }
+
             let try_no_pred = is_crunch
                 && pred_total_est < orig_cost
                 && (pred_total_est.0 * 100 >= orig_cost.0 * 92
@@ -662,16 +827,16 @@ fn apply_spatial_predictor_stage(
                     pixels,
                     width,
                     height,
-                    pred.size_bits,
+                    pred_size_bits,
                     &pred_sub.data,
                 );
             }
-            apply_predictor_in_place(pixels, width, height, pred.size_bits, &pred_sub.data);
+            apply_predictor_in_place(pixels, width, height, pred_size_bits, &pred_sub.data);
             transforms.push(AppliedTransform::Predictor {
-                size_bits: pred.size_bits,
+                size_bits: pred_size_bits,
                 subimage: pred_sub,
             });
-            Some(pred.residual_hists)
+            Some(pred_residual_hists)
         }
     }
 }
@@ -749,6 +914,60 @@ fn apply_spatial_cross_color_stage(
     });
 }
 
+fn build_spatial_candidate(
+    mut pixels: Vec<u32>,
+    mut transforms: Vec<AppliedTransform>,
+    initial_hists: Option<ChannelHistograms>,
+    stage_ctx: SpatialStageCtx,
+    defer_dp_to_winner: bool,
+    best_plan: &mut Option<TransformedFramePlan>,
+) -> (TransformedFramePlan, Option<super::lz77::SlidingHashChain>) {
+    let current_hists = apply_spatial_predictor_stage(
+        &mut pixels,
+        stage_ctx,
+        initial_hists,
+        &mut transforms,
+        best_plan,
+    );
+    apply_spatial_cross_color_stage(
+        &mut pixels,
+        stage_ctx,
+        current_hists,
+        &mut transforms,
+        best_plan,
+    );
+
+    let (greedy, chain) = select_greedy_stream_plan(&pixels, stage_ctx.width, stage_ctx.cand_cfg);
+    let (main_plan, chain) = if defer_dp_to_winner {
+        (
+            apply_meta_huffman(
+                &pixels,
+                stage_ctx.width,
+                stage_ctx.height,
+                stage_ctx.cand_cfg,
+                greedy,
+            ),
+            chain,
+        )
+    } else {
+        (
+            refine_stream_plan(
+                &pixels,
+                stage_ctx.width,
+                stage_ctx.height,
+                stage_ctx.cand_cfg,
+                greedy,
+                chain,
+            ),
+            None,
+        )
+    };
+    (
+        TransformedFramePlan::from_parts(transforms, stage_ctx.width, pixels, main_plan),
+        chain,
+    )
+}
+
 fn refine_frame_plan_dp(
     plan: TransformedFramePlan,
     height: usize,
@@ -809,6 +1028,9 @@ pub(crate) fn select_best_transform_plan(
     let mut spatial_transforms = Vec::with_capacity(3);
 
     let is_rgb_ingress = matches!(color, ColorType::Rgb8 | ColorType::Rgba8);
+    let predictor_active = config.predictor != PredictorStrategy::Disabled
+        && ((width > 1 && height > 1) || spatial_pixels.len() >= 4);
+    let screen_predictive_sg = config.use_subtract_green && is_rgb_ingress && predictor_active;
     let screen_raw = config.use_subtract_green && is_crunch && is_rgb_ingress;
     let need_spatial_hists = screen_raw
         || matches!(
@@ -817,63 +1039,108 @@ pub(crate) fn select_best_transform_plan(
         )
         || config.use_cross_color;
 
-    let initial_hists = if need_spatial_hists {
-        let record_orig_rb = screen_raw || !config.use_subtract_green;
-        let record_sg_rb = config.use_subtract_green && is_rgb_ingress;
-        let mut scan = scan_fused_spatial_hists(
+    let record_orig_rb = screen_raw || screen_predictive_sg || !config.use_subtract_green;
+    let record_sg_rb = config.use_subtract_green && is_rgb_ingress;
+    let (all_green_zero, scan) = if need_spatial_hists {
+        let scan = scan_fused_spatial_hists(
             &spatial_pixels,
             channels.has_alpha,
             record_orig_rb,
             record_sg_rb,
         );
-        let all_green_zero = scan.orig.is_all_zero(0);
-
-        if config.use_subtract_green && !all_green_zero {
-            if screen_raw {
-                let raw_rb = scan.orig.rb_screening_cost().0;
-                let sg_rb = HuffmanCode::build(&scan.sg_r).total_bits(&scan.sg_r)
-                    + HuffmanCode::build(&scan.sg_b).total_bits(&scan.sg_b);
-                // SubtractGreen costs 3 header bits, so Raw wins whenever raw_rb < sg_rb + 3.
-                if raw_rb < sg_rb + 3 || (config.extra_crunch_candidates && raw_rb <= sg_rb + 128) {
-                    let raw_plan =
-                        select_stream_plan_with_config(&spatial_pixels, width, height, cand_cfg);
-                    consider_candidate_reusing_buf(
-                        &mut best_plan,
-                        Vec::new(),
-                        width,
-                        &spatial_pixels,
-                        raw_plan,
-                    );
-                }
-            }
-            apply_subtract_green(&mut spatial_pixels);
-            spatial_transforms.push(AppliedTransform::SubtractGreen);
-            channels = channels.after_subtract_green(color);
-            if is_rgb_ingress {
-                scan.orig.channels[1] = scan.sg_r;
-                scan.orig.channels[2] = scan.sg_b;
-            }
-        } else if !is_rgb_ingress && all_green_zero {
-            // For L8/La8, G == 0 everywhere implies R == B == 0 everywhere as well.
-            channels.has_chroma = false;
-        } else if !record_orig_rb && record_sg_rb {
-            // When G == 0 everywhere, `r - 0 == r` and `b - 0 == b`, so `sg_r`/`sg_b` already
-            // hold the exact original R/B histograms.
-            scan.orig.channels[1] = scan.sg_r;
-            scan.orig.channels[2] = scan.sg_b;
-        }
-        Some(scan.orig)
+        (scan.orig.is_all_zero(0), Some(scan))
     } else {
         // SubtractGreen is the identity whenever every pixel has G == 0; skip it to save 3 bits.
-        let all_green_zero = spatial_pixels.iter().all(|&p| argb_green(p) == 0);
-        if config.use_subtract_green && !all_green_zero {
+        (spatial_pixels.iter().all(|&p| argb_green(p) == 0), None)
+    };
+
+    let sg_decision = if !config.use_subtract_green || all_green_zero {
+        SubtractGreenDecision::Skip
+    } else if !is_rgb_ingress || !predictor_active {
+        SubtractGreenDecision::Apply
+    } else {
+        let (raw_pred_rb, sg_pred_rb) = screen_predictive_subtract_green(
+            &spatial_pixels,
+            width,
+            height,
+            !config.exact && channels.has_alpha,
+        );
+        decide_subtract_green(raw_pred_rb, sg_pred_rb, config)
+    };
+
+    if sg_decision == SubtractGreenDecision::Apply && screen_raw {
+        if let Some(ref s) = scan {
+            let raw_rb = s.orig.rb_screening_cost().0;
+            let sg_rb = HuffmanCode::build(&s.sg_r).total_bits(&s.sg_r)
+                + HuffmanCode::build(&s.sg_b).total_bits(&s.sg_b);
+            // SubtractGreen costs 3 header bits, so Raw wins whenever raw_rb < sg_rb + 3.
+            if raw_rb < sg_rb + 3 || (config.extra_crunch_candidates && raw_rb <= sg_rb + 128) {
+                let raw_plan =
+                    select_stream_plan_with_config(&spatial_pixels, width, height, cand_cfg);
+                consider_candidate_reusing_buf(
+                    &mut best_plan,
+                    Vec::new(),
+                    width,
+                    &spatial_pixels,
+                    raw_plan,
+                );
+            }
+        }
+    }
+
+    if sg_decision == SubtractGreenDecision::CompeteBoth {
+        let mut raw_pixels = Vec::new();
+        if raw_pixels.try_reserve_exact(spatial_pixels.len()).is_ok() {
+            raw_pixels.extend_from_slice(&spatial_pixels);
+            let raw_ctx = SpatialStageCtx {
+                width,
+                height,
+                is_rgb_ingress,
+                channels,
+                config,
+                cand_cfg,
+            };
+            let raw_hists = scan.as_ref().map(|s| s.orig.clone());
+            let (raw_plan, _raw_chain) = build_spatial_candidate(
+                raw_pixels,
+                Vec::with_capacity(2),
+                raw_hists,
+                raw_ctx,
+                defer_dp_to_winner,
+                &mut best_plan,
+            );
+            consider_candidate(&mut best_plan, raw_plan);
+        }
+    }
+
+    let initial_hists = match sg_decision {
+        SubtractGreenDecision::Apply | SubtractGreenDecision::CompeteBoth => {
             apply_subtract_green(&mut spatial_pixels);
             spatial_transforms.push(AppliedTransform::SubtractGreen);
             channels = channels.after_subtract_green(color);
-        } else if !is_rgb_ingress && all_green_zero {
-            channels.has_chroma = false;
+            scan.map(|mut s| {
+                if is_rgb_ingress {
+                    s.orig.channels[1] = s.sg_r;
+                    s.orig.channels[2] = s.sg_b;
+                }
+                s.orig
+            })
         }
-        None
+        SubtractGreenDecision::Skip => {
+            if !is_rgb_ingress && all_green_zero {
+                // For L8/La8, G == 0 everywhere implies R == B == 0 everywhere as well.
+                channels.has_chroma = false;
+            }
+            scan.map(|mut s| {
+                if !record_orig_rb && record_sg_rb {
+                    // When G == 0 everywhere, `r - 0 == r` and `b - 0 == b`, so `sg_r`/`sg_b`
+                    // already hold the exact original R/B histograms.
+                    s.orig.channels[1] = s.sg_r;
+                    s.orig.channels[2] = s.sg_b;
+                }
+                s.orig
+            })
+        }
     };
 
     let stage_ctx = SpatialStageCtx {
@@ -884,43 +1151,14 @@ pub(crate) fn select_best_transform_plan(
         config,
         cand_cfg,
     };
-    let current_hists = apply_spatial_predictor_stage(
-        &mut spatial_pixels,
-        stage_ctx,
+    let (spatial_plan, spatial_chain) = build_spatial_candidate(
+        spatial_pixels,
+        spatial_transforms,
         initial_hists,
-        &mut spatial_transforms,
-        &mut best_plan,
-    );
-    apply_spatial_cross_color_stage(
-        &mut spatial_pixels,
         stage_ctx,
-        current_hists,
-        &mut spatial_transforms,
+        defer_dp_to_winner,
         &mut best_plan,
     );
-
-    let (spatial_greedy, spatial_chain) =
-        select_greedy_stream_plan(&spatial_pixels, width, cand_cfg);
-    let (spatial_main, spatial_chain) = if defer_dp_to_winner {
-        (
-            apply_meta_huffman(&spatial_pixels, width, height, cand_cfg, spatial_greedy),
-            spatial_chain,
-        )
-    } else {
-        (
-            refine_stream_plan(
-                &spatial_pixels,
-                width,
-                height,
-                cand_cfg,
-                spatial_greedy,
-                spatial_chain,
-            ),
-            None,
-        )
-    };
-    let spatial_plan =
-        TransformedFramePlan::from_parts(spatial_transforms, width, spatial_pixels, spatial_main);
 
     let (primary, primary_chain, runner_up) = match (best_plan, spatial_plan, spatial_chain) {
         (Some(prev), spatial, chain) if prev.total_bits < spatial.total_bits => {
@@ -1987,5 +2225,153 @@ mod tests {
             out.len()
         );
         assert_dual_decode(&out, width as u32, height as u32, &expected_rgb, false);
+    }
+
+    #[test]
+    fn noisy_independent_rgb_gradient_prefers_raw_predictor_over_subtract_green() {
+        let width = 128usize;
+        let height = 128usize;
+        let mut state = 0xdead_beef_cafe_babeu64;
+        let mut next_noise = || -> i32 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state & 0x1f) as i32) - 16
+        };
+
+        let mut rgb = Vec::with_capacity(width * height * 3);
+        let mut argb = Vec::with_capacity(width * height);
+        for y in 0..height {
+            for x in 0..width {
+                let r = ((x * 2) as i32 + next_noise()).clamp(0, 255) as u8;
+                let g = ((y * 2) as i32 + next_noise()).clamp(0, 255) as u8;
+                let b = ((255 - (x + y)) as i32 + next_noise()).clamp(0, 255) as u8;
+                rgb.extend_from_slice(&[r, g, b]);
+                argb.push(pack_argb(255, r, g, b));
+            }
+        }
+
+        let plan = select_best_transform_plan(
+            argb.clone(),
+            width,
+            height,
+            ColorType::Rgb8,
+            EncodeConfig::balanced(),
+        );
+        assert!(
+            !plan
+                .transforms
+                .iter()
+                .any(|t| matches!(t, AppliedTransform::SubtractGreen)),
+            "expected Raw -> Predictor to skip SubtractGreen on independently noisy RGB gradient"
+        );
+        assert!(
+            plan.transforms
+                .iter()
+                .any(|t| matches!(t, AppliedTransform::Predictor { .. })),
+            "expected Predictor to run directly on raw RGB"
+        );
+
+        // Compare directly against forced SubtractGreen + Predictor (without Cross-Color undoing SG).
+        let mut forced_sg_argb = argb;
+        apply_subtract_green(&mut forced_sg_argb);
+        let mut cfg_no_cc = EncodeConfig::balanced();
+        cfg_no_cc.use_subtract_green = false;
+        cfg_no_cc.use_cross_color = false;
+        let forced_sg_plan =
+            select_best_transform_plan(forced_sg_argb, width, height, ColorType::Rgb8, cfg_no_cc);
+        assert!(
+            plan.total_bits.0 + 10_000 < forced_sg_plan.total_bits.0,
+            "Raw -> Predictor ({} bits) should beat forced SG -> Predictor ({} bits) by > 10,000 bits",
+            plan.total_bits.0,
+            forced_sg_plan.total_bits.0
+        );
+
+        let mut out = Vec::new();
+        WebPEncoder::new(&mut out)
+            .encode(&rgb, width as u32, height as u32, ColorType::Rgb8)
+            .unwrap();
+        assert_dual_decode(&out, width as u32, height as u32, &rgb, false);
+    }
+
+    #[test]
+    fn adaptive_predictor_size_bits_selects_finer_tiles_for_mixed_directional_blocks() {
+        let build_checker_gradients = |width: usize, height: usize, block: usize| {
+            let mut rgb = Vec::with_capacity(width * height * 3);
+            let mut argb = Vec::with_capacity(width * height);
+            let hash_u8 = |seed: u64| -> u8 {
+                let mut h = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                h ^= h >> 30;
+                h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                h ^= h >> 27;
+                (h & 0xff) as u8
+            };
+            for y in 0..height {
+                for x in 0..width {
+                    let bx = x / block;
+                    let by = y / block;
+                    let block_id = (by * (width / block) + bx) as u64;
+                    // Alternate pseudo-random anti-diagonal (`x + y`, Mode 3 TR) and main-diagonal
+                    // (`x - y`, Mode 4 TL) stripes so no single mode (including Mode 11 Select)
+                    // can predict a coarser 2x2 super-tile accurately.
+                    let stripe = if (bx ^ by) & 1 == 0 {
+                        (x + y) as u64
+                    } else {
+                        (x + height - y) as u64
+                    };
+                    let seed = (block_id << 16) ^ stripe;
+                    // Small per-pixel drift breaks exact 2D LZ77 copies while keeping Mode 3/4
+                    // residuals tiny (`0..=3`).
+                    let drift = ((x * 5 + y * 3) & 3) as u8;
+                    let r = hash_u8(seed ^ 0x1111).wrapping_add(drift);
+                    let g = hash_u8(seed ^ 0x2222).wrapping_add(drift);
+                    let b = hash_u8(seed ^ 0x3333).wrapping_add(drift);
+                    rgb.extend_from_slice(&[r, g, b]);
+                    argb.push(pack_argb(255, r, g, b));
+                }
+            }
+            (rgb, argb)
+        };
+
+        // 256x128 (32,768 px): default size_bits is 4 (16x16), but 8x8 directional blocks strongly
+        // favor size_bits = 3 on Balanced.
+        let (rgb8, argb8) = build_checker_gradients(256, 128, 8);
+        assert_eq!(choose_predictor_size_bits(256, 128), 4);
+        let plan8 =
+            select_best_transform_plan(argb8, 256, 128, ColorType::Rgb8, EncodeConfig::balanced());
+        let pred_bits8 = plan8.transforms.iter().find_map(|t| match t {
+            AppliedTransform::Predictor { size_bits, .. } => Some(*size_bits),
+            _ => None,
+        });
+        assert_eq!(
+            pred_bits8,
+            Some(3),
+            "expected Balanced to refine Predictor size_bits from 4 to 3 on 8x8 directional blocks"
+        );
+        let mut out8 = Vec::new();
+        WebPEncoder::new(&mut out8)
+            .encode(&rgb8, 256, 128, ColorType::Rgb8)
+            .unwrap();
+        assert_dual_decode(&out8, 256, 128, &rgb8, false);
+
+        // 128x128 (16,384 px): default size_bits is 3 (8x8), and Best refines to size_bits = 2 (4x4).
+        let (rgb4, argb4) = build_checker_gradients(128, 128, 4);
+        assert_eq!(choose_predictor_size_bits(128, 128), 3);
+        let plan4 =
+            select_best_transform_plan(argb4, 128, 128, ColorType::Rgb8, EncodeConfig::best());
+        let pred_bits4 = plan4.transforms.iter().find_map(|t| match t {
+            AppliedTransform::Predictor { size_bits, .. } => Some(*size_bits),
+            _ => None,
+        });
+        assert_eq!(
+            pred_bits4,
+            Some(2),
+            "expected Best to refine Predictor size_bits from 3 to 2 on 4x4 directional blocks"
+        );
+        let mut out4 = Vec::new();
+        let mut enc4 = WebPEncoder::new(&mut out4);
+        enc4.set_params(EncoderParams::lossless(crate::LosslessPreset::Best));
+        enc4.encode(&rgb4, 128, 128, ColorType::Rgb8).unwrap();
+        assert_dual_decode(&out4, 128, 128, &rgb4, false);
     }
 }

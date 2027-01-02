@@ -700,12 +700,12 @@ pub(crate) fn build_meta_huffman_plan(
 }
 
 fn bin_similar_clusters(clusters: &mut [Cluster], merged_into: &mut [usize]) {
-    let mut min_bpp = [f64::INFINITY; 3];
-    let mut max_bpp = [f64::NEG_INFINITY; 3];
+    let mut min_bpp = [f64::INFINITY; 4];
+    let mut max_bpp = [f64::NEG_INFINITY; 4];
 
     for c in clusters.iter() {
         let denom = f64::from(c.token_count.max(1));
-        for ch in 0..3 {
+        for ch in 0..4 {
             let bpp = c.ch_costs[ch] / denom;
             if bpp < min_bpp[ch] {
                 min_bpp[ch] = bpp;
@@ -716,11 +716,11 @@ fn bin_similar_clusters(clusters: &mut [Cluster], merged_into: &mut [usize]) {
         }
     }
 
-    let mut bin_rep = [usize::MAX; 64];
+    let mut bin_rep = [usize::MAX; 256];
     for idx in 0..clusters.len() {
         let denom = f64::from(clusters[idx].token_count.max(1));
         let mut bin = 0usize;
-        for ch in 0..3 {
+        for ch in 0..4 {
             let bpp = clusters[idx].ch_costs[ch] / denom;
             let span = max_bpp[ch] - min_bpp[ch];
             let q = if span > 1e-6 {
@@ -1197,5 +1197,38 @@ mod tests {
         assert_eq!(grid_4k.num_tiles(), 256);
 
         assert!(MetaTileGrid::new(4, 4, Some(2), 256).is_none());
+    }
+
+    #[test]
+    fn bin_similar_clusters_separates_tiles_with_different_alpha_entropy() {
+        let make_cluster = |alpha_vals: &[u8]| {
+            let mut h = HistogramSet::new(0);
+            for i in 0..64usize {
+                let sym = i % 4;
+                h.green[sym] += 1;
+                h.red[sym] += 1;
+                h.blue[sym] += 1;
+                h.alpha[usize::from(alpha_vals[i % alpha_vals.len()])] += 1;
+            }
+            Cluster::from_histogram(h)
+        };
+
+        // Identical RGB histograms across all 4 clusters; clusters 0 & 2 have constant alpha while
+        // clusters 1 & 3 have 4-value alpha. Merging 1 into 0 would still look profitable on RGB
+        // headers alone, so alpha-aware binning is required to keep the two regimes separate.
+        let mut clusters = vec![
+            make_cluster(&[255]),
+            make_cluster(&[0, 64, 128, 255]),
+            make_cluster(&[255]),
+            make_cluster(&[0, 64, 128, 255]),
+        ];
+        let mut merged_into: Vec<usize> = (0..clusters.len()).collect();
+        bin_similar_clusters(&mut clusters, &mut merged_into);
+
+        assert!(clusters[0].alive && clusters[1].alive);
+        assert_eq!(merged_into[0], 0);
+        assert_eq!(merged_into[1], 1);
+        assert_eq!(merged_into[2], 0);
+        assert_eq!(merged_into[3], 1);
     }
 }

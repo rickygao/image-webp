@@ -109,6 +109,7 @@ pub(crate) fn combined_population_cost(a: &[u32], b: &[u32]) -> f64 {
 fn population_cost_iter<I: Iterator<Item = u64>>(iter: I) -> f64 {
     let table = slog2_table();
     let mut total = 0u64;
+    let mut max_count = 0u64;
     let mut sum_x_log2_x = 0.0f64;
     let mut non_zero = 0usize;
     let mut first_sym = 0usize;
@@ -128,6 +129,9 @@ fn population_cost_iter<I: Iterator<Item = u64>>(iter: I) -> f64 {
             }
             non_zero += 1;
             total += fu;
+            if fu > max_count {
+                max_count = fu;
+            }
             sum_x_log2_x += x_log2_x_u64(fu, table);
 
             if zero_run > 0 {
@@ -178,7 +182,18 @@ fn population_cost_iter<I: Iterator<Item = u64>>(iter: I) -> f64 {
             header + total as f64
         }
         _ => {
-            let payload = (x_log2_x_u64(total, table) - sum_x_log2_x).max(0.0);
+            let rem = total - max_count;
+            let payload = if max_count > rem {
+                // When one symbol holds > 50% of mass, optimal prefix codes assign it length 1
+                // (`max_count` bits) and place the remaining `rem` symbols in the sibling subtree
+                // (`rem` prefix bits + sibling Shannon entropy); C0-continuous at `max_count == rem`.
+                let sibling_entropy = (x_log2_x_u64(rem, table)
+                    - (sum_x_log2_x - x_log2_x_u64(max_count, table)))
+                .max(0.0);
+                (total as f64) + sibling_entropy
+            } else {
+                (x_log2_x_u64(total, table) - sum_x_log2_x).max(0.0)
+            };
             38.0 + header_bits + payload
         }
     }
@@ -284,6 +299,27 @@ mod tests {
         two[0] = 999;
         two[5] = 1;
         assert_eq!(population_cost(&two), 12.0 + 1000.0);
+    }
+
+    #[test]
+    fn population_cost_dominant_symbol_bound_is_exact_and_continuous() {
+        // Header estimate for 3 contiguous active symbols `[0, 1, 2]` with no trailing zeros:
+        // `38.0 + 3 * 3.0 = 47.0`.
+        let header_3 = 47.0;
+        let check = |freqs: &[u32; 3], expected_payload: f64| {
+            let got_payload = population_cost(freqs) - header_3;
+            assert!(
+                (got_payload - expected_payload).abs() < 1e-6,
+                "freqs={freqs:?}: got payload {got_payload}, expected {expected_payload}"
+            );
+        };
+        check(&[1022, 1, 1], 1026.0);
+        check(&[60, 20, 20], 140.0);
+        check(&[50, 25, 25], 150.0);
+        // Continuity across `max_count == total / 2` even when the remaining symbols are skewed.
+        let at_half = population_cost(&[500, 490, 10]);
+        let just_above = population_cost(&[501, 489, 10]);
+        assert!((just_above - at_half).abs() < 2.5);
     }
 
     #[test]

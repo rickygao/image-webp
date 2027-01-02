@@ -270,6 +270,23 @@ pub(crate) fn select_predictor_modes(
     fast_mode: bool,
     smooth_transparent: bool,
 ) -> PredictorPlan {
+    let base_bits = choose_predictor_size_bits(view.width, view.height);
+    let size_bits = if fast_mode {
+        (base_bits + 1).min(6)
+    } else {
+        base_bits
+    };
+    select_predictor_modes_with_size_bits(view, channels, size_bits, fast_mode, smooth_transparent)
+}
+
+/// Selects per-tile Predictor modes (`0..=13`) for an explicit tile `size_bits` (`2..=6`).
+pub(crate) fn select_predictor_modes_with_size_bits(
+    view: ImageView<'_>,
+    channels: WorkingChannels,
+    size_bits: u8,
+    fast_mode: bool,
+    smooth_transparent: bool,
+) -> PredictorPlan {
     let ImageView {
         argb,
         width,
@@ -280,12 +297,7 @@ pub(crate) fn select_predictor_modes(
         has_alpha,
     } = channels;
 
-    let base_bits = choose_predictor_size_bits(width, height);
-    let size_bits = if fast_mode {
-        (base_bits + 1).min(6)
-    } else {
-        base_bits
-    };
+    debug_assert!((2..=6).contains(&size_bits));
     let tile_size = 1usize << size_bits;
     debug_assert!(tile_size <= MAX_PRED_TILE_SIZE);
     let block_width = subsample_size(width, size_bits);
