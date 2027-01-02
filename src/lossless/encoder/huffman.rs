@@ -241,11 +241,7 @@ impl HuffmanCode {
 
     pub(crate) fn encode(&self, symbol: usize) -> (u16, u8) {
         match &self.table {
-            CodeTable::Empty => (0, 0),
-            CodeTable::Single(s) => {
-                debug_assert_eq!(symbol, usize::from(*s));
-                (0, 0)
-            }
+            CodeTable::Empty | CodeTable::Single(_) => (0, 0),
             CodeTable::Two { zero, one } => {
                 debug_assert!(symbol == usize::from(*zero) || symbol == usize::from(*one));
                 (u16::from(symbol == usize::from(*one)), 1)
@@ -254,7 +250,6 @@ impl HuffmanCode {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn symbol_bit_length(&self, symbol: usize) -> Option<u8> {
         match &self.table {
             CodeTable::Empty => None,

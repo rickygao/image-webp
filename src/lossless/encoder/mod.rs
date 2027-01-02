@@ -7,6 +7,7 @@ mod cost;
 mod huffman;
 mod lz77;
 mod meta_huffman;
+mod optimal_dp;
 mod pixel;
 mod stream_plan;
 mod transforms;
@@ -419,6 +420,7 @@ mod tests {
             tokens,
             cache_bits,
             coding: EntropyCoding::Single(Box::new(trees)),
+            box_preferred: false,
             exact_bits: SerializedBits(exact_bits + 2),
         }
     }

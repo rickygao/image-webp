@@ -150,6 +150,107 @@ pub(crate) fn order_palette_color_delta(entries: &[(u32, u32)]) -> Vec<u32> {
     ordered
 }
 
+/// Orders palette entries by greedy spatial co-occurrence so frequently adjacent colors receive
+/// nearby indices (improving `ColorIndexing + Predictor` on 17..=256-color palettes).
+pub(crate) fn order_palette_cooccurrence(
+    argb: &[u32],
+    width: usize,
+    height: usize,
+    entries: &[(u32, u32)],
+) -> Vec<u32> {
+    let n = entries.len();
+    debug_assert!((1..=MAX_PALETTE_SIZE).contains(&n));
+
+    let lookup = PaletteLookup::from_colors(entries.iter().map(|&(color, _)| color));
+
+    // Symmetric n x n adjacency count matrix (<= 256 KiB).
+    let mut cooc = vec![0u32; n * n];
+    let mut prev_row = Vec::with_capacity(width);
+
+    if height > 0 && width > 0 {
+        let first_row = &argb[..width];
+        let mut left = usize::from(lookup.index_of(first_row[0]));
+        prev_row.push(left as u8);
+        for &pixel in &first_row[1..] {
+            let cur = usize::from(lookup.index_of(pixel));
+            if cur != left {
+                cooc[left * n + cur] += 1;
+                cooc[cur * n + left] += 1;
+            }
+            prev_row.push(cur as u8);
+            left = cur;
+        }
+
+        for row in argb[width..].chunks_exact(width) {
+            let mut left = usize::from(lookup.index_of(row[0]));
+            let top0 = usize::from(prev_row[0]);
+            if top0 != left {
+                cooc[top0 * n + left] += 1;
+                cooc[left * n + top0] += 1;
+            }
+            prev_row[0] = left as u8;
+
+            for (x, &pixel) in row.iter().enumerate().skip(1) {
+                let cur = usize::from(lookup.index_of(pixel));
+                if cur != left {
+                    cooc[left * n + cur] += 1;
+                    cooc[cur * n + left] += 1;
+                }
+                let top = usize::from(prev_row[x]);
+                if cur != top {
+                    cooc[top * n + cur] += 1;
+                    cooc[cur * n + top] += 1;
+                }
+                prev_row[x] = cur as u8;
+                left = cur;
+            }
+        }
+    }
+
+    let start = most_frequent_index(entries);
+    let mut used = vec![false; n];
+    used[start] = true;
+    let mut ordered = Vec::with_capacity(n);
+    ordered.push(entries[start].0);
+    let mut current = start;
+
+    for _ in 1..n {
+        let row_off = current * n;
+        let mut best_next = None;
+        let mut best_weight = 0u32;
+        let mut best_l1 = u32::MAX;
+        let mut best_color = u32::MAX;
+
+        for (i, &(color, _)) in entries.iter().enumerate() {
+            if used[i] {
+                continue;
+            }
+            let w = cooc[row_off + i];
+            let l1 = argb_l1_distance(entries[current].0, color);
+            let better = match best_next {
+                None => true,
+                Some(_) => {
+                    w > best_weight
+                        || (w == best_weight
+                            && (l1 < best_l1 || (l1 == best_l1 && color < best_color)))
+                }
+            };
+            if better {
+                best_next = Some(i);
+                best_weight = w;
+                best_l1 = l1;
+                best_color = color;
+            }
+        }
+        let next = best_next.unwrap();
+        used[next] = true;
+        ordered.push(entries[next].0);
+        current = next;
+    }
+
+    ordered
+}
+
 /// Materializes the Color Indexing index buffer and delta-encoded palette from a pre-ordered
 /// `palette` (`1..=256` unique colors), returning `None` if allocating the index raster fails.
 pub(crate) fn materialize_color_indexing(

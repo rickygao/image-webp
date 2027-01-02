@@ -98,6 +98,18 @@ impl BoxNeighborDists {
             box_single_len,
         }
     }
+
+    pub(crate) fn direct_slice(&self) -> &[usize] {
+        &self.direct[..self.direct_len]
+    }
+
+    pub(crate) fn box_only_slice(&self) -> &[usize] {
+        &self.box_only[..self.box_only_len]
+    }
+
+    pub(crate) fn box_single_slice(&self) -> &[usize] {
+        &self.box_only[..self.box_single_len]
+    }
 }
 
 // Inverse table for RFC 9649 `DISTANCE_MAP` (`yi in 0..=7`, `xi in -7..=8`).
@@ -297,6 +309,21 @@ pub(crate) struct SlidingHashChain {
     ring_mask: usize,
     max_window: usize,
     inserted_up_to: usize,
+}
+
+#[derive(Copy, Clone)]
+pub(crate) struct DpChainQuery<'a> {
+    pub(crate) pos: usize,
+    pub(crate) max_len: usize,
+    pub(crate) width: usize,
+    pub(crate) max_chain: usize,
+    pub(crate) direct_dists: &'a [usize],
+    pub(crate) best_len: usize,
+    pub(crate) min_dc_len: usize,
+    pub(crate) min_dc: f32,
+    pub(crate) plane_code_2d_cost: &'a [f32; 121],
+    pub(crate) dist_sym_cost: &'a [f32; NUM_DISTANCE_CODES],
+    pub(crate) min_dist_cost_from_sym: &'a [f32; NUM_DISTANCE_CODES],
 }
 
 impl SlidingHashChain {
@@ -499,6 +526,242 @@ impl SlidingHashChain {
         } else {
             None
         }
+    }
+
+    /// Enumerates hash-chain `(match_len, dist, dist_cost)` candidates at `query.pos` for
+    /// TraceBack Optimal DP (`self.inserted_up_to <= query.pos`), skipping `direct_dists` and
+    /// applying Pareto-exact endpoint rejection for both near and far matches.
+    pub(crate) fn for_each_dp_chain_match<F: FnMut(usize, usize, f32)>(
+        &self,
+        argb: &[u32],
+        query: DpChainQuery<'_>,
+        extent_cache: &mut DistExtentCache,
+        mut emit: F,
+    ) {
+        let DpChainQuery {
+            pos,
+            max_len,
+            width,
+            max_chain,
+            direct_dists,
+            best_len,
+            mut min_dc_len,
+            mut min_dc,
+            plane_code_2d_cost,
+            dist_sym_cost,
+            min_dist_cost_from_sym,
+        } = query;
+
+        if pos == 0
+            || max_len < 2
+            || best_len >= GOOD_ENOUGH_MATCH_LEN
+            || (min_dc_len == max_len && min_dc <= min_dist_cost_from_sym[0])
+        {
+            return;
+        }
+        debug_assert!(self.inserted_up_to <= pos);
+
+        let max_2d_dist = (7 * width + 8).min(self.max_window);
+        let window_limit = self.max_window.min(pos);
+        if window_limit == 0 {
+            return;
+        }
+
+        let mut best_far_len = 1usize;
+        let mut best_far_dc = f32::INFINITY;
+        let mut best_near_len = min_dc_len;
+        let mut best_near_dc = min_dc;
+        let mut best_overall_len = best_len;
+
+        let p0 = argb[pos];
+        let p1 = argb[pos + 1];
+        let h = hash_pair(p0, p1, self.hash_shift);
+        let mut cur = self.head[h];
+        let mut steps = 0usize;
+        let mut chain_budget = max_chain;
+        let ring_mask = self.ring_mask;
+
+        while cur != HASH_SENTINEL && steps < chain_budget {
+            let cand = cur as usize;
+            if cand >= pos {
+                break;
+            }
+            let dist = pos - cand;
+            if dist > window_limit {
+                break;
+            }
+            if dist > 131_072 && steps >= 8 {
+                break;
+            }
+            if dist > 32_768 && steps >= 16 {
+                break;
+            }
+            steps += 1;
+            cur = self.prev[cand & ring_mask];
+
+            if direct_dists.contains(&dist) || argb[cand] != p0 || argb[cand + 1] != p1 {
+                continue;
+            }
+
+            if dist > max_2d_dist {
+                let pc = (dist as u32) + 120;
+                let (sym, _, _) = super::cost::prefix_encode(pc);
+                let sym_idx = usize::from(sym);
+                let dc = dist_sym_cost[sym_idx];
+                let dominated_by_far = dc >= best_far_dc;
+
+                let mut dom_len = 0usize;
+                if dominated_by_far {
+                    dom_len = dom_len.max(best_far_len);
+                }
+                if dc >= min_dc {
+                    dom_len = dom_len.max(min_dc_len);
+                }
+                if dom_len >= max_len {
+                    if dominated_by_far && min_dist_cost_from_sym[sym_idx] >= best_far_dc {
+                        break;
+                    }
+                    continue;
+                }
+                if dom_len >= 2 && argb[cand + dom_len] != argb[pos + dom_len] {
+                    continue;
+                }
+
+                let len = extent_cache.match_len_from_2(argb, cand, pos, max_len);
+                if len <= dom_len {
+                    continue;
+                }
+                if len > best_far_len || (len == best_far_len && dc < best_far_dc) {
+                    best_far_len = len;
+                    best_far_dc = dc;
+                }
+                if dc < min_dc || (dc == min_dc && len > min_dc_len) {
+                    min_dc = dc;
+                    min_dc_len = len;
+                }
+                if len > best_overall_len {
+                    best_overall_len = len;
+                }
+                emit(len, dist, dc);
+                if (len >= GOOD_ENOUGH_MATCH_LEN || len == max_len)
+                    && min_dist_cost_from_sym[sym_idx] >= best_far_dc
+                {
+                    break;
+                }
+                if dominated_by_far && best_overall_len >= 24 {
+                    chain_budget = chain_budget.min((max_chain / 2).max(8));
+                }
+            } else {
+                // Fast pre-division reject using the sound global minimum distance cost: when an
+                // already-seen match achieves `min_dist_cost_from_sym[0]`, no candidate (2D or
+                // linear gap inside `max_2d_dist`) can beat its distance cost.
+                if min_dc <= min_dist_cost_from_sym[0] {
+                    if min_dc_len >= max_len {
+                        continue;
+                    }
+                    if min_dc_len >= 2 && argb[cand + min_dc_len] != argb[pos + min_dc_len] {
+                        continue;
+                    }
+                }
+                let pc = distance_to_plane_code(width, dist);
+                let dc = if pc <= 120 {
+                    plane_code_2d_cost[pc as usize]
+                } else {
+                    let (sym, _, _) = super::cost::prefix_encode(pc);
+                    dist_sym_cost[usize::from(sym)]
+                };
+
+                let mut dom_len = 0usize;
+                if dc >= min_dc {
+                    dom_len = dom_len.max(min_dc_len);
+                }
+                if dc >= best_near_dc {
+                    dom_len = dom_len.max(best_near_len);
+                }
+                if dom_len >= max_len {
+                    continue;
+                }
+                if dom_len >= 2 && argb[cand + dom_len] != argb[pos + dom_len] {
+                    continue;
+                }
+
+                let len = extent_cache.match_len_from_2(argb, cand, pos, max_len);
+                if len <= dom_len {
+                    continue;
+                }
+                if dc < min_dc || (dc == min_dc && len > min_dc_len) {
+                    min_dc = dc;
+                    min_dc_len = len;
+                }
+                if len > best_near_len || (len == best_near_len && dc < best_near_dc) {
+                    best_near_len = len;
+                    best_near_dc = dc;
+                }
+                if len > best_overall_len {
+                    best_overall_len = len;
+                }
+                emit(len, dist, dc);
+                if len >= GOOD_ENOUGH_MATCH_LEN
+                    || (len == max_len && dc <= min_dist_cost_from_sym[0])
+                {
+                    break;
+                }
+                if best_overall_len >= 24 {
+                    chain_budget = chain_budget.min((max_chain / 2).max(8));
+                }
+            }
+        }
+    }
+}
+
+/// Small 4-entry ring cache of `(dist, verified_end)` extents for recurring non-direct DP matches
+/// so periodic offsets (e.g. period 4) run in O(N) amortized time instead of rescanning 4096 pixels.
+#[derive(Default)]
+pub(crate) struct DistExtentCache {
+    slots: [(usize, usize); 4],
+    next_evict: usize,
+}
+
+impl DistExtentCache {
+    pub(crate) fn match_len_from_2(
+        &mut self,
+        argb: &[u32],
+        cand: usize,
+        pos: usize,
+        max_len: usize,
+    ) -> usize {
+        let dist = pos - cand;
+        for (slot_dist, verified_end) in &mut self.slots {
+            if *slot_dist == dist {
+                if *verified_end > pos {
+                    let known = (*verified_end - pos).min(max_len);
+                    if known < max_len && *verified_end == pos + known {
+                        let extra =
+                            match_len(argb, *verified_end - dist, *verified_end, max_len - known);
+                        let len = known + extra;
+                        *verified_end = pos + len;
+                        return len;
+                    }
+                    return known;
+                }
+                let len = 2 + match_len(argb, cand + 2, pos + 2, max_len - 2);
+                *verified_end = pos + len;
+                return len;
+            }
+        }
+        let len = 2 + match_len(argb, cand + 2, pos + 2, max_len - 2);
+        if len >= 16 {
+            self.slots[self.next_evict] = (dist, pos + len);
+            self.next_evict = (self.next_evict + 1) & 3;
+        }
+        len
+    }
+
+    #[cfg(test)]
+    pub(crate) fn verified_end_for(&self, dist: usize) -> Option<usize> {
+        self.slots
+            .iter()
+            .find_map(|&(d, end)| (d == dist).then_some(end))
     }
 }
 
@@ -951,6 +1214,8 @@ mod tests {
 
     #[test]
     fn hash_pair_disperses_single_channels_and_finds_periodic_alpha_only_matches() {
+        // Every single-channel 2-pixel space (A-only, R-only, G-only, B-only) must disperse across
+        // well over half of the 65,536 16-bit buckets (ideal 1 - 1/e ~= 41,426).
         for shift in [0u32, 8, 16, 24] {
             let mut seen = vec![false; 1 << 16];
             let mut distinct = 0usize;
@@ -971,9 +1236,11 @@ mod tests {
             );
         }
 
+        // Small streams allocate compact head tables; large streams scale up to 65,536 buckets.
         assert_eq!(SlidingHashChain::new(64).head.len(), 1 << MIN_HASH_BITS);
         assert_eq!(SlidingHashChain::new(65_536).head.len(), 1 << MAX_HASH_BITS);
 
+        // Periodic constant-RGB, varying-alpha stream with period 64 (beyond direct 2D offsets).
         let period = 64usize;
         let width = 128usize;
         let argb: Vec<u32> = (0..1024usize)

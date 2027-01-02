@@ -228,7 +228,6 @@ pub(crate) fn select_cross_color_multipliers(
     })
 }
 
-#[cfg(test)]
 fn undo_pixel_color(pixel: u32, green_to_red: i8, green_to_blue: i8, red_to_blue: i8) -> u32 {
     let g = argb_green(pixel);
     let g_i8 = g as i8;
@@ -287,7 +286,6 @@ pub(crate) fn apply_cross_color_in_place(
     transform_cross_color_tiles(argb, width, height, size_bits, data, transform_pixel_color);
 }
 
-#[cfg(test)]
 pub(super) fn undo_cross_color_in_place(
     argb: &mut [u32],
     width: usize,
