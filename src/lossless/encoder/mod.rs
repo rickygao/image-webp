@@ -10,6 +10,7 @@ mod huffman;
 mod lz77;
 mod meta_huffman;
 mod optimal_dp;
+mod pixel;
 mod stream_plan;
 mod transforms;
 
@@ -17,12 +18,12 @@ use bit_writer::BitWriter;
 use color_cache::ColorCache;
 use config::EncodeConfig;
 use cost::prefix_encode;
-use lz77::{
-    argb_alpha, argb_blue, argb_green, argb_red, distance_to_plane_code, pack_argb,
-    NUM_GREEN_AND_LENGTH_CODES,
-};
+use lz77::{distance_to_plane_code, NUM_GREEN_AND_LENGTH_CODES};
+use meta_huffman::RasterCursor;
+use pixel::{argb_alpha, argb_blue, argb_green, argb_red, pack_argb};
 use stream_plan::{
-    stream_tokens_with_cache, BestStreamPlan, EmittedToken, EntropyCoding, HuffmanTreeGroup,
+    stream_tokens_with_cache, EmittedToken, EntropyCoding, HuffmanTreeGroup, LeafStreamPlan,
+    MainStreamPlan,
 };
 use transforms::{select_best_transform_plan, write_transforms};
 
@@ -149,20 +150,6 @@ impl Default for EncoderParams {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn encode_image_stream(
-    w: &mut BitWriter<'_>,
-    argb: &[u32],
-    width: usize,
-    height: usize,
-    is_argb_img: bool,
-    max_cache_bits: u8,
-) {
-    debug_assert_eq!(width * height, argb.len());
-    let plan = stream_plan::select_best_stream_plan(argb, width, is_argb_img, max_cache_bits);
-    write_image_stream_plan(w, argb, &plan, width, is_argb_img);
-}
-
 fn write_emitted_token(
     w: &mut BitWriter<'_>,
     group: &HuffmanTreeGroup,
@@ -206,61 +193,80 @@ fn write_emitted_token(
     }
 }
 
-pub(crate) fn write_image_stream_plan(
-    w: &mut BitWriter<'_>,
-    argb: &[u32],
-    plan: &BestStreamPlan,
-    width: usize,
-    is_argb_img: bool,
-) {
-    if plan.cache_bits > 0 {
+fn write_color_cache_header(w: &mut BitWriter<'_>, cache_bits: u8) {
+    if cache_bits > 0 {
         w.write_bit(true);
-        w.write_bits(u64::from(plan.cache_bits), 4);
+        w.write_bits(u64::from(cache_bits), 4);
     } else {
         w.write_bit(false);
     }
+}
+
+fn write_single_tree_body(
+    w: &mut BitWriter<'_>,
+    argb: &[u32],
+    tokens: &lz77::TokenSource,
+    cache_bits: u8,
+    trees: &HuffmanTreeGroup,
+    width: usize,
+) {
+    trees.write_headers(w);
+
+    if cache_bits == 0 && trees.is_uniform_literal() {
+        return;
+    }
+
+    let mut cache = (cache_bits > 0).then(|| ColorCache::new(cache_bits));
+    stream_tokens_with_cache(argb, tokens, cache_bits, width, cache.as_mut(), |tok| {
+        write_emitted_token(w, trees, width, tok);
+    });
+}
+
+/// Writes a single-tree leaf sub-image stream (transform or Meta-Huffman entropy sub-image) and
+/// asserts exact bit-level agreement with `plan.exact_bits`.
+pub(crate) fn write_leaf_stream_plan(
+    w: &mut BitWriter<'_>,
+    argb: &[u32],
+    plan: &LeafStreamPlan,
+    width: usize,
+) {
+    let start_bits = w.bits_written();
+    write_color_cache_header(w, plan.cache_bits);
+    write_single_tree_body(w, argb, &plan.tokens, plan.cache_bits, &plan.trees, width);
+    debug_assert_eq!(w.bits_written() - start_bits, plan.exact_bits.0);
+}
+
+/// Writes the top-level ARGB image stream (`is_argb_img = true`) and asserts exact bit-level
+/// agreement with `plan.exact_bits`.
+pub(crate) fn write_main_stream_plan(
+    w: &mut BitWriter<'_>,
+    argb: &[u32],
+    plan: &MainStreamPlan,
+    width: usize,
+) {
+    let start_bits = w.bits_written();
+    write_color_cache_header(w, plan.cache_bits);
 
     match &plan.coding {
         EntropyCoding::Single(trees) => {
-            if is_argb_img {
-                w.write_bit(false);
-            }
-            trees.write_headers(w);
-
-            if plan.cache_bits == 0 && trees.is_uniform_literal() {
-                return;
-            }
-
-            let mut cache = (plan.cache_bits > 0).then(|| ColorCache::new(plan.cache_bits));
-            stream_tokens_with_cache(
-                argb,
-                &plan.tokens,
-                plan.cache_bits,
-                width,
-                cache.as_mut(),
-                |tok| write_emitted_token(w, trees, width, tok),
-            );
+            w.write_bit(false);
+            write_single_tree_body(w, argb, &plan.tokens, plan.cache_bits, trees, width);
         }
         EntropyCoding::Meta(meta) => {
-            debug_assert!(is_argb_img);
             w.write_bit(true);
-            w.write_bits(u64::from(meta.huffman_bits - 2), 3);
-            write_image_stream_plan(
+            w.write_bits(u64::from(meta.grid.huffman_bits - 2), 3);
+            write_leaf_stream_plan(
                 w,
                 &meta.entropy_image_data,
                 &meta.entropy_image_plan,
-                meta.block_width,
-                false,
+                meta.grid.block_width,
             );
 
             for group in &meta.groups {
                 group.write_headers(w);
             }
 
-            let huffman_bits = meta.huffman_bits;
-            let block_width = meta.block_width;
-            let mut x = 0usize;
-            let mut y = 0usize;
+            let mut cursor = RasterCursor::new(width);
             let mut cache = (plan.cache_bits > 0).then(|| ColorCache::new(plan.cache_bits));
 
             stream_tokens_with_cache(
@@ -270,29 +276,16 @@ pub(crate) fn write_image_stream_plan(
                 width,
                 cache.as_mut(),
                 |tok| {
-                    let tile_idx = (y >> huffman_bits) * block_width + (x >> huffman_bits);
+                    let (x, y) = cursor.coords();
+                    let tile_idx = meta.grid.tile_index(x, y);
                     let group = &meta.groups[usize::from(meta.tile_to_group[tile_idx])];
                     write_emitted_token(w, group, width, tok);
-                    match tok {
-                        EmittedToken::Literal(_) | EmittedToken::CacheIdx(_) => {
-                            x += 1;
-                            if x == width {
-                                x = 0;
-                                y += 1;
-                            }
-                        }
-                        EmittedToken::Copy { len, .. } => {
-                            x += usize::from(len);
-                            if x >= width {
-                                y += x / width;
-                                x %= width;
-                            }
-                        }
-                    }
+                    cursor.advance_token(tok);
                 },
             );
         }
     }
+    debug_assert_eq!(w.bits_written() - start_bits, plan.exact_bits.0);
 }
 
 fn write_vp8l_header(w: &mut BitWriter<'_>, width: u32, height: u32, is_alpha: bool) {
@@ -303,43 +296,146 @@ fn write_vp8l_header(w: &mut BitWriter<'_>, width: u32, height: u32, is_alpha: b
     w.write_bits(0x0, 3);
 }
 
-fn detect_uniform_pixel(data: &[u8], color: ColorType, exact: bool) -> Option<u32> {
-    match color {
-        ColorType::L8 => {
-            let first = *data.first()?;
-            data.iter()
-                .all(|&l| l == first)
-                .then_some(pack_argb(255, first, first, first))
+#[derive(Copy, Clone)]
+enum PixelInput<'a> {
+    Color {
+        data: &'a [u8],
+        color: ColorType,
+    },
+    /// Borrowed alpha plane from interleaved `La8` (`stride = 2`) or `Rgba8` (`stride = 4`),
+    /// encoded identically to standalone `ColorType::L8`.
+    StridedAlpha {
+        data: &'a [u8],
+        stride: usize,
+    },
+}
+
+impl<'a> PixelInput<'a> {
+    const fn bytes_per_pixel(self) -> u64 {
+        match self {
+            Self::Color { color, .. } => match color {
+                ColorType::L8 => 1,
+                ColorType::La8 => 2,
+                ColorType::Rgb8 => 3,
+                ColorType::Rgba8 => 4,
+            },
+            Self::StridedAlpha { stride, .. } => stride as u64,
         }
-        ColorType::La8 => {
-            let first = data.chunks_exact(2).next()?;
-            if !exact && first[1] == 0 {
-                data.chunks_exact(2)
-                    .all(|p| p[1] == 0)
-                    .then_some(pack_argb(0, 0, 0, 0))
-            } else {
-                data.chunks_exact(2)
+    }
+
+    const fn data_len(self) -> usize {
+        match self {
+            Self::Color { data, .. } | Self::StridedAlpha { data, .. } => data.len(),
+        }
+    }
+
+    const fn color_type(self) -> ColorType {
+        match self {
+            Self::Color { color, .. } => color,
+            Self::StridedAlpha { .. } => ColorType::L8,
+        }
+    }
+
+    const fn is_alpha(self) -> bool {
+        matches!(self.color_type(), ColorType::La8 | ColorType::Rgba8)
+    }
+
+    fn detect_uniform(self, exact: bool) -> Option<u32> {
+        match self {
+            Self::Color {
+                data,
+                color: ColorType::L8,
+            } => {
+                let first = *data.first()?;
+                data.iter()
+                    .all(|&l| l == first)
+                    .then_some(pack_argb(255, first, first, first))
+            }
+            Self::StridedAlpha { data, stride } => {
+                let alpha_off = stride - 1;
+                let first = data.chunks_exact(stride).next()?[alpha_off];
+                data.chunks_exact(stride)
+                    .all(|p| p[alpha_off] == first)
+                    .then_some(pack_argb(255, first, first, first))
+            }
+            Self::Color {
+                data,
+                color: ColorType::La8,
+            } => {
+                let first = data.chunks_exact(2).next()?;
+                if !exact && first[1] == 0 {
+                    data.chunks_exact(2)
+                        .all(|p| p[1] == 0)
+                        .then_some(pack_argb(0, 0, 0, 0))
+                } else {
+                    data.chunks_exact(2)
+                        .all(|p| p == first)
+                        .then_some(pack_argb(first[1], first[0], first[0], first[0]))
+                }
+            }
+            Self::Color {
+                data,
+                color: ColorType::Rgb8,
+            } => {
+                let first = data.chunks_exact(3).next()?;
+                data.chunks_exact(3)
                     .all(|p| p == first)
-                    .then_some(pack_argb(first[1], first[0], first[0], first[0]))
+                    .then_some(pack_argb(255, first[0], first[1], first[2]))
+            }
+            Self::Color {
+                data,
+                color: ColorType::Rgba8,
+            } => {
+                let first = data.chunks_exact(4).next()?;
+                if !exact && first[3] == 0 {
+                    data.chunks_exact(4)
+                        .all(|p| p[3] == 0)
+                        .then_some(pack_argb(0, 0, 0, 0))
+                } else {
+                    data.chunks_exact(4)
+                        .all(|p| p == first)
+                        .then_some(pack_argb(first[3], first[0], first[1], first[2]))
+                }
             }
         }
-        ColorType::Rgb8 => {
-            let first = data.chunks_exact(3).next()?;
-            data.chunks_exact(3)
-                .all(|p| p == first)
-                .then_some(pack_argb(255, first[0], first[1], first[2]))
-        }
-        ColorType::Rgba8 => {
-            let first = data.chunks_exact(4).next()?;
-            if !exact && first[3] == 0 {
-                data.chunks_exact(4)
-                    .all(|p| p[3] == 0)
-                    .then_some(pack_argb(0, 0, 0, 0))
-            } else {
-                data.chunks_exact(4)
-                    .all(|p| p == first)
-                    .then_some(pack_argb(first[3], first[0], first[1], first[2]))
+    }
+
+    fn to_argb_vec(self) -> Vec<u32> {
+        match self {
+            Self::Color {
+                data,
+                color: ColorType::L8,
+            } => data.iter().map(|&l| pack_argb(255, l, l, l)).collect(),
+            Self::StridedAlpha { data, stride } => {
+                let alpha_off = stride - 1;
+                data.chunks_exact(stride)
+                    .map(|p| {
+                        let a = p[alpha_off];
+                        pack_argb(255, a, a, a)
+                    })
+                    .collect()
             }
+            Self::Color {
+                data,
+                color: ColorType::La8,
+            } => data
+                .chunks_exact(2)
+                .map(|p| pack_argb(p[1], p[0], p[0], p[0]))
+                .collect(),
+            Self::Color {
+                data,
+                color: ColorType::Rgb8,
+            } => data
+                .chunks_exact(3)
+                .map(|p| pack_argb(255, p[0], p[1], p[2]))
+                .collect(),
+            Self::Color {
+                data,
+                color: ColorType::Rgba8,
+            } => data
+                .chunks_exact(4)
+                .map(|p| pack_argb(p[3], p[0], p[1], p[2]))
+                .collect(),
         }
     }
 }
@@ -358,17 +454,42 @@ pub(crate) fn encode_frame_lossless(
     params: EncoderParams,
     implicit_dimensions: bool,
 ) -> Result<(), EncodingError> {
-    encode_frame_lossless_with_config(
+    encode_pixel_input_with_config(
         out,
-        data,
+        PixelInput::Color { data, color },
         width,
         height,
-        color,
         EncodeConfig::from_params(params),
         implicit_dimensions,
     )
 }
 
+/// Encodes the interleaved alpha channel of `La8` or `Rgba8` directly into a VP8L ALPH payload
+/// (`implicit_dimensions = true`) without allocating an intermediate planar alpha buffer.
+pub(crate) fn encode_alpha_plane_lossless(
+    out: &mut Vec<u8>,
+    data: &[u8],
+    color: ColorType,
+    width: u32,
+    height: u32,
+    params: EncoderParams,
+) -> Result<(), EncodingError> {
+    let stride = match color {
+        ColorType::La8 => 2,
+        ColorType::Rgba8 => 4,
+        _ => unreachable!(),
+    };
+    encode_pixel_input_with_config(
+        out,
+        PixelInput::StridedAlpha { data, stride },
+        width,
+        height,
+        EncodeConfig::from_params(params),
+        true,
+    )
+}
+
+#[cfg(test)]
 pub(crate) fn encode_frame_lossless_with_config(
     out: &mut Vec<u8>,
     data: &[u8],
@@ -378,16 +499,27 @@ pub(crate) fn encode_frame_lossless_with_config(
     config: EncodeConfig,
     implicit_dimensions: bool,
 ) -> Result<(), EncodingError> {
-    let (is_alpha, bytes_per_pixel) = match color {
-        ColorType::L8 => (false, 1),
-        ColorType::La8 => (true, 2),
-        ColorType::Rgb8 => (false, 3),
-        ColorType::Rgba8 => (true, 4),
-    };
+    encode_pixel_input_with_config(
+        out,
+        PixelInput::Color { data, color },
+        width,
+        height,
+        config,
+        implicit_dimensions,
+    )
+}
 
+fn encode_pixel_input_with_config(
+    out: &mut Vec<u8>,
+    input: PixelInput<'_>,
+    width: u32,
+    height: u32,
+    config: EncodeConfig,
+    implicit_dimensions: bool,
+) -> Result<(), EncodingError> {
     assert_eq!(
-        (u64::from(width) * u64::from(height)).saturating_mul(bytes_per_pixel),
-        data.len() as u64
+        (u64::from(width) * u64::from(height)).saturating_mul(input.bytes_per_pixel()),
+        input.data_len() as u64
     );
 
     if width == 0 || width > 16384 || height == 0 || height > 16384 {
@@ -395,10 +527,12 @@ pub(crate) fn encode_frame_lossless_with_config(
     }
 
     let header_bytes = if implicit_dimensions { 0 } else { 5 };
+    let is_alpha = input.is_alpha();
 
-    if let Some(uniform_argb) = detect_uniform_pixel(data, color, config.exact) {
-        let uniform_plan = BestStreamPlan::uniform(uniform_argb, true);
-        let total_bytes = header_bytes + (1 + uniform_plan.exact_stream_bits).div_ceil(8) as usize;
+    if let Some(uniform_argb) = input.detect_uniform(config.exact) {
+        let uniform_plan = MainStreamPlan::uniform(uniform_argb);
+        let body_bits = 1 + uniform_plan.exact_bits.0;
+        let total_bytes = header_bytes + body_bits.div_ceil(8) as usize;
         let final_len = out.len() + total_bytes;
         // Reserve one extra byte for RIFF even-length padding when the chunk length is odd.
         out.reserve_exact(total_bytes + (final_len & 1));
@@ -406,39 +540,34 @@ pub(crate) fn encode_frame_lossless_with_config(
         if !implicit_dimensions {
             write_vp8l_header(&mut w, width, height, is_alpha);
         }
+        let body_start = w.bits_written();
         write_transforms(&mut w, &[]);
-        write_image_stream_plan(&mut w, &[], &uniform_plan, width as usize, true);
+        write_main_stream_plan(&mut w, &[], &uniform_plan, width as usize);
+        debug_assert_eq!(w.bits_written() - body_start, body_bits);
         w.finish();
         debug_assert_eq!(out.len(), final_len);
         return Ok(());
     }
 
-    let pixels: Vec<u32> = match color {
-        ColorType::L8 => data.iter().map(|&l| pack_argb(255, l, l, l)).collect(),
-        ColorType::La8 => data
-            .chunks_exact(2)
-            .map(|p| pack_argb(p[1], p[0], p[0], p[0]))
-            .collect(),
-        ColorType::Rgb8 => data
-            .chunks_exact(3)
-            .map(|p| pack_argb(255, p[0], p[1], p[2]))
-            .collect(),
-        ColorType::Rgba8 => data
-            .chunks_exact(4)
-            .map(|p| pack_argb(p[3], p[0], p[1], p[2]))
-            .collect(),
-    };
-
-    let plan = select_best_transform_plan(pixels, width as usize, height as usize, color, config);
-    let total_bytes = header_bytes + plan.total_bits.div_ceil(8) as usize;
+    let pixels = input.to_argb_vec();
+    let plan = select_best_transform_plan(
+        pixels,
+        width as usize,
+        height as usize,
+        input.color_type(),
+        config,
+    );
+    let total_bytes = header_bytes + plan.total_bits.0.div_ceil(8) as usize;
     let final_len = out.len() + total_bytes;
     out.reserve_exact(total_bytes + (final_len & 1));
     let mut w = BitWriter::new(out, total_bytes);
     if !implicit_dimensions {
         write_vp8l_header(&mut w, width, height, is_alpha);
     }
+    let body_start = w.bits_written();
     write_transforms(&mut w, &plan.transforms);
-    write_image_stream_plan(&mut w, &plan.pixels, &plan.main_plan, plan.width, true);
+    write_main_stream_plan(&mut w, &plan.pixels, &plan.main_plan, plan.width);
+    debug_assert_eq!(w.bits_written() - body_start, plan.total_bits.0);
     w.finish();
     debug_assert_eq!(out.len(), final_len);
     Ok(())
@@ -453,7 +582,9 @@ mod tests {
         find_box_lz77_refs_into, find_lz77_refs_into, find_rle_refs_into, BackwardRefs, RefToken,
         SlidingHashChain, TokenSource, MAX_SPECULATIVE_TOKENS, STANDARD_MAX_CHAIN,
     };
-    use super::stream_plan::{select_best_stream_plan, HistogramSet};
+    use super::stream_plan::{
+        select_best_stream_plan, select_subimage_stream_plan, HistogramSet, SerializedBits,
+    };
     use super::*;
 
     fn wrap_vp8l_in_riff(vp8l: &[u8]) -> Vec<u8> {
@@ -504,8 +635,7 @@ mod tests {
         refs: BackwardRefs,
         cache_bits: u8,
         width: usize,
-        is_argb_img: bool,
-    ) -> BestStreamPlan {
+    ) -> MainStreamPlan {
         let tokens = TokenSource::Explicit(refs);
         let mut hist = HistogramSet::new(cache_bits);
         let mut cache = (cache_bits > 0).then(|| ColorCache::new(cache_bits));
@@ -513,12 +643,12 @@ mod tests {
             hist.add_emitted(tok, width);
         });
         let (trees, exact_bits) = hist.build_trees_with_exact_cost(cache_bits);
-        BestStreamPlan {
+        MainStreamPlan {
             tokens,
             cache_bits,
             coding: EntropyCoding::Single(Box::new(trees)),
             box_preferred: false,
-            exact_stream_bits: exact_bits + 1 + u64::from(is_argb_img),
+            exact_bits: SerializedBits(exact_bits + 2),
         }
     }
 
@@ -526,13 +656,13 @@ mod tests {
         argb: &[u32],
         width: u32,
         height: u32,
-        plan: &BestStreamPlan,
+        plan: &MainStreamPlan,
     ) -> Vec<u8> {
         let mut vp8l = Vec::new();
         let mut w = BitWriter::new(&mut vp8l, 0);
         write_vp8l_header(&mut w, width, height, true);
         w.write_bit(false); // no transforms
-        write_image_stream_plan(&mut w, argb, plan, width as usize, true);
+        write_main_stream_plan(&mut w, argb, plan, width as usize);
         w.finish();
         wrap_vp8l_in_riff(&vp8l)
     }
@@ -600,7 +730,7 @@ mod tests {
             );
             assert_eq!(first_token, Some(EmittedToken::Literal(0x0000_0000)));
 
-            let plan = build_plan_from_refs(&argb, base_refs.clone(), cache_bits, width, true);
+            let plan = build_plan_from_refs(&argb, base_refs.clone(), cache_bits, width);
             let webp = build_raw_vp8l_from_plan(&argb, width as u32, height as u32, &plan);
             assert_dual_decode_rgba(&webp, width as u32, height as u32, &argb);
         }
@@ -634,7 +764,7 @@ mod tests {
 
         for refs in [&rle, &lz77, &box_refs] {
             for cache_bits in [0u8, 6u8] {
-                let plan = build_plan_from_refs(&argb, refs.clone(), cache_bits, width, true);
+                let plan = build_plan_from_refs(&argb, refs.clone(), cache_bits, width);
                 let webp = build_raw_vp8l_from_plan(&argb, width as u32, height as u32, &plan);
                 assert_dual_decode_rgba(&webp, width as u32, height as u32, &argb);
             }
@@ -646,7 +776,7 @@ mod tests {
         let width = 64u32;
         let height = 64u32;
         let argb = vec![pack_argb(200, 17, 42, 99); (width * height) as usize];
-        let plan = select_best_stream_plan(&argb, width as usize, true, MAX_COLOR_CACHE_BITS);
+        let plan = select_best_stream_plan(&argb, width as usize, MAX_COLOR_CACHE_BITS);
         assert_eq!(plan.cache_bits, 0);
         assert_eq!(plan.tokens, TokenSource::Uniform);
         let webp = build_raw_vp8l_from_plan(&argb, width, height, &plan);
@@ -655,34 +785,70 @@ mod tests {
 
     #[test]
     fn uniform_ingress_fast_path_covers_all_color_types_and_exact_false() {
-        // Uniform single-color frames across all 4 ColorTypes + exact=false noisy transparent frame.
+        // Uniform single-color frames across all 4 ColorTypes + StridedAlpha + exact=false noisy transparent frame.
         assert_eq!(
-            detect_uniform_pixel(&[42; 16], ColorType::L8, true),
+            PixelInput::Color {
+                data: &[42; 16],
+                color: ColorType::L8,
+            }
+            .detect_uniform(true),
             Some(pack_argb(255, 42, 42, 42))
         );
         assert_eq!(
-            detect_uniform_pixel(&[7, 128].repeat(16), ColorType::La8, true),
+            PixelInput::StridedAlpha {
+                data: &[1, 99, 2, 99, 3, 99],
+                stride: 2,
+            }
+            .detect_uniform(true),
+            Some(pack_argb(255, 99, 99, 99))
+        );
+        assert_eq!(
+            PixelInput::Color {
+                data: &[7, 128].repeat(16),
+                color: ColorType::La8,
+            }
+            .detect_uniform(true),
             Some(pack_argb(128, 7, 7, 7))
         );
         assert_eq!(
-            detect_uniform_pixel(&[1, 0, 99, 0, 200, 0], ColorType::La8, true),
+            PixelInput::Color {
+                data: &[1, 0, 99, 0, 200, 0],
+                color: ColorType::La8,
+            }
+            .detect_uniform(true),
             None
         );
         assert_eq!(
-            detect_uniform_pixel(&[1, 0, 99, 0, 200, 0], ColorType::La8, false),
+            PixelInput::Color {
+                data: &[1, 0, 99, 0, 200, 0],
+                color: ColorType::La8,
+            }
+            .detect_uniform(false),
             Some(pack_argb(0, 0, 0, 0))
         );
         assert_eq!(
-            detect_uniform_pixel(&[10, 20, 30].repeat(16), ColorType::Rgb8, true),
+            PixelInput::Color {
+                data: &[10, 20, 30].repeat(16),
+                color: ColorType::Rgb8,
+            }
+            .detect_uniform(true),
             Some(pack_argb(255, 10, 20, 30))
         );
         let noisy_transparent = [10u8, 20, 30, 0, 99, 88, 77, 0, 255, 1, 2, 0];
         assert_eq!(
-            detect_uniform_pixel(&noisy_transparent, ColorType::Rgba8, true),
+            PixelInput::Color {
+                data: &noisy_transparent,
+                color: ColorType::Rgba8,
+            }
+            .detect_uniform(true),
             None
         );
         assert_eq!(
-            detect_uniform_pixel(&noisy_transparent, ColorType::Rgba8, false),
+            PixelInput::Color {
+                data: &noisy_transparent,
+                color: ColorType::Rgba8,
+            }
+            .detect_uniform(false),
             Some(pack_argb(0, 0, 0, 0))
         );
 
@@ -719,17 +885,16 @@ mod tests {
         let refs = BackwardRefs {
             tokens: vec![RefToken::Literals(width * height)],
         };
-        let plan = build_plan_from_refs(&argb, refs, 1, width as usize, true);
+        let plan = build_plan_from_refs(&argb, refs, 1, width as usize);
         let webp = build_raw_vp8l_from_plan(&argb, width, height, &plan);
         assert_dual_decode_rgba(&webp, width, height, &argb);
     }
 
     #[test]
     fn dual_decoder_subimage_stream_via_predictor_transform() {
-        // Verify `encode_image_stream(..., is_argb_img = false, ...)` emits real 2D distance-mapped
-        // backward copies (`plane_code <= 120`, matching both `libwebp` and `image-webp` decoders)
-        // on a repeating 8x8 predictor sub-image and that asymmetric residuals decode bit-for-bit
-        // to the exact independent ground truth in BOTH image-webp and libwebp.
+        // Verify `LeafStreamPlan` sub-images emit real 2D distance-mapped backward copies
+        // (`plane_code <= 120`, matching both `libwebp` and `image-webp` decoders) on a repeating
+        // 8x8 predictor sub-image and decode bit-for-bit identically in both decoders.
         let width = 32usize;
         let height = 32usize;
         let size_bits = 2u8; // 4x4 blocks -> 8x8 predictor sub-image (64 pixels)
@@ -748,7 +913,8 @@ mod tests {
             .collect();
 
         // Confirm the sub-image plan emits a real 2D-mapped copy (`plane_code <= 120`).
-        let pred_plan = select_best_stream_plan(&pred_argb, pred_w, false, 4);
+        let pred_plan =
+            select_subimage_stream_plan(&pred_argb, pred_w, 4, EncodeConfig::balanced());
         let mut pred_has_2d_copy = false;
         pred_plan.tokens.for_each_token(&pred_argb, |t| {
             if let RefToken::Copy { dist, .. } = t {
@@ -815,12 +981,13 @@ mod tests {
         w.write_bit(true);
         w.write_bits(0, 2);
         w.write_bits(u64::from(size_bits - 2), 3);
-        write_image_stream_plan(&mut w, &pred_argb, &pred_plan, pred_w, false);
+        write_leaf_stream_plan(&mut w, &pred_argb, &pred_plan, pred_w);
 
         // End of transforms
         w.write_bit(false);
         // Main ARGB image stream
-        encode_image_stream(&mut w, &residuals, width, height, true, 4);
+        let main_plan = select_best_stream_plan(&residuals, width, 4);
+        write_main_stream_plan(&mut w, &residuals, &main_plan, width);
         w.finish();
         let webp = wrap_vp8l_in_riff(&vp8l);
         assert_dual_decode_rgba(&webp, width as u32, height as u32, &expected_argb);

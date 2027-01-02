@@ -1,10 +1,12 @@
 //! RFC 9649 VP8L tiled 14-mode Predictor transform.
 
 use crate::lossless::encoder::cost::{slog2_table, x_log2_x_u64, SLOG2_TABLE_SIZE};
-use crate::lossless::encoder::lz77::{argb_alpha, argb_blue, argb_green, argb_red, pack_argb};
+use crate::lossless::encoder::pixel::{
+    add_pixels, argb_alpha, argb_blue, argb_green, argb_red, avg2_pixels, pack_argb, sub_pixels,
+};
 use crate::lossless::encoder::ImageView;
 
-use super::{sub_pixels, subsample_size, ChannelHistograms, TileRect, WorkingChannels};
+use super::{subsample_size, ChannelHistograms, TileRect, WorkingChannels};
 
 #[cfg(test)]
 pub(crate) const NUM_PREDICTOR_MODES: u8 = 14;
@@ -29,10 +31,6 @@ pub(crate) fn choose_predictor_size_bits(width: usize, height: usize) -> u8 {
     } else {
         5
     }
-}
-
-pub(crate) const fn avg2_pixels(a: u32, b: u32) -> u32 {
-    (a & b) + (((a ^ b) & 0xfefe_fefe) >> 1)
 }
 
 fn select_pixel(l: u32, t: u32, tl: u32) -> u32 {
@@ -531,12 +529,6 @@ pub(crate) fn apply_fixed_avg2_predictor_in_place(
     (SIZE_BITS, block_width, modes)
 }
 
-const fn add_pixels(a: u32, b: u32) -> u32 {
-    let rb = ((a & 0x00ff_00ff) + (b & 0x00ff_00ff)) & 0x00ff_00ff;
-    let ag = (((a >> 8) & 0x00ff_00ff) + ((b >> 8) & 0x00ff_00ff)) & 0x00ff_00ff;
-    rb | (ag << 8)
-}
-
 pub(crate) fn undo_predictor_in_place(
     argb: &mut [u32],
     width: usize,
@@ -816,12 +808,30 @@ fn score_tile_mode_smoothed<const MODE: u8>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lossless::decoder::reverse_transform::apply_predictor_transform as decode_predictor;
+    use crate::lossless::encoder::config::EncodeConfig;
+    use crate::lossless::encoder::transforms::{
+        tests::decode_single_transform_dual, AppliedTransform, CompiledSubImage,
+    };
 
     fn argb_to_rgba(argb: &[u32]) -> Vec<u8> {
         argb.iter()
             .flat_map(|&p| [argb_red(p), argb_green(p), argb_blue(p), argb_alpha(p)])
             .collect()
+    }
+
+    fn decode_predictor_dual(
+        residuals: &[u32],
+        width: usize,
+        height: usize,
+        size_bits: u8,
+        modes: &[u32],
+    ) -> Vec<u8> {
+        let bw = subsample_size(width, size_bits);
+        let transform = AppliedTransform::Predictor {
+            size_bits,
+            subimage: CompiledSubImage::compile(modes.to_vec(), bw, 0, EncodeConfig::fastest()),
+        };
+        decode_single_transform_dual(transform, residuals, width, width, height)
     }
 
     #[test]
@@ -885,7 +895,7 @@ mod tests {
             let bw = subsample_size(width, size_bits);
             let bh = subsample_size(height, size_bits);
             for mode in 0..NUM_PREDICTOR_MODES {
-                let modes = vec![pack_argb(0, 0, mode, 0); bw * bh];
+                let modes = vec![pack_argb(255, 0, mode, 0); bw * bh];
                 let mut ref_out = vec![0u32; orig.len()];
                 ref_out[0] = sub_pixels(orig[0], 0xff00_0000);
                 for x in 1..width {
@@ -916,16 +926,8 @@ mod tests {
                     "in-place mismatch for mode {mode} on {width}x{height}"
                 );
 
-                // Also verify against the production decoder for every individual mode 0..=13.
-                let mut decoded = argb_to_rgba(&in_place);
-                decode_predictor(
-                    &mut decoded,
-                    width as u16,
-                    height as u16,
-                    size_bits,
-                    &argb_to_rgba(&modes),
-                )
-                .unwrap();
+                // Also verify against both image-webp and libwebp for every individual mode 0..=13.
+                let decoded = decode_predictor_dual(&in_place, width, height, size_bits, &modes);
                 assert_eq!(
                     decoded, expected_rgba,
                     "decoder roundtrip mismatch for mode {mode} on {width}x{height}"
@@ -955,31 +957,15 @@ mod tests {
                 "retained residual_hists mismatch on {width}x{height}"
             );
 
-            let mut decoded = argb_to_rgba(&work);
-            decode_predictor(
-                &mut decoded,
-                width as u16,
-                height as u16,
-                plan.size_bits,
-                &argb_to_rgba(&plan.modes),
-            )
-            .unwrap();
+            let decoded = decode_predictor_dual(&work, width, height, plan.size_bits, &plan.modes);
             assert_eq!(decoded, expected_rgba);
 
-            // 3. Test O(N) FixedAvg2 predictor roundtrip against production decoder.
+            // 3. Test O(N) FixedAvg2 predictor roundtrip against both decoders.
             let mut fixed_work = orig.clone();
             let (f_bits, _, f_modes) =
                 apply_fixed_avg2_predictor_in_place(&mut fixed_work, width, height);
             assert!(f_modes.iter().all(|&m| m == pack_argb(255, 0, 7, 0)));
-            let mut fixed_dec = argb_to_rgba(&fixed_work);
-            decode_predictor(
-                &mut fixed_dec,
-                width as u16,
-                height as u16,
-                f_bits,
-                &argb_to_rgba(&f_modes),
-            )
-            .unwrap();
+            let fixed_dec = decode_predictor_dual(&fixed_work, width, height, f_bits, &f_modes);
             assert_eq!(fixed_dec, expected_rgba);
         }
     }

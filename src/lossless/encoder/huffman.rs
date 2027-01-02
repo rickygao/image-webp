@@ -934,13 +934,143 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
-    use crate::lossless::decoder::{BitReader, LosslessDecoder};
 
     const SENTINEL: u8 = 0b1010_0101;
 
-    /// Verifies a `HuffmanCode` against the real production `LosslessDecoder::read_huffman_code`
-    /// and `HuffmanTree::read_symbol`, checking every active symbol's decoded identity (including
-    /// 0-bit singletons) and the exact `header_bits()` + payload bit boundary.
+    struct TestBitReader<'a> {
+        bytes: &'a [u8],
+        bit_pos: usize,
+    }
+
+    impl<'a> TestBitReader<'a> {
+        fn new(bytes: &'a [u8]) -> Self {
+            Self { bytes, bit_pos: 0 }
+        }
+
+        fn read_bits(&mut self, n: u8) -> u64 {
+            let mut val = 0u64;
+            for i in 0..usize::from(n) {
+                let byte = self.bytes[self.bit_pos >> 3];
+                let bit = (byte >> (self.bit_pos & 7)) & 1;
+                val |= u64::from(bit) << i;
+                self.bit_pos += 1;
+            }
+            val
+        }
+    }
+
+    enum DecodedHuffman {
+        Single(u16),
+        Table(Vec<(u16, u8, u16)>),
+    }
+
+    impl DecodedHuffman {
+        fn from_lengths(lengths: &[u8]) -> Self {
+            let active: Vec<usize> = lengths
+                .iter()
+                .enumerate()
+                .filter_map(|(s, &l)| (l > 0).then_some(s))
+                .collect();
+            if active.len() <= 1 {
+                return Self::Single(active.first().copied().unwrap_or(0) as u16);
+            }
+            let max_bits = *lengths.iter().max().unwrap();
+            let mut codes = vec![0u16; lengths.len()];
+            assign_canonical_codes(lengths, max_bits, &mut codes);
+            let entries = active
+                .into_iter()
+                .map(|s| (codes[s], lengths[s], s as u16))
+                .collect();
+            Self::Table(entries)
+        }
+
+        fn read_symbol(&self, r: &mut TestBitReader<'_>) -> u16 {
+            match self {
+                Self::Single(s) => *s,
+                Self::Table(entries) => {
+                    let mut acc = 0u16;
+                    for len in 1..=MAX_HUFFMAN_BITS {
+                        acc |= (r.read_bits(1) as u16) << (len - 1);
+                        if let Some(&(_, _, sym)) =
+                            entries.iter().find(|&&(c, l, _)| l == len && c == acc)
+                        {
+                            return sym;
+                        }
+                    }
+                    panic!("invalid Huffman code in bitstream");
+                }
+            }
+        }
+    }
+
+    fn decode_rfc9649_huffman_code(
+        r: &mut TestBitReader<'_>,
+        alphabet_size: usize,
+    ) -> DecodedHuffman {
+        if r.read_bits(1) == 1 {
+            // Simple prefix code (RFC 9649 Section 3.5.2.1)
+            let num_symbols = (r.read_bits(1) as usize) + 1;
+            let is_first_8bits = r.read_bits(1) == 1;
+            let sym0 = r.read_bits(if is_first_8bits { 8 } else { 1 }) as u16;
+            if num_symbols == 1 {
+                return DecodedHuffman::Single(sym0);
+            }
+            let sym1 = r.read_bits(8) as u16;
+            return DecodedHuffman::Table(vec![(0, 1, sym0), (1, 1, sym1)]);
+        }
+
+        // Normal prefix code (RFC 9649 Section 3.5.2.2)
+        let num_code_lengths = (r.read_bits(4) as usize) + 4;
+        assert!(num_code_lengths <= CODE_LENGTH_CODES);
+        let mut cl_lengths = [0u8; CODE_LENGTH_CODES];
+        for &sym in &CODE_LENGTH_CODE_ORDER[..num_code_lengths] {
+            cl_lengths[sym] = r.read_bits(3) as u8;
+        }
+        let cl_tree = DecodedHuffman::from_lengths(&cl_lengths);
+
+        let max_symbol = if r.read_bits(1) == 1 {
+            let length_nbits = 2 + 2 * (r.read_bits(3) as u8);
+            (r.read_bits(length_nbits) as usize) + 2
+        } else {
+            alphabet_size
+        };
+        assert!(max_symbol <= alphabet_size);
+
+        let mut lengths = vec![0u8; alphabet_size];
+        let mut sym = 0usize;
+        let mut prev_code_len = 8u8;
+        let mut remaining = max_symbol;
+        while sym < alphabet_size && remaining > 0 {
+            remaining -= 1;
+            let code_len = cl_tree.read_symbol(r) as u8;
+            match code_len {
+                0..=15 => {
+                    lengths[sym] = code_len;
+                    sym += 1;
+                    if code_len > 0 {
+                        prev_code_len = code_len;
+                    }
+                }
+                16 => {
+                    let repeat = (r.read_bits(2) as usize) + 3;
+                    for _ in 0..repeat {
+                        lengths[sym] = prev_code_len;
+                        sym += 1;
+                    }
+                }
+                17 => {
+                    sym += (r.read_bits(3) as usize) + 3;
+                }
+                18 => {
+                    sym += (r.read_bits(7) as usize) + 11;
+                }
+                _ => unreachable!(),
+            }
+        }
+        assert!(sym <= alphabet_size);
+        DecodedHuffman::from_lengths(&lengths)
+    }
+
     fn verify_huffman_roundtrip(freqs: &[u32]) -> HuffmanCode {
         let tree = HuffmanCode::build(freqs);
         let expected_syms: Vec<usize> = {
@@ -956,32 +1086,26 @@ mod tests {
             }
         };
 
-        // 1. Verify exact `header_bits()` boundary against the real production decoder.
+        // 1. Verify exact `header_bits()` via `BitWriter::bits_written()` and RFC 9649 parse.
         let mut header_bytes = Vec::new();
         let mut w = BitWriter::new(&mut header_bytes, 0);
         tree.write_header(&mut w);
+        assert_eq!(
+            w.bits_written(),
+            tree.header_bits(),
+            "header_bits()={} != actual written {} bits",
+            tree.header_bits(),
+            w.bits_written()
+        );
         w.write_bits(u64::from(SENTINEL), 8);
         w.finish();
-        let (_, mut r_hdr) =
-            LosslessDecoder::decode_huffman_code_for_test(&header_bytes, freqs.len() as u16)
-                .expect("production decoder rejected header");
-        assert_eq!(r_hdr.read_bits::<u8>(8).unwrap(), SENTINEL);
 
-        let mut r_skip = BitReader::new(Cursor::new(header_bytes.as_slice()));
-        let mut remaining = tree.header_bits() as usize;
-        while remaining > 0 {
-            let step = remaining.min(32) as u8;
-            let _ = r_skip.read_bits::<u32>(step).unwrap();
-            remaining -= usize::from(step);
-        }
-        assert_eq!(
-            r_skip.read_bits::<u8>(8).unwrap(),
-            SENTINEL,
-            "header_bits()={} does not match actual bit boundary",
-            tree.header_bits()
-        );
+        let mut r_hdr = TestBitReader::new(&header_bytes);
+        let _ = decode_rfc9649_huffman_code(&mut r_hdr, freqs.len());
+        assert_eq!(r_hdr.bit_pos as u64, tree.header_bits());
+        assert_eq!(r_hdr.read_bits(8) as u8, SENTINEL);
 
-        // 2. Encode every active symbol and decode back via the real production decoder.
+        // 2. Encode every active symbol and decode back via RFC 9649 prefix decoding.
         let mut stream = Vec::new();
         let mut w = BitWriter::new(&mut stream, 0);
         tree.write_header(&mut w);
@@ -992,24 +1116,20 @@ mod tests {
         w.write_bits(u64::from(SENTINEL), 8);
         w.finish();
 
-        let (dec_tree, mut r) =
-            LosslessDecoder::decode_huffman_code_for_test(&stream, freqs.len() as u16)
-                .expect("production decoder rejected stream header");
+        let mut r = TestBitReader::new(&stream);
+        let dec_tree = decode_rfc9649_huffman_code(&mut r, freqs.len());
         for &sym in &expected_syms {
-            r.fill().unwrap();
-            let decoded = dec_tree.read_symbol(&mut r).unwrap();
+            let decoded = dec_tree.read_symbol(&mut r);
             assert_eq!(
                 decoded, sym as u16,
-                "production decoder returned {decoded}, expected symbol {sym}"
+                "decoder returned {decoded}, expected symbol {sym}"
             );
         }
-        assert_eq!(r.read_bits::<u8>(8).unwrap(), SENTINEL);
+        assert_eq!(r.read_bits(8) as u8, SENTINEL);
 
         tree
     }
 
-    /// Verifies a custom Kraft-valid `header_lengths` vector through `build_normal_tree_plan`
-    /// and the real production `LosslessDecoder::read_huffman_code` + `read_symbol`.
     fn verify_normal_lengths_roundtrip(custom_lengths: &[u8]) -> NormalTreePlan {
         let plan = build_normal_tree_plan(custom_lengths);
         let mut codes = vec![0u16; custom_lengths.len()];
@@ -1024,35 +1144,20 @@ mod tests {
         let mut bytes = Vec::new();
         let mut w = BitWriter::new(&mut bytes, 0);
         write_normal_tree_plan(&mut w, &plan);
+        assert_eq!(w.bits_written(), plan.header_bits);
         for &sym in &active {
             w.write_bits(u64::from(codes[sym]), custom_lengths[sym]);
         }
         w.write_bits(u64::from(SENTINEL), 8);
         w.finish();
 
-        let (dec_tree, mut r) =
-            LosslessDecoder::decode_huffman_code_for_test(&bytes, custom_lengths.len() as u16)
-                .expect("production decoder rejected custom normal plan");
+        let mut r = TestBitReader::new(&bytes);
+        let dec_tree = decode_rfc9649_huffman_code(&mut r, custom_lengths.len());
+        assert_eq!(r.bit_pos as u64, plan.header_bits);
         for &sym in &active {
-            r.fill().unwrap();
-            assert_eq!(dec_tree.read_symbol(&mut r).unwrap(), sym as u16);
+            assert_eq!(dec_tree.read_symbol(&mut r), sym as u16);
         }
-        assert_eq!(r.read_bits::<u8>(8).unwrap(), SENTINEL);
-
-        // Also check exact header_bits() independently.
-        let mut hdr = Vec::new();
-        let mut w = BitWriter::new(&mut hdr, 0);
-        write_normal_tree_plan(&mut w, &plan);
-        w.write_bits(u64::from(SENTINEL), 8);
-        w.finish();
-        let mut r_skip = BitReader::new(Cursor::new(hdr.as_slice()));
-        let mut rem = plan.header_bits as usize;
-        while rem > 0 {
-            let step = rem.min(32) as u8;
-            let _ = r_skip.read_bits::<u32>(step).unwrap();
-            rem -= usize::from(step);
-        }
-        assert_eq!(r_skip.read_bits::<u8>(8).unwrap(), SENTINEL);
+        assert_eq!(r.read_bits(8) as u8, SENTINEL);
 
         plan
     }

@@ -2,6 +2,7 @@
 
 pub(crate) struct BitWriter<'a> {
     out: &'a mut Vec<u8>,
+    start_len: usize,
     buffer: u64,
     nbits: u8,
 }
@@ -9,11 +10,17 @@ pub(crate) struct BitWriter<'a> {
 impl<'a> BitWriter<'a> {
     pub(crate) fn new(out: &'a mut Vec<u8>, additional_bytes: usize) -> Self {
         out.reserve_exact(additional_bytes);
+        let start_len = out.len();
         Self {
             out,
+            start_len,
             buffer: 0,
             nbits: 0,
         }
+    }
+
+    pub(crate) fn bits_written(&self) -> u64 {
+        ((self.out.len() - self.start_len) as u64) * 8 + u64::from(self.nbits)
     }
 
     pub(crate) fn write_bit(&mut self, bit: bool) {
@@ -47,10 +54,29 @@ impl<'a> BitWriter<'a> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
-
     use super::BitWriter;
-    use crate::lossless::decoder::BitReader;
+
+    struct TestBitReader<'a> {
+        bytes: &'a [u8],
+        bit_pos: usize,
+    }
+
+    impl<'a> TestBitReader<'a> {
+        fn new(bytes: &'a [u8]) -> Self {
+            Self { bytes, bit_pos: 0 }
+        }
+
+        fn read_bits(&mut self, n: u8) -> u64 {
+            let mut val = 0u64;
+            for i in 0..usize::from(n) {
+                let byte = self.bytes[self.bit_pos >> 3];
+                let bit = (byte >> (self.bit_pos & 7)) & 1;
+                val |= u64::from(bit) << i;
+                self.bit_pos += 1;
+            }
+            val
+        }
+    }
 
     #[test]
     fn roundtrip_varied_bit_widths() {
@@ -70,19 +96,21 @@ mod tests {
 
         let mut bytes = Vec::new();
         let mut w = BitWriter::new(&mut bytes, 14);
+        let mut expected_bits = 0u64;
         for &(val, nbits) in cases {
             w.write_bits(val, nbits);
+            expected_bits += u64::from(nbits);
+            assert_eq!(w.bits_written(), expected_bits);
         }
         w.finish();
         assert_eq!(bytes.len(), 14);
 
-        let mut r = BitReader::new(Cursor::new(bytes));
+        let mut r = TestBitReader::new(&bytes);
         for &(expected, nbits) in cases {
             if nbits == 0 {
                 continue;
             }
-            let got = r.read_bits::<u32>(nbits).unwrap();
-            assert_eq!(u64::from(got), expected, "mismatch at nbits={nbits}");
+            assert_eq!(r.read_bits(nbits), expected, "mismatch at nbits={nbits}");
         }
     }
 
@@ -93,19 +121,16 @@ mod tests {
         w.write_bits(0x0123_4567_89ab_cdef, 64);
         w.write_bits(0b101, 3);
         w.write_bits(0xfedc_ba98_7654_3210, 64);
-        w.write_bits(0b1111_1, 5);
+        w.write_bits(0b1_1111, 5);
+        assert_eq!(w.bits_written(), 136);
         w.finish();
 
         assert_eq!(bytes.len(), 17);
-        let mut r = BitReader::new(Cursor::new(bytes));
-        let lo1 = u64::from(r.read_bits::<u32>(32).unwrap());
-        let hi1 = u64::from(r.read_bits::<u32>(32).unwrap());
-        assert_eq!(lo1 | (hi1 << 32), 0x0123_4567_89ab_cdef);
-        assert_eq!(r.read_bits::<u8>(3).unwrap(), 0b101);
-        let lo2 = u64::from(r.read_bits::<u32>(32).unwrap());
-        let hi2 = u64::from(r.read_bits::<u32>(32).unwrap());
-        assert_eq!(lo2 | (hi2 << 32), 0xfedc_ba98_7654_3210);
-        assert_eq!(r.read_bits::<u8>(5).unwrap(), 0b1111_1);
+        let mut r = TestBitReader::new(&bytes);
+        assert_eq!(r.read_bits(64), 0x0123_4567_89ab_cdef);
+        assert_eq!(r.read_bits(3), 0b101);
+        assert_eq!(r.read_bits(64), 0xfedc_ba98_7654_3210);
+        assert_eq!(r.read_bits(5), 0b1_1111);
     }
 
     #[test]
@@ -113,6 +138,7 @@ mod tests {
         let mut bytes = Vec::new();
         let mut w = BitWriter::new(&mut bytes, 0);
         w.write_bits(0b101, 3);
+        assert_eq!(w.bits_written(), 3);
         w.finish();
         assert_eq!(bytes, vec![0b0000_0101]);
     }
@@ -125,15 +151,12 @@ mod tests {
         let v2 = 0xa5a5_5a5a_f0f0_0f0fu64;
         w.write_bits(v1, 63);
         w.write_bits(v2, 64);
+        assert_eq!(w.bits_written(), 127);
         w.finish();
 
         assert_eq!(bytes.len(), 16);
-        let mut r = BitReader::new(Cursor::new(bytes));
-        let a = u64::from(r.read_bits::<u32>(32).unwrap());
-        let b = u64::from(r.read_bits::<u32>(31).unwrap());
-        assert_eq!(a | (b << 32), v1);
-        let c = u64::from(r.read_bits::<u32>(32).unwrap());
-        let d = u64::from(r.read_bits::<u32>(32).unwrap());
-        assert_eq!(c | (d << 32), v2);
+        let mut r = TestBitReader::new(&bytes);
+        assert_eq!(r.read_bits(63), v1);
+        assert_eq!(r.read_bits(64), v2);
     }
 }

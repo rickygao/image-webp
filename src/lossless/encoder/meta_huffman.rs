@@ -7,10 +7,11 @@ use super::color_cache::ColorCache;
 use super::config::EncodeConfig;
 use super::cost::{combined_population_cost, population_cost};
 use super::huffman::ProvisionalHuffmanLengths;
-use super::lz77::{pack_argb, TokenSource};
+use super::lz77::TokenSource;
+use super::pixel::pack_argb;
 use super::stream_plan::{
-    select_subimage_stream_plan, stream_tokens_with_cache, BestStreamPlan, EmittedToken,
-    HistogramSet, HuffmanTreeGroup,
+    select_subimage_stream_plan, stream_tokens_with_cache, EmittedToken, HistogramSet,
+    HuffmanTreeGroup, LeafStreamPlan, SerializedBits,
 };
 use super::transforms::subsample_size;
 use super::ImageView;
@@ -24,18 +25,57 @@ const MERGE_PROFIT_MARGIN_BITS: f64 = 8.0;
 const BINNING_TILE_THRESHOLD: usize = 48;
 const EXACT_ALL_PAIRS_LIMIT: usize = 32;
 
+/// Single-authority raster-order `(x, y)` cursor for token-start Meta-Huffman tile lookup.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct RasterCursor {
+    width: usize,
+    x: usize,
+    y: usize,
+}
+
+impl RasterCursor {
+    pub(crate) const fn new(width: usize) -> Self {
+        Self { width, x: 0, y: 0 }
+    }
+
+    pub(crate) const fn coords(self) -> (usize, usize) {
+        (self.x, self.y)
+    }
+
+    pub(crate) fn advance_one(&mut self) {
+        self.x += 1;
+        if self.x == self.width {
+            self.x = 0;
+            self.y += 1;
+        }
+    }
+
+    pub(crate) fn advance_token(&mut self, tok: EmittedToken) {
+        match tok {
+            EmittedToken::Literal(_) | EmittedToken::CacheIdx(_) => self.advance_one(),
+            EmittedToken::Copy { len, .. } => {
+                self.x += usize::from(len);
+                if self.x >= self.width {
+                    self.y += self.x / self.width;
+                    self.x %= self.width;
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct MetaHuffmanPlan {
-    pub(crate) huffman_bits: u8,
-    pub(crate) block_width: usize,
+    pub(crate) grid: MetaTileGrid,
     pub(crate) tile_to_group: Vec<u16>,
     /// Entropy sub-image pixels packed as `pack_argb(255, (id >> 8) as u8, (id & 0xff) as u8, 0)`.
     pub(crate) entropy_image_data: Vec<u32>,
-    pub(crate) entropy_image_plan: Box<BestStreamPlan>,
+    pub(crate) entropy_image_plan: LeafStreamPlan,
     pub(crate) groups: Vec<HuffmanTreeGroup>,
 }
 
-/// Meta-Huffman tile grid capped at `<= 1024` tiles.
+/// Meta-Huffman tile grid targeting `<= target_max_tiles` within RFC 9649's legal
+/// `huffman_bits in 2..=9` (clamped at `huffman_bits = 9`, hard ceiling 1,024 tiles at 16Kx16K).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) struct MetaTileGrid {
     pub(crate) huffman_bits: u8,
@@ -48,12 +88,12 @@ impl MetaTileGrid {
         width: usize,
         height: usize,
         explicit_bits: Option<u8>,
-        max_tiles: usize,
+        target_max_tiles: usize,
     ) -> Option<Self> {
         if width == 0 || height == 0 {
             return None;
         }
-        let budget = max_tiles.clamp(16, MAX_TILE_BUDGET);
+        let budget = target_max_tiles.clamp(16, MAX_TILE_BUDGET);
         let start_bits = match explicit_bits {
             Some(b) => b.clamp(MIN_HUFFMAN_BITS, MAX_HUFFMAN_BITS),
             None => {
@@ -86,6 +126,10 @@ impl MetaTileGrid {
             block_width,
             block_height,
         })
+    }
+
+    pub(crate) const fn tile_index(self, x: usize, y: usize) -> usize {
+        (y >> self.huffman_bits) * self.block_width + (x >> self.huffman_bits)
     }
 
     fn num_tiles(self) -> usize {
@@ -286,30 +330,12 @@ fn build_tile_histograms(
     let mut tile_hists = vec![HistogramSet::new(cache_bits); grid.num_tiles()];
 
     let mut cache = (cache_bits > 0).then(|| ColorCache::new(cache_bits));
-    let mut x = 0usize;
-    let mut y = 0usize;
-    let huffman_bits = grid.huffman_bits;
-    let block_width = grid.block_width;
+    let mut cursor = RasterCursor::new(width);
 
     stream_tokens_with_cache(argb, tokens, cache_bits, width, cache.as_mut(), |tok| {
-        let tile_idx = (y >> huffman_bits) * block_width + (x >> huffman_bits);
-        tile_hists[tile_idx].add_emitted(tok, width);
-        match tok {
-            EmittedToken::Literal(_) | EmittedToken::CacheIdx(_) => {
-                x += 1;
-                if x == width {
-                    x = 0;
-                    y += 1;
-                }
-            }
-            EmittedToken::Copy { len, .. } => {
-                x += usize::from(len);
-                if x >= width {
-                    y += x / width;
-                    x %= width;
-                }
-            }
-        }
+        let (x, y) = cursor.coords();
+        tile_hists[grid.tile_index(x, y)].add_emitted(tok, width);
+        cursor.advance_token(tok);
     });
 
     tile_hists
@@ -548,22 +574,22 @@ fn compile_final_groups(
 
 /// Attempts Meta-Huffman spatial histogram clustering for `(view, tokens, cache_bits)`.
 ///
-/// Returns `Some((MetaHuffmanPlan, exact_stream_bits))` strictly when the exact serialized
+/// Returns `Some((MetaHuffmanPlan, exact_bits))` strictly when the exact serialized
 /// Meta-Huffman stream beats `single_exact_bits`.
 pub(crate) fn build_meta_huffman_plan(
     view: ImageView<'_>,
     tokens: &TokenSource,
     cache_bits: u8,
-    single_exact_bits: u64,
+    single_exact_bits: SerializedBits,
     parent_config: EncodeConfig,
-) -> Option<(MetaHuffmanPlan, u64)> {
+) -> Option<(MetaHuffmanPlan, SerializedBits)> {
     let explicit_bits = parent_config.meta_huffman_bits;
-    let max_tiles = parent_config.meta_huffman_max_tiles;
+    let target_max_tiles = parent_config.meta_huffman_target_max_tiles;
     if explicit_bits.is_none() && view.len() < MIN_META_HUFFMAN_PIXELS {
         return None;
     }
 
-    let grid = MetaTileGrid::new(view.width, view.height, explicit_bits, max_tiles)?;
+    let grid = MetaTileGrid::new(view.width, view.height, explicit_bits, target_max_tiles)?;
     let num_tiles = grid.num_tiles();
     let mut tile_hists = build_tile_histograms(view.argb, tokens, view.width, cache_bits, grid);
 
@@ -652,8 +678,9 @@ pub(crate) fn build_meta_huffman_plan(
     );
 
     let cache_header_bits = 1 + if cache_bits > 0 { 4 } else { 0 };
-    let meta_exact_bits =
-        cache_header_bits + 1 + 3 + entropy_image_plan.exact_stream_bits + groups_exact_bits;
+    let meta_exact_bits = SerializedBits(
+        cache_header_bits + 1 + 3 + entropy_image_plan.exact_bits.0 + groups_exact_bits,
+    );
 
     if meta_exact_bits >= single_exact_bits {
         return None;
@@ -661,11 +688,10 @@ pub(crate) fn build_meta_huffman_plan(
 
     Some((
         MetaHuffmanPlan {
-            huffman_bits: grid.huffman_bits,
-            block_width: grid.block_width,
+            grid,
             tile_to_group,
             entropy_image_data,
-            entropy_image_plan: Box::new(entropy_image_plan),
+            entropy_image_plan,
             groups,
         },
         meta_exact_bits,
@@ -979,44 +1005,79 @@ mod tests {
     fn meta_huffman_handles_cross_tile_copies_and_non_aligned_dimensions() {
         for &(w, h) in &[(17usize, 19usize), (100, 73)] {
             let mut rgb = Vec::with_capacity(w * h * 3);
+            let mut argb = Vec::with_capacity(w * h);
             let mut state = 0x1234_5678_9abc_def0u64 ^ ((w as u64) << 8) ^ (h as u64);
             for y in 0..h {
                 for x in 0..w {
-                    if y < h / 2 {
-                        // Repeating 24-pixel horizontal pattern guaranteeing cross-tile copies.
-                        let k = (x % 24) as u8;
-                        rgb.extend_from_slice(&[
-                            k.wrapping_mul(10),
-                            255 - k.wrapping_mul(9),
+                    let (r, g, b) = if y < h / 2 {
+                        // Repeating 7-pixel horizontal pattern spanning multiple 4x4 tiles so
+                        // backward copies cross tile boundaries cleanly.
+                        let k = (x % 7) as u8;
+                        (
+                            k.wrapping_mul(31),
+                            255 - k.wrapping_mul(29),
                             k.wrapping_mul(17) ^ 0x55,
-                        ]);
+                        )
                     } else {
+                        // Disjoint 2-symbol-per-channel random bottom half so a dedicated
+                        // SimpleTwo Meta-Huffman group strictly beats single-tree coding even at
+                        // 17x19.
                         state ^= state << 13;
                         state ^= state >> 7;
                         state ^= state << 17;
-                        rgb.extend_from_slice(&[
-                            (state & 0x7f) as u8,
-                            ((state >> 8) & 0x3f) as u8,
-                            200,
-                        ]);
-                    }
+                        let r = if state & 1 == 0 { 11 } else { 244 };
+                        let g = if state & 2 == 0 { 13 } else { 241 };
+                        let b = if state & 4 == 0 { 17 } else { 239 };
+                        (r, g, b)
+                    };
+                    rgb.extend_from_slice(&[r, g, b]);
+                    argb.push(pack_argb(255, r, g, b));
                 }
             }
             let mut cfg = EncodeConfig::balanced();
             cfg.use_meta_huffman = true;
             cfg.meta_huffman_bits = Some(2); // 4x4 tiles, non-aligned with 17, 19, 100, 73
+            cfg.meta_huffman_target_max_tiles = 1024;
+            cfg.max_cache_bits = 0;
+
+            let plan = select_stream_plan_with_config(&argb, w, h, cfg);
+            let EntropyCoding::Meta(ref meta) = plan.coding else {
+                panic!("expected Meta-Huffman to be selected for {w}x{h} non-aligned fixture");
+            };
+            assert_eq!(meta.grid.huffman_bits, 2);
+            assert_eq!(meta.grid.block_width, subsample_size(w, 2));
+            assert_eq!(meta.grid.block_height, subsample_size(h, 2));
+
+            // Walk tokens with RasterCursor to prove at least one backward copy crosses tiles.
+            let mut cursor = RasterCursor::new(w);
+            let mut saw_cross_tile_copy = false;
+            stream_tokens_with_cache(&argb, &plan.tokens, plan.cache_bits, w, None, |tok| {
+                let (sx, sy) = cursor.coords();
+                let start_tile = meta.grid.tile_index(sx, sy);
+                cursor.advance_token(tok);
+                if let EmittedToken::Copy { len, .. } = tok {
+                    let end_px = sy * w + sx + usize::from(len) - 1;
+                    let end_tile = meta.grid.tile_index(end_px % w, end_px / w);
+                    if start_tile != end_tile {
+                        saw_cross_tile_copy = true;
+                    }
+                }
+            });
+            assert!(
+                saw_cross_tile_copy,
+                "expected at least one backward copy crossing a 4x4 Meta-Huffman tile on {w}x{h}"
+            );
 
             let mut vp8l = Vec::new();
-            encode_frame_lossless_with_config(
-                &mut vp8l,
-                &rgb,
-                w as u32,
-                h as u32,
-                ColorType::Rgb8,
-                cfg,
-                false,
-            )
-            .unwrap();
+            let mut bw = BitWriter::new(&mut vp8l, 0);
+            bw.write_bits(0x2f, 8);
+            bw.write_bits((w - 1) as u64, 14);
+            bw.write_bits((h - 1) as u64, 14);
+            bw.write_bit(false);
+            bw.write_bits(0, 3);
+            bw.write_bit(false); // no transforms
+            crate::lossless::encoder::write_main_stream_plan(&mut bw, &argb, &plan, w);
+            bw.finish();
 
             let mut webp = Vec::new();
             let padded = vp8l.len() + (vp8l.len() & 1);
@@ -1078,11 +1139,11 @@ mod tests {
         let mut cfg = EncodeConfig::balanced();
         cfg.use_meta_huffman = true;
         cfg.meta_huffman_bits = Some(3);
-        cfg.meta_huffman_max_tiles = 512;
+        cfg.meta_huffman_target_max_tiles = 512;
         cfg.max_cache_bits = 0;
         cfg.lz77_chain_depth = 0;
 
-        let plan = select_stream_plan_with_config(&argb, w, h, true, cfg);
+        let plan = select_stream_plan_with_config(&argb, w, h, cfg);
         let EntropyCoding::Meta(ref meta) = plan.coding else {
             panic!("expected Meta-Huffman to be selected");
         };
@@ -1107,7 +1168,7 @@ mod tests {
         bw.write_bit(false);
         bw.write_bits(0, 3);
         bw.write_bit(false); // no transforms
-        crate::lossless::encoder::write_image_stream_plan(&mut bw, &argb, &plan, w, true);
+        crate::lossless::encoder::write_main_stream_plan(&mut bw, &argb, &plan, w);
         bw.finish();
         let mut webp = Vec::new();
         let padded = vp8l.len() + (vp8l.len() & 1);

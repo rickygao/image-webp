@@ -1,8 +1,10 @@
 //! RFC 9649 VP8L Color Indexing transform.
 
-use crate::lossless::encoder::lz77::{argb_alpha, argb_blue, argb_green, argb_red, pack_argb};
+use crate::lossless::encoder::pixel::{
+    argb_alpha, argb_blue, argb_green, argb_red, pack_argb, sub_pixels,
+};
 
-use super::{sub_pixels, subsample_size};
+use super::subsample_size;
 
 pub(crate) const MAX_PALETTE_SIZE: usize = 256;
 
@@ -317,20 +319,15 @@ pub(crate) fn try_apply_color_indexing(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lossless::decoder::reverse_transform::apply_color_indexing_transform as decode_palette;
+    use crate::lossless::encoder::config::EncodeConfig;
+    use crate::lossless::encoder::transforms::{
+        tests::decode_single_transform_dual, AppliedTransform, CompiledSubImage,
+    };
 
     fn argb_to_rgba(argb: &[u32]) -> Vec<u8> {
         argb.iter()
             .flat_map(|&p| [argb_red(p), argb_green(p), argb_blue(p), argb_alpha(p)])
             .collect()
-    }
-
-    fn undo_delta_palette_rgba(delta_palette: &[u32]) -> Vec<u8> {
-        let mut rgba = argb_to_rgba(delta_palette);
-        for i in 4..rgba.len() {
-            rgba[i] = rgba[i].wrapping_add(rgba[i - 4]);
-        }
-        rgba
     }
 
     #[test]
@@ -369,21 +366,23 @@ mod tests {
                     "RFC 9649 index carrier alpha must be 255"
                 );
 
-                // Decode via production reverse_transform::apply_color_indexing_transform.
-                let table_rgba = undo_delta_palette_rgba(&out.delta_palette);
-                let mut buf = vec![0u8; width * height * 4];
-                let packed_rgba = argb_to_rgba(&out.pixels);
-                buf[..packed_rgba.len()].copy_from_slice(&packed_rgba);
-
-                decode_palette(
-                    &mut buf,
-                    width as u16,
-                    height as u16,
-                    actual_colors as u16,
-                    &table_rgba,
+                let transform = AppliedTransform::ColorIndexing {
+                    subimage: CompiledSubImage::compile(
+                        out.delta_palette,
+                        actual_colors,
+                        0,
+                        EncodeConfig::fastest(),
+                    ),
+                };
+                let decoded = decode_single_transform_dual(
+                    transform,
+                    &out.pixels,
+                    out.packed_width,
+                    width,
+                    height,
                 );
                 assert_eq!(
-                    buf,
+                    decoded,
                     argb_to_rgba(&argb),
                     "palette mismatch for num_colors={num_colors}, width={width}, height={height}"
                 );

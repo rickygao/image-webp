@@ -6,13 +6,18 @@ use super::config::EncodeConfig;
 use super::cost::{extra_bits_cost, population_cost, prefix_encode};
 use super::huffman::HuffmanCode;
 use super::lz77::{
-    argb_alpha, argb_blue, argb_green, argb_red, distance_to_plane_code, find_box_lz77_refs_into,
-    find_lz77_refs_into, is_cacheable_single_copy, BackwardRefs, RefToken, SlidingHashChain,
-    TokenSource, MAX_SPECULATIVE_TOKENS, NUM_DISTANCE_CODES, NUM_GREEN_AND_LENGTH_CODES,
+    distance_to_plane_code, find_box_lz77_refs_into, find_lz77_refs_into, is_cacheable_single_copy,
+    BackwardRefs, RefToken, SlidingHashChain, TokenSource, MAX_SPECULATIVE_TOKENS,
+    NUM_DISTANCE_CODES, NUM_GREEN_AND_LENGTH_CODES,
 };
 use super::meta_huffman::{build_meta_huffman_plan, MetaHuffmanPlan};
 use super::optimal_dp::{optimal_dp_parse_into, CostModel, DpConfig};
+use super::pixel::{argb_alpha, argb_blue, argb_green, argb_red};
 use super::ImageView;
+
+/// Exact serialized bit length of a compiled stream, transform, or frame.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) struct SerializedBits(pub(crate) u64);
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum EmittedToken {
@@ -455,60 +460,92 @@ pub(crate) fn choose_best_color_cache(
     (best_bits, best_trees, best_exact_bits)
 }
 
+fn build_uniform_tree_group(first: u32) -> (HuffmanTreeGroup, u64) {
+    let mut green_f = [0u32; NUM_GREEN_AND_LENGTH_CODES];
+    let mut red_f = [0u32; 256];
+    let mut blue_f = [0u32; 256];
+    let mut alpha_f = [0u32; 256];
+    let dist_f = [0u32; NUM_DISTANCE_CODES];
+
+    green_f[usize::from(argb_green(first))] = 1;
+    red_f[usize::from(argb_red(first))] = 1;
+    blue_f[usize::from(argb_blue(first))] = 1;
+    alpha_f[usize::from(argb_alpha(first))] = 1;
+
+    let green = HuffmanCode::build(&green_f);
+    let red = HuffmanCode::build(&red_f);
+    let blue = HuffmanCode::build(&blue_f);
+    let alpha = HuffmanCode::build(&alpha_f);
+    let dist = HuffmanCode::build(&dist_f);
+
+    let header_bits = green.header_bits()
+        + red.header_bits()
+        + blue.header_bits()
+        + alpha.header_bits()
+        + dist.header_bits();
+
+    (
+        HuffmanTreeGroup {
+            green,
+            red,
+            blue,
+            alpha,
+            dist,
+        },
+        header_bits,
+    )
+}
+
+/// Single-tree leaf stream plan for transform and Meta-Huffman entropy sub-images.
+///
+/// Nested Meta-Huffman coding is unrepresentable by construction.
 #[derive(Clone)]
-pub(crate) enum EntropyCoding {
-    Single(Box<HuffmanTreeGroup>),
-    Meta(MetaHuffmanPlan),
+pub(crate) struct LeafStreamPlan {
+    pub(crate) tokens: TokenSource,
+    pub(crate) cache_bits: u8,
+    pub(crate) trees: Box<HuffmanTreeGroup>,
+    pub(crate) exact_bits: SerializedBits,
+}
+
+impl LeafStreamPlan {
+    pub(crate) fn uniform(first: u32) -> Self {
+        let (trees, header_bits) = build_uniform_tree_group(first);
+        // +1 for the `use_color_cache = 0` flag (sub-images omit the meta-Huffman bit).
+        Self {
+            tokens: TokenSource::Uniform,
+            cache_bits: 0,
+            trees: Box::new(trees),
+            exact_bits: SerializedBits(1 + header_bits),
+        }
+    }
 }
 
 #[derive(Clone)]
-pub(crate) struct BestStreamPlan {
+pub(crate) enum EntropyCoding {
+    Single(Box<HuffmanTreeGroup>),
+    Meta(Box<MetaHuffmanPlan>),
+}
+
+/// Top-level ARGB image stream plan (`is_argb_img = true` by type; may use Meta-Huffman).
+#[derive(Clone)]
+pub(crate) struct MainStreamPlan {
     pub(crate) tokens: TokenSource,
     pub(crate) cache_bits: u8,
     pub(crate) coding: EntropyCoding,
     pub(crate) box_preferred: bool,
-    pub(crate) exact_stream_bits: u64,
+    pub(crate) exact_bits: SerializedBits,
 }
 
-impl BestStreamPlan {
-    pub(crate) fn uniform(first: u32, is_argb_img: bool) -> Self {
-        let mut green_f = [0u32; NUM_GREEN_AND_LENGTH_CODES];
-        let mut red_f = [0u32; 256];
-        let mut blue_f = [0u32; 256];
-        let mut alpha_f = [0u32; 256];
-        let dist_f = [0u32; NUM_DISTANCE_CODES];
-
-        green_f[usize::from(argb_green(first))] = 1;
-        red_f[usize::from(argb_red(first))] = 1;
-        blue_f[usize::from(argb_blue(first))] = 1;
-        alpha_f[usize::from(argb_alpha(first))] = 1;
-
-        let green = HuffmanCode::build(&green_f);
-        let red = HuffmanCode::build(&red_f);
-        let blue = HuffmanCode::build(&blue_f);
-        let alpha = HuffmanCode::build(&alpha_f);
-        let dist = HuffmanCode::build(&dist_f);
-
-        let exact_stream_bits = 1
-            + u64::from(is_argb_img)
-            + green.header_bits()
-            + red.header_bits()
-            + blue.header_bits()
-            + alpha.header_bits()
-            + dist.header_bits();
-
+impl MainStreamPlan {
+    pub(crate) fn uniform(first: u32) -> Self {
+        let (trees, header_bits) = build_uniform_tree_group(first);
+        // +2 for `use_color_cache = 0` and `use_meta_huffman = 0`.
         Self {
             tokens: TokenSource::Uniform,
             cache_bits: 0,
-            coding: EntropyCoding::Single(Box::new(HuffmanTreeGroup {
-                green,
-                red,
-                blue,
-                alpha,
-                dist,
-            })),
+            coding: EntropyCoding::Single(Box::new(trees)),
             box_preferred: false,
-            exact_stream_bits,
+            exact_bits: SerializedBits(2 + header_bits),
         }
     }
 }
@@ -520,9 +557,9 @@ fn try_meta_huffman(
     tokens: &TokenSource,
     single_cb: u8,
     single_trees: Box<HuffmanTreeGroup>,
-    single_exact_bits: u64,
+    single_exact_bits: SerializedBits,
     config: EncodeConfig,
-) -> (u8, EntropyCoding, u64) {
+) -> (u8, EntropyCoding, SerializedBits) {
     let mut win_cb = single_cb;
     let mut win_coding = EntropyCoding::Single(single_trees);
     let mut win_bits = single_exact_bits;
@@ -535,7 +572,7 @@ fn try_meta_huffman(
         build_meta_huffman_plan(view, tokens, single_cb, win_bits, config)
     {
         win_cb = single_cb;
-        win_coding = EntropyCoding::Meta(meta_plan);
+        win_coding = EntropyCoding::Meta(Box::new(meta_plan));
         win_bits = meta_exact_bits;
     }
 
@@ -553,7 +590,7 @@ fn try_meta_huffman(
                 build_meta_huffman_plan(view, tokens, cb, win_bits, config)
             {
                 win_cb = cb;
-                win_coding = EntropyCoding::Meta(meta_plan);
+                win_coding = EntropyCoding::Meta(Box::new(meta_plan));
                 win_bits = meta_exact_bits;
             }
         }
@@ -565,10 +602,9 @@ fn try_meta_huffman(
 fn evaluate_tokens_at_fixed_cache(
     view: ImageView<'_>,
     tokens: &TokenSource,
-    is_argb_img: bool,
     cache_bits: u8,
     config: EncodeConfig,
-) -> (u8, EntropyCoding, u64) {
+) -> (u8, EntropyCoding, SerializedBits) {
     let mut hist = HistogramSet::new(cache_bits);
     let mut cache = (cache_bits > 0).then(|| ColorCache::new(cache_bits));
     stream_tokens_with_cache(
@@ -580,13 +616,17 @@ fn evaluate_tokens_at_fixed_cache(
         |tok| hist.add_emitted(tok, view.width),
     );
     let (single_trees, base_bits) = hist.build_trees_with_exact_cost(cache_bits);
-    let single_exact_bits = base_bits + 1 + u64::from(is_argb_img);
+    let single_exact_bits = SerializedBits(base_bits + 2);
 
-    if is_argb_img && config.use_meta_huffman {
+    if config.use_meta_huffman {
         if let Some((meta_plan, meta_exact_bits)) =
             build_meta_huffman_plan(view, tokens, cache_bits, single_exact_bits, config)
         {
-            return (cache_bits, EntropyCoding::Meta(meta_plan), meta_exact_bits);
+            return (
+                cache_bits,
+                EntropyCoding::Meta(Box::new(meta_plan)),
+                meta_exact_bits,
+            );
         }
     }
 
@@ -602,56 +642,31 @@ pub(crate) fn evaluate_tokens_with_entropy(
     tokens: &TokenSource,
     width: usize,
     height: usize,
-    is_argb_img: bool,
     config: EncodeConfig,
-) -> (u8, EntropyCoding, u64) {
+) -> (u8, EntropyCoding, SerializedBits) {
     let (best_cb, single_trees, base_bits) =
         choose_best_color_cache(argb, tokens, width, config.max_cache_bits);
-    let single_exact_bits = base_bits + 1 + u64::from(is_argb_img);
+    let single_exact_bits = SerializedBits(base_bits + 2);
 
-    if is_argb_img {
-        try_meta_huffman(
-            ImageView::new(argb, width, height),
-            tokens,
-            best_cb,
-            Box::new(single_trees),
-            single_exact_bits,
-            config,
-        )
-    } else {
-        (
-            best_cb,
-            EntropyCoding::Single(Box::new(single_trees)),
-            single_exact_bits,
-        )
-    }
+    try_meta_huffman(
+        ImageView::new(argb, width, height),
+        tokens,
+        best_cb,
+        Box::new(single_trees),
+        single_exact_bits,
+        config,
+    )
 }
 
-pub(crate) fn select_subimage_stream_plan(
+fn select_greedy_leaf_plan(
     argb: &[u32],
     width: usize,
-    local_cache_cap: u8,
-    parent_config: EncodeConfig,
-) -> BestStreamPlan {
-    let height = argb.len().checked_div(width).unwrap_or(0);
-    let mut cfg = parent_config;
-    cfg.max_cache_bits = local_cache_cap.min(parent_config.max_cache_bits);
-    cfg.use_meta_huffman = false;
-    cfg.use_box_lz77 = false;
-    cfg.dp_iterations = 0;
-    cfg.dp_chain_depth = 0;
-    select_stream_plan_with_config(argb, width, height, false, cfg)
-}
-
-pub(crate) fn select_greedy_stream_plan(
-    argb: &[u32],
-    width: usize,
-    is_argb_img: bool,
     config: EncodeConfig,
-) -> (BestStreamPlan, Option<SlidingHashChain>) {
+    allow_box: bool,
+) -> (LeafStreamPlan, Option<SlidingHashChain>, bool) {
     if let Some(&first) = argb.first() {
         if argb.iter().all(|&p| p == first) {
-            return (BestStreamPlan::uniform(first, is_argb_img), None);
+            return (LeafStreamPlan::uniform(first), None, false);
         }
     }
 
@@ -695,7 +710,7 @@ pub(crate) fn select_greedy_stream_plan(
         }
     }
 
-    if is_argb_img
+    if allow_box
         && config.use_box_lz77
         && config.lz77_chain_depth > 0
         && argb.len() >= 4
@@ -716,13 +731,43 @@ pub(crate) fn select_greedy_stream_plan(
         }
     }
 
-    let exact_stream_bits = best_exact_bits + 1 + u64::from(is_argb_img);
-    let plan = BestStreamPlan {
+    let leaf = LeafStreamPlan {
         tokens: best_tokens,
         cache_bits: best_cache_bits,
-        coding: EntropyCoding::Single(Box::new(best_trees)),
+        trees: Box::new(best_trees),
+        exact_bits: SerializedBits(best_exact_bits + 1),
+    };
+    (leaf, chain, box_preferred)
+}
+
+pub(crate) fn select_subimage_stream_plan(
+    argb: &[u32],
+    width: usize,
+    local_cache_cap: u8,
+    parent_config: EncodeConfig,
+) -> LeafStreamPlan {
+    let mut cfg = parent_config;
+    cfg.max_cache_bits = local_cache_cap.min(parent_config.max_cache_bits);
+    cfg.use_meta_huffman = false;
+    cfg.use_box_lz77 = false;
+    cfg.dp_iterations = 0;
+    cfg.dp_chain_depth = 0;
+    select_greedy_leaf_plan(argb, width, cfg, false).0
+}
+
+pub(crate) fn select_greedy_stream_plan(
+    argb: &[u32],
+    width: usize,
+    config: EncodeConfig,
+) -> (MainStreamPlan, Option<SlidingHashChain>) {
+    let (leaf, chain, box_preferred) = select_greedy_leaf_plan(argb, width, config, true);
+    let plan = MainStreamPlan {
+        tokens: leaf.tokens,
+        cache_bits: leaf.cache_bits,
+        coding: EntropyCoding::Single(leaf.trees),
         box_preferred,
-        exact_stream_bits,
+        // +1 for the top-level `use_meta_huffman = 0` flag.
+        exact_bits: SerializedBits(leaf.exact_bits.0 + 1),
     };
     (plan, chain)
 }
@@ -731,11 +776,10 @@ pub(crate) fn apply_meta_huffman(
     argb: &[u32],
     width: usize,
     height: usize,
-    is_argb_img: bool,
     config: EncodeConfig,
-    mut plan: BestStreamPlan,
-) -> BestStreamPlan {
-    if matches!(plan.tokens, TokenSource::Uniform) || !is_argb_img || !config.use_meta_huffman {
+    mut plan: MainStreamPlan,
+) -> MainStreamPlan {
+    if matches!(plan.tokens, TokenSource::Uniform) || !config.use_meta_huffman {
         return plan;
     }
     if let EntropyCoding::Single(trees) = plan.coding {
@@ -744,12 +788,12 @@ pub(crate) fn apply_meta_huffman(
             &plan.tokens,
             plan.cache_bits,
             trees,
-            plan.exact_stream_bits,
+            plan.exact_bits,
             config,
         );
         plan.cache_bits = cb;
         plan.coding = coding;
-        plan.exact_stream_bits = bits;
+        plan.exact_bits = bits;
     }
     plan
 }
@@ -758,11 +802,10 @@ pub(crate) fn apply_optimal_dp(
     argb: &[u32],
     width: usize,
     height: usize,
-    is_argb_img: bool,
     config: EncodeConfig,
-    mut plan: BestStreamPlan,
+    mut plan: MainStreamPlan,
     mut chain: Option<SlidingHashChain>,
-) -> BestStreamPlan {
+) -> MainStreamPlan {
     if matches!(plan.tokens, TokenSource::Uniform)
         || config.dp_iterations == 0
         || config.dp_chain_depth == 0
@@ -772,7 +815,7 @@ pub(crate) fn apply_optimal_dp(
     }
 
     let view = ImageView::new(argb, width, height);
-    let use_box_dp = is_argb_img && plan.box_preferred;
+    let use_box_dp = plan.box_preferred;
     let mut chain_opt = if use_box_dp {
         None
     } else {
@@ -803,12 +846,12 @@ pub(crate) fn apply_optimal_dp(
         }
         let cand_tokens = TokenSource::Explicit(std::mem::take(&mut scratch_refs));
         let (new_cb, new_coding, new_bits) = if recheck_cache && iter == 0 {
-            evaluate_tokens_with_entropy(argb, &cand_tokens, width, height, is_argb_img, config)
+            evaluate_tokens_with_entropy(argb, &cand_tokens, width, height, config)
         } else {
-            evaluate_tokens_at_fixed_cache(view, &cand_tokens, is_argb_img, plan.cache_bits, config)
+            evaluate_tokens_at_fixed_cache(view, &cand_tokens, plan.cache_bits, config)
         };
-        if new_bits < plan.exact_stream_bits {
-            plan.exact_stream_bits = new_bits;
+        if new_bits < plan.exact_bits {
+            plan.exact_bits = new_bits;
             plan.cache_bits = new_cb;
             plan.coding = new_coding;
             let prev = std::mem::replace(&mut plan.tokens, cand_tokens);
@@ -827,47 +870,45 @@ pub(crate) fn refine_stream_plan(
     argb: &[u32],
     width: usize,
     height: usize,
-    is_argb_img: bool,
     config: EncodeConfig,
-    initial: BestStreamPlan,
+    initial: MainStreamPlan,
     chain: Option<SlidingHashChain>,
-) -> BestStreamPlan {
-    let with_meta = apply_meta_huffman(argb, width, height, is_argb_img, config, initial);
-    apply_optimal_dp(argb, width, height, is_argb_img, config, with_meta, chain)
+) -> MainStreamPlan {
+    let with_meta = apply_meta_huffman(argb, width, height, config, initial);
+    apply_optimal_dp(argb, width, height, config, with_meta, chain)
 }
 
 pub(crate) fn select_stream_plan_with_config(
     argb: &[u32],
     width: usize,
     height: usize,
-    is_argb_img: bool,
     config: EncodeConfig,
-) -> BestStreamPlan {
+) -> MainStreamPlan {
     debug_assert_eq!(width * height, argb.len());
-    let (greedy, chain) = select_greedy_stream_plan(argb, width, is_argb_img, config);
-    refine_stream_plan(argb, width, height, is_argb_img, config, greedy, chain)
+    let (greedy, chain) = select_greedy_stream_plan(argb, width, config);
+    refine_stream_plan(argb, width, height, config, greedy, chain)
 }
 
 #[cfg(test)]
 pub(crate) fn select_best_stream_plan(
     argb: &[u32],
     width: usize,
-    is_argb_img: bool,
     max_cache_bits: u8,
-) -> BestStreamPlan {
+) -> MainStreamPlan {
     let height = argb.len().checked_div(width).unwrap_or(0);
     let mut cfg = EncodeConfig::balanced();
     cfg.max_cache_bits = max_cache_bits;
     cfg.use_meta_huffman = false;
     cfg.dp_iterations = 0;
     cfg.lz77_chain_depth = super::lz77::STANDARD_MAX_CHAIN;
-    select_stream_plan_with_config(argb, width, height, is_argb_img, cfg)
+    select_stream_plan_with_config(argb, width, height, cfg)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lossless::encoder::lz77::{pack_argb, STANDARD_MAX_CHAIN};
+    use crate::lossless::encoder::lz77::STANDARD_MAX_CHAIN;
+    use crate::lossless::encoder::pixel::pack_argb;
 
     /// Reference decoder for `stream_tokens_with_cache` checking every initialized cache slot
     /// directly via `ColorCache::slot` (validating slot 0 identically to every other slot).
@@ -974,7 +1015,7 @@ mod tests {
             );
         }
 
-        let plan = select_best_stream_plan(&argb, width, true, MAX_COLOR_CACHE_BITS);
+        let plan = select_best_stream_plan(&argb, width, MAX_COLOR_CACHE_BITS);
         assert_eq!(
             decode_stream_with_cache(&argb, &plan.tokens, plan.cache_bits, width).0,
             argb
@@ -1087,7 +1128,7 @@ mod tests {
     #[test]
     fn uniform_transformed_image_uses_zero_payload_fast_path() {
         let argb = vec![pack_argb(255, 12, 34, 56); 4096];
-        let plan = select_best_stream_plan(&argb, 64, true, MAX_COLOR_CACHE_BITS);
+        let plan = select_best_stream_plan(&argb, 64, MAX_COLOR_CACHE_BITS);
         assert_eq!(plan.cache_bits, 0);
         assert_eq!(plan.tokens, TokenSource::Uniform);
         let EntropyCoding::Single(ref trees) = plan.coding else {

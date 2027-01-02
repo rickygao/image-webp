@@ -112,26 +112,6 @@ impl BoxNeighborDists {
     }
 }
 
-pub(crate) const fn pack_argb(a: u8, r: u8, g: u8, b: u8) -> u32 {
-    ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
-}
-
-pub(crate) const fn argb_alpha(argb: u32) -> u8 {
-    (argb >> 24) as u8
-}
-
-pub(crate) const fn argb_red(argb: u32) -> u8 {
-    (argb >> 16) as u8
-}
-
-pub(crate) const fn argb_green(argb: u32) -> u8 {
-    (argb >> 8) as u8
-}
-
-pub(crate) const fn argb_blue(argb: u32) -> u8 {
-    argb as u8
-}
-
 // Inverse table for RFC 9649 `DISTANCE_MAP` (`yi in 0..=7`, `xi in -7..=8`).
 const INV_DISTANCE_MAP: [[u8; 16]; 8] = {
     let mut table = [[0u8; 16]; 8];
@@ -336,8 +316,6 @@ pub(crate) struct DpChainQuery<'a> {
     pub(crate) best_len: usize,
     pub(crate) min_dc_len: usize,
     pub(crate) min_dc: f32,
-    pub(crate) far_len: usize,
-    pub(crate) far_dist_cost: f32,
     pub(crate) plane_code_2d_cost: &'a [f32; 121],
     pub(crate) dist_sym_cost: &'a [f32; NUM_DISTANCE_CODES],
     pub(crate) min_dist_cost_from_sym: &'a [f32; NUM_DISTANCE_CODES],
@@ -564,8 +542,6 @@ impl SlidingHashChain {
             best_len,
             mut min_dc_len,
             mut min_dc,
-            far_len,
-            far_dist_cost,
             plane_code_2d_cost,
             dist_sym_cost,
             min_dist_cost_from_sym,
@@ -586,8 +562,8 @@ impl SlidingHashChain {
             return;
         }
 
-        let mut best_far_len = far_len.max(1);
-        let mut best_far_dc = far_dist_cost;
+        let mut best_far_len = 1usize;
+        let mut best_far_dc = f32::INFINITY;
         let mut best_near_len = min_dc_len;
         let mut best_near_dc = min_dc;
         let mut best_overall_len = best_len;
@@ -1015,6 +991,7 @@ pub(crate) fn find_box_lz77_refs_into(
 
 #[cfg(test)]
 mod tests {
+    use super::super::pixel::pack_argb;
     use super::*;
     use crate::lossless::encoder::cost::prefix_encode;
 
@@ -1099,7 +1076,7 @@ mod tests {
                 MAX_WINDOW_SIZE,
             ];
             for dist in boundary_dists {
-                if dist < 1 || dist > MAX_WINDOW_SIZE {
+                if !(1..=MAX_WINDOW_SIZE).contains(&dist) {
                     continue;
                 }
                 let pc = distance_to_plane_code(width, dist);

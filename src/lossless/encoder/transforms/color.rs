@@ -2,7 +2,7 @@
 
 use crate::lossless::encoder::cost::{population_cost, slog2_table, SLOG2_TABLE_SIZE};
 use crate::lossless::encoder::huffman::HuffmanCode;
-use crate::lossless::encoder::lz77::{argb_alpha, argb_blue, argb_green, argb_red, pack_argb};
+use crate::lossless::encoder::pixel::{argb_alpha, argb_blue, argb_green, argb_red, pack_argb};
 use crate::lossless::encoder::ImageView;
 
 use super::predictor::SparseHist;
@@ -76,7 +76,7 @@ pub(crate) fn select_cross_color_multipliers(
         return None;
     }
 
-    let baseline_rb_bits = baseline_hists.rb_bits();
+    let baseline_rb_bits = baseline_hists.rb_screening_cost().0;
     if baseline_rb_bits <= MIN_CROSS_COLOR_BASELINE_RB_BITS {
         return None;
     }
@@ -86,7 +86,7 @@ pub(crate) fn select_cross_color_multipliers(
     let g_zero = baseline_hists.is_all_zero(0);
     let r_zero = baseline_hists.is_all_zero(1);
     let b_zero = baseline_hists.is_all_zero(2);
-    if g_zero && (r_zero || b_zero) {
+    if (g_zero && (r_zero || b_zero)) || (r_zero && b_zero) {
         return None;
     }
     let baseline_bits = baseline_rb_bits as f64;
@@ -128,7 +128,9 @@ pub(crate) fn select_cross_color_multipliers(
                 red_all_zero: tile_r_zero,
             } = estimate_tile_multipliers_ols(view, tile);
 
-            let g2r = if g_zero {
+            // When G or R is globally zero, `g2r = 0` is already globally optimal (0 red entropy
+            // if `r_zero`, or invariant under any multiplier if `g_zero`).
+            let g2r = if g_zero || r_zero {
                 0
             } else if tile_g_zero {
                 for y in tile.y_start..tile.y_end {
@@ -204,7 +206,7 @@ pub(crate) fn select_cross_color_multipliers(
         return None;
     }
 
-    let r_bits = if g_zero {
+    let r_bits = if g_zero || r_zero {
         HuffmanCode::build(&baseline_hists.channels[1]).total_bits(&baseline_hists.channels[1])
     } else {
         HuffmanCode::build(&accum_r).total_bits(&accum_r)
@@ -528,12 +530,30 @@ impl BlueTileCtx<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lossless::decoder::reverse_transform::apply_color_transform as decode_color_transform;
+    use crate::lossless::encoder::config::EncodeConfig;
+    use crate::lossless::encoder::transforms::{
+        tests::decode_single_transform_dual, AppliedTransform, CompiledSubImage,
+    };
 
     fn argb_to_rgba(argb: &[u32]) -> Vec<u8> {
         argb.iter()
             .flat_map(|&p| [argb_red(p), argb_green(p), argb_blue(p), argb_alpha(p)])
             .collect()
+    }
+
+    fn decode_color_dual(
+        transformed: &[u32],
+        width: usize,
+        height: usize,
+        size_bits: u8,
+        sub: &[u32],
+    ) -> Vec<u8> {
+        let bw = subsample_size(width, size_bits);
+        let transform = AppliedTransform::CrossColor {
+            size_bits,
+            subimage: CompiledSubImage::compile(sub.to_vec(), bw, 0, EncodeConfig::fastest()),
+        };
+        decode_single_transform_dual(transform, transformed, width, width, height)
     }
 
     #[test]
@@ -569,8 +589,7 @@ mod tests {
                 .map(|&p| transform_pixel_color(p, g2r, g2b, r2b))
                 .collect();
             let sub = [pack_argb(255, r2b as u8, g2b as u8, g2r as u8)];
-            let mut decoded = argb_to_rgba(&transformed);
-            decode_color_transform(&mut decoded, width as u16, 4, &argb_to_rgba(&sub));
+            let decoded = decode_color_dual(&transformed, width, height, 4, &sub);
             assert_eq!(
                 decoded, expected_rgba,
                 "cross-color mismatch for g2r={g2r}, g2b={g2b}, r2b={r2b}"
@@ -606,13 +625,7 @@ mod tests {
         let mut work = orig.clone();
         apply_cross_color_in_place(&mut work, width, height, plan.size_bits, &plan.data);
 
-        let mut decoded = argb_to_rgba(&work);
-        decode_color_transform(
-            &mut decoded,
-            width as u16,
-            plan.size_bits,
-            &argb_to_rgba(&plan.data),
-        );
+        let decoded = decode_color_dual(&work, width, height, plan.size_bits, &plan.data);
         assert_eq!(decoded, argb_to_rgba(&orig));
     }
 
@@ -640,7 +653,7 @@ mod tests {
             .map(|i| pack_argb(0, 0, (i & 0xff) as u8, 0))
             .collect();
         let gray_hists = ChannelHistograms::from_argb(&gray_in_rgb, true, false);
-        assert!(gray_hists.rb_bits() <= MIN_CROSS_COLOR_BASELINE_RB_BITS);
+        assert!(gray_hists.rb_screening_cost().0 <= MIN_CROSS_COLOR_BASELINE_RB_BITS);
         assert!(select_cross_color_multipliers(
             ImageView::new(&gray_in_rgb, width, height),
             &gray_hists
@@ -671,13 +684,43 @@ mod tests {
 
         let mut work = orig.clone();
         apply_cross_color_in_place(&mut work, width, height, plan.size_bits, &plan.data);
-        let mut decoded = argb_to_rgba(&work);
-        decode_color_transform(
-            &mut decoded,
-            width as u16,
-            plan.size_bits,
-            &argb_to_rgba(&plan.data),
+        let decoded = decode_color_dual(&work, width, height, plan.size_bits, &plan.data);
+        assert_eq!(decoded, argb_to_rgba(&orig));
+    }
+
+    #[test]
+    fn cross_color_skips_red_search_when_red_is_all_zero_and_still_decorrelates_blue() {
+        let width = 64usize;
+        let height = 64usize;
+        let mut state = 0x517c_c1b7_2722_0a95u64;
+        let orig: Vec<u32> = (0..width * height)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let g = ((state & 0x3f) as i8).wrapping_sub(32);
+                // R == 0 globally, while B == 0.75 * G.
+                let b = ((i32::from(g) * 24) >> 5) as i8;
+                pack_argb(255, 0, g as u8, b as u8)
+            })
+            .collect();
+        let hists = ChannelHistograms::from_argb(&orig, true, false);
+        assert!(hists.is_all_zero(1));
+
+        let plan = select_cross_color_multipliers(ImageView::new(&orig, width, height), &hists)
+            .expect("all-zero R with G-correlated B must still select Cross-Color for Blue");
+        assert!(
+            plan.data.iter().all(|&p| argb_blue(p) as i8 == 0),
+            "expected g2r == 0 on every tile when R is all zero"
         );
+        assert!(
+            plan.data.iter().all(|&p| argb_green(p) as i8 == 24),
+            "expected g2b == 24 on every tile"
+        );
+
+        let mut work = orig.clone();
+        apply_cross_color_in_place(&mut work, width, height, plan.size_bits, &plan.data);
+        let decoded = decode_color_dual(&work, width, height, plan.size_bits, &plan.data);
         assert_eq!(decoded, argb_to_rgba(&orig));
     }
 
@@ -718,13 +761,7 @@ mod tests {
 
             let mut work = orig.clone();
             apply_cross_color_in_place(&mut work, width, height, plan.size_bits, &plan.data);
-            let mut decoded = argb_to_rgba(&work);
-            decode_color_transform(
-                &mut decoded,
-                width as u16,
-                plan.size_bits,
-                &argb_to_rgba(&plan.data),
-            );
+            let decoded = decode_color_dual(&work, width, height, plan.size_bits, &plan.data);
             assert_eq!(decoded, argb_to_rgba(&orig));
         }
     }

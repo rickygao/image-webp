@@ -4,11 +4,13 @@ use super::color_cache::ColorCache;
 use super::cost::{prefix_encode, prefix_extra_bits};
 use super::huffman::HuffmanCode;
 use super::lz77::{
-    argb_alpha, argb_blue, argb_green, argb_red, distance_to_plane_code, extend_match_end,
-    is_cacheable_single_copy, BackwardRefs, BoxNeighborDists, DistExtentCache, DpChainQuery,
-    RefToken, SlidingHashChain, BOX_MAX_PLANE_CODE, BOX_SINGLE_PIXEL_NEIGHBORS, MAX_MATCH_LENGTH,
-    NUM_DISTANCE_CODES, NUM_GREEN_AND_LENGTH_CODES,
+    distance_to_plane_code, extend_match_end, is_cacheable_single_copy, BackwardRefs,
+    BoxNeighborDists, DistExtentCache, DpChainQuery, RefToken, SlidingHashChain,
+    BOX_MAX_PLANE_CODE, BOX_SINGLE_PIXEL_NEIGHBORS, MAX_MATCH_LENGTH, NUM_DISTANCE_CODES,
+    NUM_GREEN_AND_LENGTH_CODES,
 };
+use super::meta_huffman::{MetaTileGrid, RasterCursor};
+use super::pixel::{argb_alpha, argb_blue, argb_green, argb_red};
 use super::stream_plan::{EntropyCoding, HuffmanTreeGroup};
 use super::ImageView;
 
@@ -149,8 +151,7 @@ pub(crate) struct CostModel(CostModelInner);
 enum CostModelInner {
     Single(Box<GroupCost>),
     Meta {
-        huffman_bits: u8,
-        block_width: usize,
+        grid: MetaTileGrid,
         tile_to_group: Vec<u16>,
         groups: Vec<GroupCost>,
     },
@@ -163,8 +164,7 @@ impl CostModel {
                 CostModelInner::Single(Box::new(GroupCost::from_trees(trees, cache_bits)))
             }
             EntropyCoding::Meta(meta) => CostModelInner::Meta {
-                huffman_bits: meta.huffman_bits,
-                block_width: meta.block_width,
+                grid: meta.grid,
                 tile_to_group: meta.tile_to_group.clone(),
                 groups: meta
                     .groups
@@ -180,12 +180,11 @@ impl CostModel {
         match &self.0 {
             CostModelInner::Single(g) => g,
             CostModelInner::Meta {
-                huffman_bits,
-                block_width,
+                grid,
                 tile_to_group,
                 groups,
             } => {
-                let tile_idx = (y >> *huffman_bits) * *block_width + (x >> *huffman_bits);
+                let tile_idx = grid.tile_index(x, y);
                 &groups[usize::from(tile_to_group[tile_idx])]
             }
         }
@@ -349,9 +348,6 @@ impl MatchTrackers {
         let mut best_overall_len = 0usize;
         let mut min_dc_len = 0usize;
         let mut min_dc = f32::INFINITY;
-        let mut best_far_len = 1usize;
-        let mut best_far_dc = f32::INFINITY;
-        let max_2d_dist = (7 * width + 8).min(pos);
 
         let mut consider_len1 = |dist: usize, pc: u32, dc: f32| {
             if !is_cacheable_single_copy(pc) || step.cache_hit.is_none() {
@@ -373,10 +369,6 @@ impl MatchTrackers {
                 }
                 let pc = self.dists.direct_pc[slot];
                 let dc = group.dist_cost(pc);
-                if !cfg.box_only && d > max_2d_dist && mlen > best_far_len {
-                    best_far_len = mlen;
-                    best_far_dc = dc;
-                }
                 consider_len1(d, pc, dc);
                 if mlen >= 2 {
                     if dc < min_dc || (dc == min_dc && mlen > min_dc_len) {
@@ -419,8 +411,6 @@ impl MatchTrackers {
                         best_len: best_overall_len,
                         min_dc_len,
                         min_dc,
-                        far_len: best_far_len,
-                        far_dist_cost: best_far_dc,
                         plane_code_2d_cost: &group.plane_code_2d,
                         dist_sym_cost: &group.dist_sym,
                         min_dist_cost_from_sym: &group.min_dist_cost_from_sym,
@@ -452,14 +442,6 @@ impl MatchTrackers {
         }
 
         (cand_count, best_len1)
-    }
-}
-
-fn advance_xy(x: &mut usize, y: &mut usize, width: usize) {
-    *x += 1;
-    if *x == width {
-        *x = 0;
-        *y += 1;
     }
 }
 
@@ -593,8 +575,7 @@ pub(crate) fn optimal_dp_parse_segmented(
     let mut trackers = MatchTrackers::new(view.width);
     let mut dp = SegmentDpScratch::new(seg_cap);
 
-    let mut x = 0usize;
-    let mut y = 0usize;
+    let mut cursor = RasterCursor::new(view.width);
     let mut seg_start = 0usize;
 
     while seg_start < n {
@@ -613,10 +594,11 @@ pub(crate) fn optimal_dp_parse_segmented(
             let cache_hit = cache.as_mut().and_then(|c| c.lookup_or_insert(pixel));
 
             if !base.is_finite() {
-                advance_xy(&mut x, &mut y, view.width);
+                cursor.advance_one();
                 continue;
             }
 
+            let (x, y) = cursor.coords();
             let group = cfg.cost_model.group_at(x, y);
             let single_cost = match cache_hit {
                 Some(idx) => group.cache_cost(idx),
@@ -634,7 +616,7 @@ pub(crate) fn optimal_dp_parse_segmented(
             };
 
             if try_relax_constant_run(&mut dp, view, &step, group, &mut trackers.run_end) {
-                advance_xy(&mut x, &mut y, view.width);
+                cursor.advance_one();
                 continue;
             }
 
@@ -646,7 +628,7 @@ pub(crate) fn optimal_dp_parse_segmented(
                 dp.relax(rel + 1, base + c1, 1, dist1);
             }
             relax_pareto_candidates(&mut dp, rel, base, &cands[..cand_count], group);
-            advance_xy(&mut x, &mut y, view.width);
+            cursor.advance_one();
         }
 
         if !dp.traceback_into(seg_len, cfg.max_tokens, out) {
@@ -666,11 +648,13 @@ mod tests {
     use crate::lossless::encoder::bit_writer::BitWriter;
     use crate::lossless::encoder::config::EncodeConfig;
     use crate::lossless::encoder::encode_frame_lossless_with_config;
-    use crate::lossless::encoder::lz77::{pack_argb, TokenSource};
+    use crate::lossless::encoder::lz77::TokenSource;
+    use crate::lossless::encoder::pixel::pack_argb;
     use crate::lossless::encoder::stream_plan::{
-        evaluate_tokens_with_entropy, select_stream_plan_with_config, BestStreamPlan,
+        evaluate_tokens_with_entropy, select_stream_plan_with_config, stream_tokens_with_cache,
+        EmittedToken, MainStreamPlan,
     };
-    use crate::lossless::encoder::write_image_stream_plan;
+    use crate::lossless::encoder::write_main_stream_plan;
     use crate::{ColorType, WebPDecoder};
 
     fn wrap_vp8l_in_riff(vp8l: &[u8]) -> Vec<u8> {
@@ -747,14 +731,19 @@ mod tests {
         let mut cfg = EncodeConfig::balanced();
         cfg.use_meta_huffman = false;
         cfg.max_cache_bits = 6;
-        let initial = select_stream_plan_with_config(&argb, width, height, true, cfg);
-        let cost_model = CostModel::from_coding(&initial.coding, 6);
+        let initial = select_stream_plan_with_config(&argb, width, height, cfg);
+        assert!(
+            initial.cache_bits > 0,
+            "expected segmented DP fixture to enable color cache"
+        );
+        let cache_bits = initial.cache_bits;
+        let cost_model = CostModel::from_coding(&initial.coding, cache_bits);
 
         let mut chain = SlidingHashChain::new(argb.len());
         let mut refs = BackwardRefs::default();
         let dp_cfg = DpConfig {
             box_only: false,
-            cache_bits: 6,
+            cache_bits,
             cost_model: &cost_model,
             max_chain: 32,
             max_tokens: crate::lossless::encoder::lz77::MAX_SPECULATIVE_TOKENS,
@@ -775,6 +764,33 @@ mod tests {
             "expected cross-segment backward copy with dist >= 64"
         );
 
+        // Verify cross-segment color-cache reuse (`CacheIdx` emitted at pos >= 64).
+        let mut emitted_pos = 0usize;
+        let mut saw_cross_seg_cache_hit = false;
+        let mut enc_cache = ColorCache::new(cache_bits);
+        let tokens = TokenSource::Explicit(refs);
+        stream_tokens_with_cache(
+            &argb,
+            &tokens,
+            cache_bits,
+            width,
+            Some(&mut enc_cache),
+            |tok| match tok {
+                EmittedToken::CacheIdx(_) => {
+                    if emitted_pos >= 64 {
+                        saw_cross_seg_cache_hit = true;
+                    }
+                    emitted_pos += 1;
+                }
+                EmittedToken::Literal(_) => emitted_pos += 1,
+                EmittedToken::Copy { len, .. } => emitted_pos += usize::from(len),
+            },
+        );
+        assert!(
+            saw_cross_seg_cache_hit,
+            "expected segmented DP stream to reuse color cache across segment boundary"
+        );
+
         // Verify DP token-budget abort returns `false` and leaves `out` empty cleanly.
         let mut aborted = BackwardRefs::default();
         let tight_cfg = DpConfig {
@@ -790,15 +806,14 @@ mod tests {
         ));
         assert!(aborted.tokens.is_empty());
 
-        let tokens = TokenSource::Explicit(refs);
         let (cb, coding, exact_bits) =
-            evaluate_tokens_with_entropy(&argb, &tokens, width, height, true, cfg);
-        let plan = BestStreamPlan {
+            evaluate_tokens_with_entropy(&argb, &tokens, width, height, cfg);
+        let plan = MainStreamPlan {
             tokens,
             cache_bits: cb,
             coding,
             box_preferred: false,
-            exact_stream_bits: exact_bits,
+            exact_bits,
         };
 
         let mut vp8l = Vec::new();
@@ -809,7 +824,7 @@ mod tests {
         bw.write_bit(true);
         bw.write_bits(0, 3);
         bw.write_bit(false);
-        write_image_stream_plan(&mut bw, &argb, &plan, width, true);
+        write_main_stream_plan(&mut bw, &argb, &plan, width);
         bw.finish();
         assert_dual_decode_rgba(
             &wrap_vp8l_in_riff(&vp8l),
@@ -919,9 +934,9 @@ mod tests {
         let width = 64usize;
         let height = 1024usize;
         let argb: Vec<u32> = (0..height)
-            .flat_map(|y| {
-                (0..width).map(move |x| {
-                    let stripe = ((x + (y & 1) * 0) & 3) as u8;
+            .flat_map(|_| {
+                (0..width).map(|x| {
+                    let stripe = (x & 3) as u8;
                     pack_argb(255, stripe * 60, 255 - stripe * 50, stripe * 40)
                 })
             })
@@ -929,7 +944,7 @@ mod tests {
 
         let mut cfg = EncodeConfig::high();
         cfg.use_meta_huffman = false;
-        let plan = select_stream_plan_with_config(&argb, width, height, true, cfg);
+        let plan = select_stream_plan_with_config(&argb, width, height, cfg);
 
         let mut vp8l = Vec::new();
         let mut bw = BitWriter::new(&mut vp8l, 0);
@@ -939,7 +954,7 @@ mod tests {
         bw.write_bit(true);
         bw.write_bits(0, 3);
         bw.write_bit(false);
-        write_image_stream_plan(&mut bw, &argb, &plan, width, true);
+        write_main_stream_plan(&mut bw, &argb, &plan, width);
         bw.finish();
         assert!(
             vp8l.len() < 1024,
@@ -954,7 +969,8 @@ mod tests {
         );
 
         // Non-direct period-4 repeating pattern on 128x1024 (dist = 4, not in direct_dists):
-        // verifies `DistExtentCache` prevents O(N * 4096) rescanning on non-direct periodic matches.
+        // disable Box LZ77 so DP takes the hash-chain path (`box_only = false`) and genuinely
+        // exercises `DistExtentCache::match_len_from_2` on non-direct periodic matches.
         let p4_w = 128usize;
         let p4_h = 1024usize;
         let p4_colors = [
@@ -966,7 +982,45 @@ mod tests {
         let p4_argb: Vec<u32> = (0..p4_w * p4_h)
             .map(|i| p4_colors[(i + (i / p4_w) * 2) & 3])
             .collect();
-        let p4_plan = select_stream_plan_with_config(&p4_argb, p4_w, p4_h, true, cfg);
+        let mut p4_cfg = cfg;
+        p4_cfg.use_box_lz77 = false;
+        let p4_initial = select_stream_plan_with_config(&p4_argb, p4_w, p4_h, p4_cfg);
+        assert!(!p4_initial.box_preferred);
+
+        let p4_model = CostModel::from_coding(&p4_initial.coding, p4_initial.cache_bits);
+        let mut p4_chain = SlidingHashChain::new(p4_argb.len());
+        let mut p4_refs = BackwardRefs::default();
+        let p4_dp_cfg = DpConfig {
+            box_only: false,
+            cache_bits: p4_initial.cache_bits,
+            cost_model: &p4_model,
+            max_chain: 16,
+            max_tokens: crate::lossless::encoder::lz77::MAX_SPECULATIVE_TOKENS,
+        };
+        assert!(optimal_dp_parse_into(
+            ImageView::new(&p4_argb, p4_w, p4_h),
+            p4_dp_cfg,
+            Some(&mut p4_chain),
+            &mut p4_refs,
+        ));
+        assert!(
+            p4_refs
+                .tokens
+                .iter()
+                .any(|t| matches!(t, RefToken::Copy { len, dist } if *dist == 4 && *len >= 64)),
+            "expected non-Box DP to emit long period-4 copies via DistExtentCache"
+        );
+        let p4_tokens = TokenSource::Explicit(p4_refs);
+        let (p4_cb, p4_coding, p4_bits) =
+            evaluate_tokens_with_entropy(&p4_argb, &p4_tokens, p4_w, p4_h, p4_cfg);
+        let p4_plan = MainStreamPlan {
+            tokens: p4_tokens,
+            cache_bits: p4_cb,
+            coding: p4_coding,
+            box_preferred: false,
+            exact_bits: p4_bits,
+        };
+
         let mut p4_vp8l = Vec::new();
         let mut bw = BitWriter::new(&mut p4_vp8l, 0);
         bw.write_bits(0x2f, 8);
@@ -975,7 +1029,7 @@ mod tests {
         bw.write_bit(true);
         bw.write_bits(0, 3);
         bw.write_bit(false);
-        write_image_stream_plan(&mut bw, &p4_argb, &p4_plan, p4_w, true);
+        write_main_stream_plan(&mut bw, &p4_argb, &p4_plan, p4_w);
         bw.finish();
         assert!(
             p4_vp8l.len() < 2048,
@@ -1010,7 +1064,7 @@ mod tests {
 
         let mut cfg = EncodeConfig::balanced();
         cfg.use_meta_huffman = false;
-        let initial = select_stream_plan_with_config(&argb, width, height, true, cfg);
+        let initial = select_stream_plan_with_config(&argb, width, height, cfg);
         let cost_model = CostModel::from_coding(&initial.coding, initial.cache_bits);
 
         let mut refs = BackwardRefs::default();
@@ -1029,13 +1083,13 @@ mod tests {
         ));
         let tokens = TokenSource::Explicit(refs);
         let (cb, coding, exact_bits) =
-            evaluate_tokens_with_entropy(&argb, &tokens, width, height, true, cfg);
-        let plan = BestStreamPlan {
+            evaluate_tokens_with_entropy(&argb, &tokens, width, height, cfg);
+        let plan = MainStreamPlan {
             tokens,
             cache_bits: cb,
             coding,
             box_preferred: true,
-            exact_stream_bits: exact_bits,
+            exact_bits,
         };
 
         let mut vp8l = Vec::new();
@@ -1046,7 +1100,7 @@ mod tests {
         bw.write_bit(true);
         bw.write_bits(0, 3);
         bw.write_bit(false);
-        write_image_stream_plan(&mut bw, &argb, &plan, width, true);
+        write_main_stream_plan(&mut bw, &argb, &plan, width);
         bw.finish();
         assert!(
             vp8l.len() < 512,

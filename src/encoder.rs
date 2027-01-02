@@ -4,7 +4,7 @@ use std::io::{self, Write};
 use quick_error::quick_error;
 
 use crate::{
-    lossless::{encode_frame_lossless, EncoderParams},
+    lossless::{encode_alpha_plane_lossless, encode_frame_lossless, EncoderParams},
     lossy::encoder::encode_frame_lossy,
 };
 
@@ -64,11 +64,6 @@ fn encode_alpha_lossless(
     color: ColorType,
     params: &EncoderParams,
 ) -> Result<(), EncodingError> {
-    let bytes_per_pixel = match color {
-        ColorType::La8 => 2,
-        ColorType::Rgba8 => 4,
-        _ => unreachable!(),
-    };
     if width == 0 || width > 16384 || height == 0 || height > 16384 {
         return Err(EncodingError::InvalidDimensions);
     }
@@ -83,28 +78,10 @@ fn encode_alpha_lossless(
 
     out.push(initial_byte);
 
-    // uncompressed raw alpha data
-    let alpha_data: Vec<u8> = data
-        .iter()
-        .skip(bytes_per_pixel - 1)
-        .step_by(bytes_per_pixel)
-        .copied()
-        .collect();
-
-    debug_assert_eq!(alpha_data.len(), (width * height) as usize);
-
     let mut alpha_params = params.clone();
     alpha_params.exact = true;
 
-    encode_frame_lossless(
-        out,
-        &alpha_data,
-        width,
-        height,
-        ColorType::L8,
-        alpha_params,
-        true,
-    )
+    encode_alpha_plane_lossless(out, data, color, width, height, alpha_params)
 }
 
 const fn chunk_size(inner_bytes: usize) -> u32 {
