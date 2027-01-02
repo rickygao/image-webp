@@ -27,7 +27,7 @@ pub(crate) fn color_transform_delta(multiplier: i8, channel: i8) -> u8 {
 /// Applies forward Cross-Color multipliers to one pixel.
 ///
 /// `red_to_blue` multiplies the original red byte before `green_to_red` subtraction, matching
-/// RFC 9649 Section 3.3.2 (`temp_red`).
+/// RFC 9649 Section 3.5.2 (`temp_red`).
 pub(crate) fn transform_pixel_color(
     pixel: u32,
     green_to_red: i8,
@@ -197,7 +197,8 @@ pub(crate) fn select_cross_color_multipliers(
             if g2r != 0 || g2b != 0 || r2b != 0 {
                 any_nonzero = true;
             }
-            // RFC 9649 Section 3.3.2 / 3.5.2: A = 255, R = red_to_blue, G = green_to_blue, B = green_to_red.
+            // RFC 9649 Section 3.5.2: R = red_to_blue, G = green_to_blue, B = green_to_red;
+            // A = 255 is an encoder convention so sub-image alpha collapses to 0 payload bits.
             data[ty * block_width + tx] = pack_argb(255, r2b as u8, g2b as u8, g2r as u8);
         }
     }
@@ -374,6 +375,8 @@ impl RedTileCtx<'_> {
         let mut best_m = 0i8;
         let mut best_gain = self.score(0, best_hist);
 
+        let mut seen = [0i8; 6];
+        let mut seen_len = 1usize;
         for hint in [
             Some(ols_g2r),
             Some(32),
@@ -384,7 +387,9 @@ impl RedTileCtx<'_> {
         .into_iter()
         .flatten()
         {
-            if hint != best_m {
+            if !seen[..seen_len].contains(&hint) {
+                seen[seen_len] = hint;
+                seen_len += 1;
                 let g = self.score(hint, cand_hist);
                 if g > best_gain {
                     best_gain = g;
@@ -478,8 +483,13 @@ impl BlueTileCtx<'_> {
             self.neighbors.left.map(mask_pair),
             self.neighbors.top.map(mask_pair),
         ];
-        for (hg, hr) in seeds.into_iter().flatten() {
-            if (hg, hr) != (best_g2b, best_r2b) {
+        let mut seen = [(0i8, 0i8); 10];
+        let mut seen_len = 1usize;
+        for pair in seeds.into_iter().flatten() {
+            if !seen[..seen_len].contains(&pair) {
+                seen[seen_len] = pair;
+                seen_len += 1;
+                let (hg, hr) = pair;
                 let g = self.score(hg, hr, cand_hist);
                 if g > best_gain {
                     best_gain = g;
@@ -620,7 +630,7 @@ mod tests {
             .expect("strongly correlated channels must trigger cross-color transform");
         assert!(
             plan.data.iter().all(|&p| argb_alpha(p) == 255),
-            "RFC 9649 carrier alpha must be 255"
+            "sub-image alpha convention must be constant 255"
         );
         let mut work = orig.clone();
         apply_cross_color_in_place(&mut work, width, height, plan.size_bits, &plan.data);

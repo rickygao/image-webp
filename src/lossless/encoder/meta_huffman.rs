@@ -319,7 +319,7 @@ impl Ord for MergeCandidate {
     }
 }
 
-/// Assigns each token to the tile of its starting pixel `(x, y)` per RFC 9649 Section 3.5.3.
+/// Assigns each token to the tile of its starting pixel `(x, y)` per RFC 9649 Section 3.7.2.3.
 fn build_tile_histograms(
     argb: &[u32],
     tokens: &TokenSource,
@@ -665,7 +665,8 @@ pub(crate) fn build_meta_huffman_plan(
         cache_bits,
     );
 
-    // Pack entropy image per RFC 9649 Section 3.5.3: A = 255, R = id >> 8, G = id & 0xff, B = 0.
+    // Pack group IDs in R = id >> 8, G = id & 0xff per RFC 9649 Section 3.7.2.2;
+    // set A = 255, B = 0 by encoder convention so those sub-image channels collapse to 0 payload bits.
     let entropy_image_data: Vec<u32> = tile_to_group
         .iter()
         .map(|&id| pack_argb(255, (id >> 8) as u8, (id & 0xff) as u8, 0))

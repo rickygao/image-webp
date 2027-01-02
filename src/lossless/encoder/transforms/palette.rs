@@ -265,7 +265,8 @@ pub(crate) fn materialize_color_indexing(
     let packed_width = subsample_size(width, pack_bits);
     let lookup = PaletteLookup::from_colors(palette.iter().copied());
 
-    // RFC 9649 Section 3.5.4: pack indices into Green with opaque carrier Alpha = 255, R = 0, B = 0.
+    // RFC 9649 Section 3.5.4 stores palette indices in Green; A = 255, R = 0, B = 0 is an
+    // encoder convention so unused channels collapse to 0 payload bits.
     let mut pixels = Vec::with_capacity(packed_width * height);
     if pack_bits == 0 {
         for &p in argb {
@@ -289,7 +290,7 @@ pub(crate) fn materialize_color_indexing(
         }
     }
 
-    // RFC 9649 Section 3.3.4: delta-encode consecutive palette entries per channel.
+    // RFC 9649 Section 3.5.4: delta-encode consecutive palette entries per channel.
     let mut delta_palette = Vec::with_capacity(table_size);
     delta_palette.push(palette[0]);
     for i in 1..table_size {
@@ -363,7 +364,7 @@ mod tests {
                 assert_eq!(out.packed_width, subsample_size(width, out.pack_bits));
                 assert!(
                     out.pixels.iter().all(|&p| argb_alpha(p) == 255),
-                    "RFC 9649 index carrier alpha must be 255"
+                    "index carrier alpha convention must be constant 255"
                 );
 
                 let transform = AppliedTransform::ColorIndexing {

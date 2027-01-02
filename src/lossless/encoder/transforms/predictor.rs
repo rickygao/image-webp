@@ -34,7 +34,7 @@ pub(crate) fn choose_predictor_size_bits(width: usize, height: usize) -> u8 {
 }
 
 fn select_pixel(l: u32, t: u32, tl: u32) -> u32 {
-    // RFC 9649 Section 3.3.1: predict = l + t - tl => |predict - l| = |t - tl|, |predict - t| = |l - tl|.
+    // RFC 9649 Section 3.5.1: predict = l + t - tl => |predict - l| = |t - tl|, |predict - t| = |l - tl|.
     let pl = (i16::from(argb_alpha(t)) - i16::from(argb_alpha(tl))).abs()
         + (i16::from(argb_red(t)) - i16::from(argb_red(tl))).abs()
         + (i16::from(argb_green(t)) - i16::from(argb_green(tl))).abs()
@@ -64,7 +64,7 @@ fn clamp_add_subtract_full_pixel(l: u32, t: u32, tl: u32) -> u32 {
 }
 
 fn clamp_add_subtract_half_byte(a: u8, b: u8) -> u8 {
-    // Truncated signed division `(a - b) / 2` matches RFC 9649 Section 3.3.1.
+    // Truncated signed division `(a - b) / 2` matches RFC 9649 Section 3.5.1.
     let ai = i16::from(a);
     (ai + (ai - i16::from(b)) / 2).clamp(0, 255) as u8
 }
@@ -293,7 +293,7 @@ pub(crate) fn select_predictor_modes(
 
             if tile.is_empty() {
                 let fallback = left_mode.or(top_mode).unwrap_or(0);
-                // RFC 9649 Section 3.5.1: opaque carrier alpha A = 255.
+                // Set A = 255 by encoder convention so sub-image alpha collapses to 0 payload bits.
                 modes[ty * block_width + tx] = pack_argb(255, 0, fallback, 0);
                 continue;
             }
@@ -374,10 +374,17 @@ pub(crate) fn select_predictor_modes(
         }
     }
 
-    // Reconcile tile right-boundary `TR` seams across multi-tile rows in exact raster order so
+    // Reconcile tile right-boundary `TR` seams across multi-tile rows in exact raster order only
+    // when at least one non-rightmost tile selected a TR-dependent mode (`3 | 5 | 9 | 10`), so
     // `residual_hists` matches `smooth_transparent_for_predictor` + `apply_predictor_in_place`
-    // bit-for-bit before the acceptance gate and can be reused directly if accepted.
-    if smooth_transparent && block_width > 1 {
+    // bit-for-bit without rescanning when no cross-tile TR dependency exists.
+    let has_interior_tr_tile = smooth_transparent
+        && block_width > 1
+        && (0..block_height).any(|ty| {
+            let row_off = ty * block_width;
+            (0..block_width - 1).any(|tx| matches!(argb_green(modes[row_off + tx]), 3 | 5 | 9 | 10))
+        });
+    if has_interior_tr_tile {
         residual_hists = exact_smoothed_residual_hists(view, channels, size_bits, &modes);
     }
 

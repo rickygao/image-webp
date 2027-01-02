@@ -874,6 +874,14 @@ pub(crate) fn refine_stream_plan(
     initial: MainStreamPlan,
     chain: Option<SlidingHashChain>,
 ) -> MainStreamPlan {
+    // Release the greedy hash chain before Meta-Huffman whenever DP will not reuse it.
+    let chain = chain.filter(|_| {
+        config.dp_iterations > 0
+            && config.dp_chain_depth > 0
+            && argb.len() >= 4
+            && !matches!(initial.tokens, TokenSource::Uniform)
+            && !initial.box_preferred
+    });
     let with_meta = apply_meta_huffman(argb, width, height, config, initial);
     apply_optimal_dp(argb, width, height, config, with_meta, chain)
 }

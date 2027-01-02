@@ -53,26 +53,28 @@ impl<'a> ImageView<'a> {
 #[non_exhaustive]
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub enum LosslessPreset {
-    /// Fastest lossless encoding (`libwebp -z 0` equivalent).
+    /// Lowest encoding effort for maximum throughput.
     ///
     /// Uses fixed prediction, palette indexing, and RLE with minimal CPU cost.
     Fastest,
-    /// Fast lossless encoding (`libwebp -z 2` equivalent).
+    /// Low encoding effort prioritizing speed over compression ratio.
     ///
     /// Uses fast tiled prediction, palette indexing, and greedy LZ77 with a bounded color cache.
     Fast,
-    /// Balanced speed and compression (`libwebp -z 4` equivalent).
+    /// Balanced encoding speed and compression ratio.
     ///
     /// Uses all four VP8L transforms, adaptive color cache, and Meta-Huffman spatial coding.
     #[default]
     Balanced,
-    /// High compression (`libwebp -z 6` equivalent).
+    /// Higher compression effort with multi-pipeline search.
     ///
-    /// Adds optimal backward-reference parsing and multi-pipeline transform search.
+    /// Adds segmented dynamic-programming backward-reference parsing and multi-pipeline transform
+    /// evaluation.
     High,
-    /// Maximum compression (`libwebp -z 9` equivalent).
+    /// Highest compression effort for smallest output size.
     ///
-    /// Uses deeper search budgets and iterative optimal backward-reference parsing.
+    /// Uses deeper search budgets, iterative segmented dynamic-programming parsing, and broader
+    /// transform-pipeline competition.
     Best,
 }
 
@@ -942,7 +944,7 @@ mod tests {
             })
             .collect();
 
-        // Independently compute expected decoded ARGB ground truth per RFC 9649 Section 3.3.1.
+        // Independently compute expected decoded ARGB ground truth per RFC 9649 Section 3.5.1.
         let add_pixels = |a: u32, b: u32| -> u32 {
             pack_argb(
                 argb_alpha(a).wrapping_add(argb_alpha(b)),

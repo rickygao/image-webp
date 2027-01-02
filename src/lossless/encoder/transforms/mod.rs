@@ -582,7 +582,7 @@ fn apply_spatial_predictor_stage(
     match config.predictor {
         PredictorStrategy::Disabled => initial_hists,
         PredictorStrategy::FixedAvg2 => {
-            if width <= 1 || height <= 1 {
+            if !((width > 1 && height > 1) || pixels.len() >= 4) {
                 return initial_hists;
             }
             let (size_bits, block_width, modes) =
@@ -930,13 +930,12 @@ pub(crate) fn select_best_transform_plan(
     }
 
     // On `Best`, when a runner-up pipeline is within 10% pre-DP, refine both so optimal DP can
-    // overturn close greedy ties (e.g. Cross-Color vs no-Cross-Color). Otherwise drop the loser
-    // before DP to keep peak memory unchanged.
-    let close_runner_up = if config.extra_crunch_candidates {
-        runner_up.filter(|(r, _)| r.total_bits.0 * 10 <= primary.total_bits.0 * 11)
-    } else {
-        None
-    };
+    // overturn close greedy ties (e.g. Cross-Color vs no-Cross-Color). Consume `runner_up` via
+    // `Option::filter` so rejected rasters are always dropped before DP runs on `High` and
+    // non-close `Best` frames.
+    let close_runner_up = runner_up.filter(|(r, _)| {
+        config.extra_crunch_candidates && r.total_bits.0 * 10 <= primary.total_bits.0 * 11
+    });
 
     let winner = refine_frame_plan_dp(primary, height, config, primary_chain);
     if let Some((alt, alt_chain)) = close_runner_up {
@@ -1954,5 +1953,35 @@ mod tests {
         enc.encode(&rgb, width as u32, height as u32, ColorType::Rgb8)
             .unwrap();
         assert_dual_decode(&out, width as u32, height as u32, &rgb, false);
+    }
+
+    #[test]
+    fn fastest_applies_fixed_predictor_on_1d_l8_ramp_strip() {
+        let width = 256usize;
+        let height = 1usize;
+        let l8: Vec<u8> = (0..width).map(|x| x as u8).collect();
+        let expected_rgb: Vec<u8> = l8.iter().flat_map(|&l| [l, l, l]).collect();
+        let argb: Vec<u32> = l8.iter().map(|&l| pack_argb(255, l, l, l)).collect();
+
+        let plan =
+            select_best_transform_plan(argb, width, height, ColorType::L8, EncodeConfig::fastest());
+        assert!(
+            plan.transforms
+                .iter()
+                .any(|t| matches!(t, AppliedTransform::Predictor { .. })),
+            "expected Fastest to apply FixedAvg2 Predictor on 256x1 L8 ramp"
+        );
+
+        let mut out = Vec::new();
+        let mut enc = WebPEncoder::new(&mut out);
+        enc.set_params(EncoderParams::lossless(crate::LosslessPreset::Fastest));
+        enc.encode(&l8, width as u32, height as u32, ColorType::L8)
+            .unwrap();
+        assert!(
+            out.len() < 80,
+            "256x1 L8 ramp under Fastest should compress to < 80 B with Predictor, got {} B",
+            out.len()
+        );
+        assert_dual_decode(&out, width as u32, height as u32, &expected_rgb, false);
     }
 }

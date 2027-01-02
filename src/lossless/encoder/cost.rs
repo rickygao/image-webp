@@ -47,7 +47,7 @@ pub(crate) fn x_log2_x_u64(x: u64, table: &[f64; SLOG2_TABLE_SIZE]) -> f64 {
 }
 
 /// Encodes a positive LZ77 length (`1..=4096`) or distance plane code (`1..=1_048_576`)
-/// into `(prefix_code, extra_bits_count, extra_bits_value)` per RFC 9649 Section 3.4.2.
+/// into `(prefix_code, extra_bits_count, extra_bits_value)` per RFC 9649 Section 3.6.2.2.
 pub(crate) const fn prefix_encode(value: u32) -> (u8, u8, u32) {
     debug_assert!(value >= 1);
     if value <= 4 {

@@ -7,7 +7,7 @@ use crate::lossless::{CODE_LENGTH_CODES, CODE_LENGTH_CODE_ORDER};
 pub(crate) const MAX_HUFFMAN_BITS: u8 = 15;
 const MAX_CODE_LENGTH_BITS: u8 = 7;
 
-// RFC 9649 Section 3.5.2.2: initial `prev_code_len` for code-length RLE symbol 16.
+// RFC 9649 Section 3.7.2.1: initial `prev_code_len` for code-length RLE symbol 16.
 const DEFAULT_PREV_CODE_LEN: u8 = 8;
 
 pub(crate) fn write_single_symbol_tree(w: &mut BitWriter<'_>, symbol: u8) {
@@ -194,7 +194,7 @@ impl HuffmanCode {
                         symbol: first_sym as u8,
                     }
                 } else {
-                    // RFC 9649 Section 3.5.2.2: single symbol >= 256 requires a normal prefix code
+                    // RFC 9649 Section 3.7.2.1: single symbol >= 256 requires a normal prefix code
                     // with code length 1 in the header while consuming 0 payload bits.
                     let mut header_lengths = vec![0u8; alphabet_size];
                     header_lengths[first_sym] = 1;
@@ -997,6 +997,9 @@ mod tests {
                 return Err("empty Huffman tree");
             }
             if active == 1 {
+                if max_len != 1 {
+                    return Err("single-symbol Huffman tree must have code length 1");
+                }
                 return Ok(Self::Single(single_sym));
             }
 
@@ -1075,7 +1078,7 @@ mod tests {
         alphabet_size: usize,
     ) -> DecodedHuffman {
         if r.read_bits(1) == 1 {
-            // Simple prefix code (RFC 9649 Section 3.5.2.1)
+            // Simple prefix code (RFC 9649 Section 3.7.2.1)
             let num_symbols = (r.read_bits(1) as usize) + 1;
             let is_first_8bits = r.read_bits(1) == 1;
             let sym0 = r.read_bits(if is_first_8bits { 8 } else { 1 }) as u16;
@@ -1086,7 +1089,7 @@ mod tests {
             return DecodedHuffman::simple_two(sym0, sym1);
         }
 
-        // Normal prefix code (RFC 9649 Section 3.5.2.2)
+        // Normal prefix code (RFC 9649 Section 3.7.2.1)
         let num_code_lengths = (r.read_bits(4) as usize) + 4;
         assert!(num_code_lengths <= CODE_LENGTH_CODES);
         let mut cl_lengths = [0u8; CODE_LENGTH_CODES];
@@ -1143,6 +1146,7 @@ mod tests {
     #[test]
     fn test_decoder_rejects_empty_and_incomplete_huffman_trees() {
         assert!(DecodedHuffman::from_lengths(&[0, 0, 0]).is_err());
+        assert!(DecodedHuffman::from_lengths(&[0, 2, 0]).is_err());
         assert!(DecodedHuffman::from_lengths(&[2, 2, 0]).is_err());
         assert!(DecodedHuffman::from_lengths(&[1, 2, 0]).is_err());
         assert!(DecodedHuffman::from_lengths(&[1, 1, 1]).is_err());
