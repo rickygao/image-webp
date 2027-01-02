@@ -592,7 +592,6 @@ fn select_greedy_leaf_plan(
     }
 }
 
-#[cfg(test)]
 pub(crate) fn select_subimage_stream_plan(
     argb: &[u32],
     width: usize,

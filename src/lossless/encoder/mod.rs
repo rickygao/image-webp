@@ -7,17 +7,17 @@ mod huffman;
 mod lz77;
 mod pixel;
 mod stream_plan;
+mod transforms;
 
 use bit_writer::BitWriter;
-use color_cache::{ColorCache, MAX_COLOR_CACHE_BITS};
+use color_cache::ColorCache;
 use cost::prefix_encode;
-use huffman::write_single_symbol_tree;
 use lz77::{distance_to_plane_code, NUM_GREEN_AND_LENGTH_CODES};
-use pixel::{argb_alpha, argb_blue, argb_green, argb_red, pack_argb, sub_pixels};
+use pixel::{argb_alpha, argb_blue, argb_green, argb_red, pack_argb};
 use stream_plan::{
-    select_best_stream_plan, stream_tokens_with_cache, EmittedToken, HuffmanTreeGroup,
-    MainStreamPlan,
+    stream_tokens_with_cache, EmittedToken, HuffmanTreeGroup, LeafStreamPlan, MainStreamPlan,
 };
+use transforms::{select_best_transform_plan, write_transforms};
 
 /// Allows fine-tuning some encoder parameters.
 ///
@@ -114,11 +114,10 @@ fn write_single_tree_body(
     });
 }
 
-#[cfg(test)]
 pub(crate) fn write_leaf_stream_plan(
     w: &mut BitWriter<'_>,
     argb: &[u32],
-    plan: &stream_plan::LeafStreamPlan,
+    plan: &LeafStreamPlan,
     width: usize,
 ) {
     let start_bits = w.bits_written();
@@ -170,6 +169,14 @@ fn detect_uniform_pixel(data: &[u8], color: ColorType) -> Option<u32> {
     }
 }
 
+fn write_vp8l_header(w: &mut BitWriter<'_>, width: u32, height: u32, is_alpha: bool) {
+    w.write_bits(0x2f, 8);
+    w.write_bits(u64::from(width) - 1, 14);
+    w.write_bits(u64::from(height) - 1, 14);
+    w.write_bit(is_alpha);
+    w.write_bits(0x0, 3);
+}
+
 /// Encode image data losslessly with the indicated color type.
 ///
 /// # Panics
@@ -204,19 +211,18 @@ pub(crate) fn encode_frame_lossless(
 
     if let Some(uniform_argb) = detect_uniform_pixel(data, color) {
         let uniform_plan = MainStreamPlan::uniform(uniform_argb);
-        let total_bytes = header_bytes + (1 + uniform_plan.exact_bits.0).div_ceil(8) as usize;
+        let body_bits = 1 + uniform_plan.exact_bits.0;
+        let total_bytes = header_bytes + body_bits.div_ceil(8) as usize;
         let final_len = out.len() + total_bytes;
         out.reserve_exact(total_bytes + (final_len & 1));
         let mut w = BitWriter::new(out, total_bytes);
         if !implicit_dimensions {
-            w.write_bits(0x2f, 8);
-            w.write_bits(u64::from(width) - 1, 14);
-            w.write_bits(u64::from(height) - 1, 14);
-            w.write_bit(is_alpha);
-            w.write_bits(0x0, 3);
+            write_vp8l_header(&mut w, width, height, is_alpha);
         }
-        w.write_bit(false); // transforms done
+        let body_start = w.bits_written();
+        write_transforms(&mut w, &[]);
         write_main_stream_plan(&mut w, &[], &uniform_plan, width as usize);
+        debug_assert_eq!(w.bits_written() - body_start, body_bits);
         w.finish();
         debug_assert_eq!(out.len(), final_len);
         return Ok(());
@@ -224,7 +230,7 @@ pub(crate) fn encode_frame_lossless(
 
     let width_usize = width as usize;
     let height_usize = height as usize;
-    let mut argb: Vec<u32> = match color {
+    let argb: Vec<u32> = match color {
         ColorType::L8 => data.iter().map(|&l| pack_argb(255, l, l, l)).collect(),
         ColorType::La8 => data
             .chunks_exact(2)
@@ -240,64 +246,23 @@ pub(crate) fn encode_frame_lossless(
             .collect(),
     };
 
-    for p in &mut argb {
-        let g = argb_green(*p);
-        let r = argb_red(*p).wrapping_sub(g);
-        let b = argb_blue(*p).wrapping_sub(g);
-        *p = pack_argb(argb_alpha(*p), r, g, b);
-    }
-
-    if params.use_predictor_transform {
-        for y in (1..height_usize).rev() {
-            let row = y * width_usize;
-            for x in 0..width_usize {
-                argb[row + x] = sub_pixels(argb[row + x], argb[row - width_usize + x]);
-            }
-        }
-        for x in (1..width_usize).rev() {
-            argb[x] = sub_pixels(argb[x], argb[x - 1]);
-        }
-        argb[0] = sub_pixels(argb[0], 0xff00_0000);
-    }
-
-    let plan = select_best_stream_plan(&argb, width_usize, MAX_COLOR_CACHE_BITS);
-    let transform_bits: u64 =
-        3 + if params.use_predictor_transform {
-            6 + 1 + 11 + 16
-        } else {
-            0
-        } + 1;
-    let total_bytes = header_bytes + (transform_bits + plan.exact_bits.0).div_ceil(8) as usize;
+    let frame_plan = select_best_transform_plan(argb, width_usize, height_usize, color, params);
+    let total_bytes = header_bytes + frame_plan.total_bits.0.div_ceil(8) as usize;
     let final_len = out.len() + total_bytes;
     out.reserve_exact(total_bytes + (final_len & 1));
     let mut w = BitWriter::new(out, total_bytes);
-
     if !implicit_dimensions {
-        w.write_bits(0x2f, 8); // signature
-        w.write_bits(u64::from(width) - 1, 14);
-        w.write_bits(u64::from(height) - 1, 14);
-
-        w.write_bit(is_alpha); // alpha used
-        w.write_bits(0x0, 3); // version
+        write_vp8l_header(&mut w, width, height, is_alpha);
     }
-
-    // subtract green transform
-    w.write_bits(0b101, 3);
-
-    // predictor transform
-    if params.use_predictor_transform {
-        w.write_bits(0b111001, 6);
-        w.write_bit(false); // no color cache
-        write_single_symbol_tree(&mut w, 2);
-        for _ in 0..4 {
-            write_single_symbol_tree(&mut w, 0);
-        }
-    }
-
-    // transforms done
-    w.write_bit(false);
-
-    write_main_stream_plan(&mut w, &argb, &plan, width_usize);
+    let body_start = w.bits_written();
+    write_transforms(&mut w, &frame_plan.transforms);
+    write_main_stream_plan(
+        &mut w,
+        &frame_plan.pixels,
+        &frame_plan.main_plan,
+        frame_plan.width,
+    );
+    debug_assert_eq!(w.bits_written() - body_start, frame_plan.total_bits.0);
     w.finish();
     debug_assert_eq!(out.len(), final_len);
     Ok(())

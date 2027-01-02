@@ -1,0 +1,294 @@
+//! RFC 9649 VP8L Color Indexing transform.
+
+use crate::lossless::encoder::pixel::{
+    argb_alpha, argb_blue, argb_green, argb_red, pack_argb, sub_pixels,
+};
+
+use super::subsample_size;
+
+pub(crate) const MAX_PALETTE_SIZE: usize = 256;
+
+const PALETTE_HASH_SIZE: usize = 512;
+const PALETTE_HASH_MASK: usize = PALETTE_HASH_SIZE - 1;
+
+pub(crate) struct ColorIndexingOutput {
+    #[cfg(test)]
+    pub(crate) pack_bits: u8,
+    pub(crate) packed_width: usize,
+    pub(crate) delta_palette: Vec<u32>,
+    /// Transformed pixels (`packed_width * height`), index byte in Green (`A=255, R=B=0`).
+    pub(crate) pixels: Vec<u32>,
+}
+
+pub(crate) const fn palette_pack_bits(table_size: usize) -> u8 {
+    debug_assert!(table_size >= 1 && table_size <= MAX_PALETTE_SIZE);
+    if table_size <= 2 {
+        3
+    } else if table_size <= 4 {
+        2
+    } else if table_size <= 16 {
+        1
+    } else {
+        0
+    }
+}
+
+const fn palette_hash(argb: u32) -> usize {
+    (argb.wrapping_mul(0x9e37_79b1) >> 23) as usize & PALETTE_HASH_MASK
+}
+
+struct PaletteLookup {
+    slots: [Option<(u32, u8)>; PALETTE_HASH_SIZE],
+}
+
+impl PaletteLookup {
+    fn from_colors(colors: impl IntoIterator<Item = u32>) -> Self {
+        let mut slots = [None; PALETTE_HASH_SIZE];
+        for (idx, color) in colors.into_iter().enumerate() {
+            debug_assert!(idx < MAX_PALETTE_SIZE);
+            let mut slot = palette_hash(color);
+            while slots[slot].is_some() {
+                slot = (slot + 1) & PALETTE_HASH_MASK;
+            }
+            slots[slot] = Some((color, idx as u8));
+        }
+        Self { slots }
+    }
+
+    fn index_of(&self, color: u32) -> u8 {
+        let mut slot = palette_hash(color);
+        loop {
+            match self.slots[slot] {
+                Some((c, idx)) if c == color => return idx,
+                Some(_) => slot = (slot + 1) & PALETTE_HASH_MASK,
+                None => unreachable!("every image pixel must exist in its palette"),
+            }
+        }
+    }
+}
+
+fn most_frequent_index(entries: &[(u32, u32)]) -> usize {
+    entries
+        .iter()
+        .enumerate()
+        .max_by(|(_, &(ca, fa)), (_, &(cb, fb))| fa.cmp(&fb).then_with(|| cb.cmp(&ca)))
+        .map(|(i, _)| i)
+        .unwrap()
+}
+
+pub(crate) fn extract_unique_colors(argb: &[u32], max_colors: usize) -> Option<Vec<(u32, u32)>> {
+    debug_assert!((1..=MAX_PALETTE_SIZE).contains(&max_colors));
+    if argb.is_empty() {
+        return None;
+    }
+    let mut table: [Option<(u32, u8)>; PALETTE_HASH_SIZE] = [None; PALETTE_HASH_SIZE];
+    let mut entries: Vec<(u32, u32)> = Vec::new();
+
+    for &pixel in argb {
+        let mut slot = palette_hash(pixel);
+        loop {
+            match table[slot] {
+                Some((color, idx)) if color == pixel => {
+                    entries[usize::from(idx)].1 += 1;
+                    break;
+                }
+                None => {
+                    if entries.len() == max_colors {
+                        return None;
+                    }
+                    let idx = entries.len() as u8;
+                    table[slot] = Some((pixel, idx));
+                    entries.push((pixel, 1));
+                    break;
+                }
+                Some(_) => {
+                    slot = (slot + 1) & PALETTE_HASH_MASK;
+                }
+            }
+        }
+    }
+
+    Some(entries)
+}
+
+fn argb_l1_distance(a: u32, b: u32) -> u32 {
+    u32::from(argb_alpha(a).abs_diff(argb_alpha(b)))
+        + u32::from(argb_red(a).abs_diff(argb_red(b)))
+        + u32::from(argb_green(a).abs_diff(argb_green(b)))
+        + u32::from(argb_blue(a).abs_diff(argb_blue(b)))
+}
+
+/// Orders palette entries via a greedy nearest-neighbor L1 ARGB chain starting from the most
+/// frequent color (minimizes delta-palette header bits).
+pub(crate) fn order_palette_color_delta(entries: &[(u32, u32)]) -> Vec<u32> {
+    let n = entries.len();
+    debug_assert!((1..=MAX_PALETTE_SIZE).contains(&n));
+
+    let mut remaining: Vec<(u32, u32)> = entries.to_vec();
+    let start_pos = most_frequent_index(&remaining);
+
+    let mut ordered = Vec::with_capacity(n);
+    let mut current = remaining.swap_remove(start_pos).0;
+    ordered.push(current);
+
+    while !remaining.is_empty() {
+        let mut best_i = 0usize;
+        let mut best_dist = argb_l1_distance(current, remaining[0].0);
+        let mut best_color = remaining[0].0;
+
+        for (i, &(color, _)) in remaining.iter().enumerate().skip(1) {
+            let d = argb_l1_distance(current, color);
+            if d < best_dist || (d == best_dist && color < best_color) {
+                best_dist = d;
+                best_color = color;
+                best_i = i;
+            }
+        }
+        current = remaining.swap_remove(best_i).0;
+        ordered.push(current);
+    }
+
+    ordered
+}
+
+/// Materializes the Color Indexing index buffer and delta-encoded palette from a pre-ordered
+/// `palette` (`1..=256` unique colors), returning `None` if allocating the index raster fails.
+pub(crate) fn materialize_color_indexing(
+    argb: &[u32],
+    width: usize,
+    height: usize,
+    palette: Vec<u32>,
+) -> Option<ColorIndexingOutput> {
+    debug_assert_eq!(width * height, argb.len());
+    let table_size = palette.len();
+    let pack_bits = palette_pack_bits(table_size);
+    let packed_width = subsample_size(width, pack_bits);
+    let pixel_count = packed_width.checked_mul(height)?;
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(pixel_count).ok()?;
+    let lookup = PaletteLookup::from_colors(palette.iter().copied());
+
+    // RFC 9649 Section 3.5.4 stores palette indices in Green; A = 255, R = 0, B = 0 is an
+    // encoder convention so unused channels collapse to 0 payload bits.
+    if pack_bits == 0 {
+        for &p in argb {
+            pixels.push(pack_argb(255, 0, lookup.index_of(p), 0));
+        }
+    } else {
+        let pixels_per_byte = 1usize << pack_bits;
+        let bits_per_pixel = 8usize >> pack_bits;
+        for row in argb.chunks_exact(width) {
+            for group in row.chunks(pixels_per_byte) {
+                let mut byte = 0u8;
+                for (sub, &p) in group.iter().enumerate() {
+                    byte |= lookup.index_of(p) << (sub * bits_per_pixel);
+                }
+                pixels.push(pack_argb(255, 0, byte, 0));
+            }
+        }
+    }
+
+    // RFC 9649 Section 3.5.4: delta-encode consecutive palette entries per channel.
+    let mut delta_palette = Vec::with_capacity(table_size);
+    delta_palette.push(palette[0]);
+    for i in 1..table_size {
+        delta_palette.push(sub_pixels(palette[i], palette[i - 1]));
+    }
+
+    Some(ColorIndexingOutput {
+        #[cfg(test)]
+        pack_bits,
+        packed_width,
+        delta_palette,
+        pixels,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn try_apply_color_indexing(
+    argb: &[u32],
+    width: usize,
+    height: usize,
+    max_colors: usize,
+) -> Option<ColorIndexingOutput> {
+    let entries = extract_unique_colors(argb, max_colors)?;
+    let palette = order_palette_color_delta(&entries);
+    materialize_color_indexing(argb, width, height, palette)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lossless::encoder::transforms::{
+        tests::decode_single_transform_dual, AppliedTransform, CompiledSubImage,
+    };
+
+    fn argb_to_rgba(argb: &[u32]) -> Vec<u8> {
+        argb.iter()
+            .flat_map(|&p| [argb_red(p), argb_green(p), argb_blue(p), argb_alpha(p)])
+            .collect()
+    }
+
+    #[test]
+    fn color_indexing_roundtrips_all_packing_bands_and_odd_widths() {
+        let color_counts = [1usize, 2, 3, 4, 5, 16, 17, 256];
+        let widths = [1usize, 3, 5, 7, 9, 17];
+
+        for &num_colors in &color_counts {
+            let palette: Vec<u32> = (0..num_colors)
+                .map(|i| {
+                    pack_argb(
+                        if i == 0 { 0 } else { 255 },
+                        ((i * 37) & 0xff) as u8,
+                        ((i * 73 + 11) & 0xff) as u8,
+                        ((i * 19 + 5) & 0xff) as u8,
+                    )
+                })
+                .collect();
+
+            for &width in &widths {
+                let height = (num_colors / width + 2).max(3);
+                let mut argb = Vec::with_capacity(width * height);
+                for idx in 0..width * height {
+                    // Ensure all `num_colors` appear at least once when image has enough pixels.
+                    let c = palette[idx % num_colors];
+                    argb.push(c);
+                }
+
+                let out = try_apply_color_indexing(&argb, width, height, MAX_PALETTE_SIZE)
+                    .expect("<= 256 colors must succeed");
+                let actual_colors = out.delta_palette.len();
+                assert_eq!(out.pack_bits, palette_pack_bits(actual_colors));
+                assert_eq!(out.packed_width, subsample_size(width, out.pack_bits));
+                assert!(
+                    out.pixels.iter().all(|&p| argb_alpha(p) == 255),
+                    "index carrier alpha convention must be constant 255"
+                );
+
+                let transform = AppliedTransform::ColorIndexing {
+                    subimage: CompiledSubImage::compile(out.delta_palette, actual_colors, 0),
+                };
+                let decoded = decode_single_transform_dual(
+                    transform,
+                    &out.pixels,
+                    out.packed_width,
+                    width,
+                    height,
+                );
+                assert_eq!(
+                    decoded,
+                    argb_to_rgba(&argb),
+                    "palette mismatch for num_colors={num_colors}, width={width}, height={height}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn color_indexing_returns_none_when_exceeding_max_colors() {
+        let argb: Vec<u32> = (0..257u32).map(|i| 0xff00_0000 | i).collect();
+        assert!(try_apply_color_indexing(&argb, 257, 1, MAX_PALETTE_SIZE).is_none());
+        assert!(try_apply_color_indexing(&argb[..17], 17, 1, 16).is_none());
+        assert!(try_apply_color_indexing(&argb[..16], 16, 1, 16).is_some());
+    }
+}
