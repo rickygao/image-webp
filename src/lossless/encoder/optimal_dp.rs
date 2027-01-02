@@ -15,6 +15,7 @@ use super::stream_plan::{EntropyCoding, HuffmanTreeGroup};
 use super::ImageView;
 
 pub(crate) const DP_SEGMENT_SIZE: usize = 262_144;
+const MAX_PARETO_CANDS: usize = 24;
 const UNSEEN_SYMBOL_PENALTY: f32 = 16.0;
 const EXACT_SUBLEN_LIMIT: usize = 24;
 const CONSTANT_RUN_FAST_THRESHOLD: usize = 64;
@@ -198,7 +199,13 @@ struct MatchCand {
     dist_cost: f32,
 }
 
-fn insert_pareto(cands: &mut [MatchCand; 24], count: &mut usize, len: u16, dist: u32, dc: f32) {
+fn insert_pareto(
+    cands: &mut [MatchCand; MAX_PARETO_CANDS],
+    count: &mut usize,
+    len: u16,
+    dist: u32,
+    dc: f32,
+) {
     let mut i = 0usize;
     while i < *count {
         let c = cands[i];
@@ -286,8 +293,13 @@ impl SegmentDpScratch {
         while cur > 0 {
             let len = self.len[cur];
             if len == 0 {
-                self.tokens.push(RefToken::Literals(1));
+                let mut lit_run = 1u32;
                 cur -= 1;
+                while cur > 0 && self.len[cur] == 0 {
+                    lit_run += 1;
+                    cur -= 1;
+                }
+                self.tokens.push(RefToken::Literals(lit_run));
             } else {
                 self.tokens.push(RefToken::Copy {
                     len,
@@ -298,7 +310,7 @@ impl SegmentDpScratch {
         }
         for &tok in self.tokens.iter().rev() {
             let ok = match tok {
-                RefToken::Literals(_) => out.try_push_literal(max_tokens),
+                RefToken::Literals(count) => out.try_push_literals(count, max_tokens),
                 RefToken::Copy { len, dist } => out.try_push_copy(len, dist, max_tokens),
             };
             if !ok {
@@ -335,7 +347,7 @@ impl MatchTrackers {
         cfg: DpConfig<'_>,
         group: &GroupCost,
         chain: Option<&SlidingHashChain>,
-        cands: &mut [MatchCand; 24],
+        cands: &mut [MatchCand; MAX_PARETO_CANDS],
     ) -> (usize, Option<(u32, f32)>) {
         let argb = view.argb;
         let width = view.width;
@@ -574,6 +586,7 @@ pub(crate) fn optimal_dp_parse_segmented(
     let mut cache = (cfg.cache_bits > 0).then(|| ColorCache::new(cfg.cache_bits));
     let mut trackers = MatchTrackers::new(view.width);
     let mut dp = SegmentDpScratch::new(seg_cap);
+    let mut cands = [MatchCand::default(); MAX_PARETO_CANDS];
 
     let mut cursor = RasterCursor::new(view.width);
     let mut seg_start = 0usize;
@@ -620,7 +633,6 @@ pub(crate) fn optimal_dp_parse_segmented(
                 continue;
             }
 
-            let mut cands = [MatchCand::default(); 24];
             let (cand_count, best_len1) =
                 trackers.collect_matches_at(view, &step, cfg, group, chain.as_deref(), &mut cands);
 
@@ -834,22 +846,15 @@ mod tests {
         let mut emitted_pos = 0usize;
         let mut tok_at_boundary = None;
         let mut enc_cache = ColorCache::new(cache_bits);
-        stream_tokens_with_cache(
-            &argb,
-            &tokens,
-            cache_bits,
-            width,
-            Some(&mut enc_cache),
-            |tok| {
-                if emitted_pos == seg_len {
-                    tok_at_boundary = Some(tok);
-                }
-                emitted_pos += match tok {
-                    EmittedToken::Literal(_) | EmittedToken::CacheIdx(_) => 1,
-                    EmittedToken::Copy { len, .. } => usize::from(len),
-                };
-            },
-        );
+        stream_tokens_with_cache(&argb, &tokens, width, Some(&mut enc_cache), |tok| {
+            if emitted_pos == seg_len {
+                tok_at_boundary = Some(tok);
+            }
+            emitted_pos += match tok {
+                EmittedToken::Literal(_) | EmittedToken::CacheIdx(_) => 1,
+                EmittedToken::Copy { len, .. } => usize::from(len),
+            };
+        });
         assert_eq!(
             tok_at_boundary,
             Some(EmittedToken::CacheIdx(target_slot as u16)),

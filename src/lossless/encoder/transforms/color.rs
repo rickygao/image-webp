@@ -99,8 +99,7 @@ pub(crate) fn select_cross_color_multipliers(
     let table = slog2_table();
     let mut accum_r = [0u32; 256];
     let mut accum_b = [0u32; 256];
-    let mut best_hist = SparseHist::new();
-    let mut cand_hist = SparseHist::new();
+    let mut hist_pair = [SparseHist::new(), SparseHist::new()];
 
     let mut data = vec![0u32; block_width * block_height];
     let mut any_nonzero = false;
@@ -151,8 +150,8 @@ pub(crate) fn select_cross_color_multipliers(
                     },
                     table,
                 };
-                let m = red_ctx.search(g2r_ols, &mut best_hist, &mut cand_hist);
-                best_hist.commit_into(&mut accum_r);
+                let (m, best_slot) = red_ctx.search(g2r_ols, &mut hist_pair);
+                hist_pair[best_slot].commit_into(&mut accum_r);
                 m
             };
 
@@ -180,16 +179,15 @@ pub(crate) fn select_cross_color_multipliers(
                         },
                         table,
                     };
-                    let pair = blue_ctx.search(
+                    let (pair, best_slot) = blue_ctx.search(
                         (
                             if search_g { g2b_ols } else { 0 },
                             if search_r { r2b_ols } else { 0 },
                         ),
                         (search_g, search_r),
-                        &mut best_hist,
-                        &mut cand_hist,
+                        &mut hist_pair,
                     );
-                    best_hist.commit_into(&mut accum_b);
+                    hist_pair[best_slot].commit_into(&mut accum_b);
                     pair
                 }
             };
@@ -370,13 +368,33 @@ impl RedTileCtx<'_> {
         gain
     }
 
-    /// Searches `green_to_red` for one tile, leaving the winning residual histogram in `best_hist`.
-    fn search(&self, ols_g2r: i8, best_hist: &mut SparseHist, cand_hist: &mut SparseHist) -> i8 {
+    /// Searches `green_to_red` for one tile, returning `(best_multiplier, best_slot)` with the
+    /// winning residual histogram stored in `hist_pair[best_slot]`.
+    fn search(&self, ols_g2r: i8, hist_pair: &mut [SparseHist; 2]) -> (i8, usize) {
+        let mut best_slot = 0usize;
+        let mut cur_slot = 1usize;
         let mut best_m = 0i8;
-        let mut best_gain = self.score(0, best_hist);
+        let mut best_gain = self.score(0, &mut hist_pair[best_slot]);
 
-        let mut seen = [0i8; 6];
+        // At most 1 (zero) + 5 (seeds) + 8 (4 steps x 2 directions) = 14 candidates <= 16.
+        let mut seen = [0i8; 16];
         let mut seen_len = 1usize;
+        let mut try_cand = |cand: i8| -> bool {
+            if seen[..seen_len].contains(&cand) {
+                return false;
+            }
+            seen[seen_len] = cand;
+            seen_len += 1;
+            let g = self.score(cand, &mut hist_pair[cur_slot]);
+            if g > best_gain {
+                best_gain = g;
+                std::mem::swap(&mut best_slot, &mut cur_slot);
+                true
+            } else {
+                false
+            }
+        };
+
         for hint in [
             Some(ols_g2r),
             Some(32),
@@ -387,15 +405,8 @@ impl RedTileCtx<'_> {
         .into_iter()
         .flatten()
         {
-            if !seen[..seen_len].contains(&hint) {
-                seen[seen_len] = hint;
-                seen_len += 1;
-                let g = self.score(hint, cand_hist);
-                if g > best_gain {
-                    best_gain = g;
-                    best_m = hint;
-                    std::mem::swap(best_hist, cand_hist);
-                }
+            if try_cand(hint) {
+                best_m = hint;
             }
         }
 
@@ -403,19 +414,13 @@ impl RedTileCtx<'_> {
             let center = i16::from(best_m);
             for delta in [-step, step] {
                 let cand = (center + delta).clamp(-128, 127) as i8;
-                if cand == best_m {
-                    continue;
-                }
-                let g = self.score(cand, cand_hist);
-                if g > best_gain {
-                    best_gain = g;
+                if try_cand(cand) {
                     best_m = cand;
-                    std::mem::swap(best_hist, cand_hist);
                 }
             }
         }
 
-        best_m
+        (best_m, best_slot)
     }
 }
 
@@ -456,21 +461,42 @@ impl BlueTileCtx<'_> {
         gain
     }
 
-    /// Searches `(green_to_blue, red_to_blue)` for one tile, leaving the winning residual histogram
-    /// in `best_hist`.
+    /// Searches `(green_to_blue, red_to_blue)` for one tile, returning `((g2b, r2b), best_slot)`
+    /// with the winning residual histogram stored in `hist_pair[best_slot]`.
     fn search(
         &self,
         ols_pair: (i8, i8),
         (search_g, search_r): (bool, bool),
-        best_hist: &mut SparseHist,
-        cand_hist: &mut SparseHist,
-    ) -> (i8, i8) {
+        hist_pair: &mut [SparseHist; 2],
+    ) -> ((i8, i8), usize) {
+        let mut best_slot = 0usize;
+        let mut cur_slot = 1usize;
         let mut best_g2b = 0i8;
         let mut best_r2b = 0i8;
-        let mut best_gain = self.score(0, 0, best_hist);
+        let mut best_gain = self.score(0, 0, &mut hist_pair[best_slot]);
 
         let mask_pair =
             |(g, r): (i8, i8)| (if search_g { g } else { 0 }, if search_r { r } else { 0 });
+
+        // At most 1 (zero) + 9 (seeds) + 16 (4 steps x 2 axes x 2 directions) = 26 <= 32.
+        let mut seen = [(0i8, 0i8); 32];
+        let mut seen_len = 1usize;
+        let mut try_cand = |pair: (i8, i8)| -> bool {
+            if seen[..seen_len].contains(&pair) {
+                return false;
+            }
+            seen[seen_len] = pair;
+            seen_len += 1;
+            let (hg, hr) = pair;
+            let g = self.score(hg, hr, &mut hist_pair[cur_slot]);
+            if g > best_gain {
+                best_gain = g;
+                std::mem::swap(&mut best_slot, &mut cur_slot);
+                true
+            } else {
+                false
+            }
+        };
 
         let seeds = [
             Some(mask_pair(ols_pair)),
@@ -483,20 +509,9 @@ impl BlueTileCtx<'_> {
             self.neighbors.left.map(mask_pair),
             self.neighbors.top.map(mask_pair),
         ];
-        let mut seen = [(0i8, 0i8); 10];
-        let mut seen_len = 1usize;
         for pair in seeds.into_iter().flatten() {
-            if !seen[..seen_len].contains(&pair) {
-                seen[seen_len] = pair;
-                seen_len += 1;
-                let (hg, hr) = pair;
-                let g = self.score(hg, hr, cand_hist);
-                if g > best_gain {
-                    best_gain = g;
-                    best_g2b = hg;
-                    best_r2b = hr;
-                    std::mem::swap(best_hist, cand_hist);
-                }
+            if try_cand(pair) {
+                (best_g2b, best_r2b) = pair;
             }
         }
 
@@ -505,14 +520,8 @@ impl BlueTileCtx<'_> {
                 let c_g = i16::from(best_g2b);
                 for delta in [-step, step] {
                     let cand = (c_g + delta).clamp(-128, 127) as i8;
-                    if cand == best_g2b {
-                        continue;
-                    }
-                    let g = self.score(cand, best_r2b, cand_hist);
-                    if g > best_gain {
-                        best_gain = g;
+                    if try_cand((cand, best_r2b)) {
                         best_g2b = cand;
-                        std::mem::swap(best_hist, cand_hist);
                     }
                 }
             }
@@ -520,20 +529,14 @@ impl BlueTileCtx<'_> {
                 let c_r = i16::from(best_r2b);
                 for delta in [-step, step] {
                     let cand = (c_r + delta).clamp(-128, 127) as i8;
-                    if cand == best_r2b {
-                        continue;
-                    }
-                    let g = self.score(best_g2b, cand, cand_hist);
-                    if g > best_gain {
-                        best_gain = g;
+                    if try_cand((best_g2b, cand)) {
                         best_r2b = cand;
-                        std::mem::swap(best_hist, cand_hist);
                     }
                 }
             }
         }
 
-        (best_g2b, best_r2b)
+        ((best_g2b, best_r2b), best_slot)
     }
 }
 

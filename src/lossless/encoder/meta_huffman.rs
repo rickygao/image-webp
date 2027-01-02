@@ -332,7 +332,7 @@ fn build_tile_histograms(
     let mut cache = (cache_bits > 0).then(|| ColorCache::new(cache_bits));
     let mut cursor = RasterCursor::new(width);
 
-    stream_tokens_with_cache(argb, tokens, cache_bits, width, cache.as_mut(), |tok| {
+    stream_tokens_with_cache(argb, tokens, width, cache.as_mut(), |tok| {
         let (x, y) = cursor.coords();
         tile_hists[grid.tile_index(x, y)].add_emitted(tok, width);
         cursor.advance_token(tok);
@@ -1052,7 +1052,7 @@ mod tests {
             // Walk tokens with RasterCursor to prove at least one backward copy crosses tiles.
             let mut cursor = RasterCursor::new(w);
             let mut saw_cross_tile_copy = false;
-            stream_tokens_with_cache(&argb, &plan.tokens, plan.cache_bits, w, None, |tok| {
+            stream_tokens_with_cache(&argb, &plan.tokens, w, None, |tok| {
                 let (sx, sy) = cursor.coords();
                 let start_tile = meta.grid.tile_index(sx, sy);
                 cursor.advance_token(tok);

@@ -219,7 +219,7 @@ fn write_single_tree_body(
     }
 
     let mut cache = (cache_bits > 0).then(|| ColorCache::new(cache_bits));
-    stream_tokens_with_cache(argb, tokens, cache_bits, width, cache.as_mut(), |tok| {
+    stream_tokens_with_cache(argb, tokens, width, cache.as_mut(), |tok| {
         write_emitted_token(w, trees, width, tok);
     });
 }
@@ -271,20 +271,13 @@ pub(crate) fn write_main_stream_plan(
             let mut cursor = RasterCursor::new(width);
             let mut cache = (plan.cache_bits > 0).then(|| ColorCache::new(plan.cache_bits));
 
-            stream_tokens_with_cache(
-                argb,
-                &plan.tokens,
-                plan.cache_bits,
-                width,
-                cache.as_mut(),
-                |tok| {
-                    let (x, y) = cursor.coords();
-                    let tile_idx = meta.grid.tile_index(x, y);
-                    let group = &meta.groups[usize::from(meta.tile_to_group[tile_idx])];
-                    write_emitted_token(w, group, width, tok);
-                    cursor.advance_token(tok);
-                },
-            );
+            stream_tokens_with_cache(argb, &plan.tokens, width, cache.as_mut(), |tok| {
+                let (x, y) = cursor.coords();
+                let tile_idx = meta.grid.tile_index(x, y);
+                let group = &meta.groups[usize::from(meta.tile_to_group[tile_idx])];
+                write_emitted_token(w, group, width, tok);
+                cursor.advance_token(tok);
+            });
         }
     }
     debug_assert_eq!(w.bits_written() - start_bits, plan.exact_bits.0);
@@ -641,7 +634,7 @@ mod tests {
         let tokens = TokenSource::Explicit(refs);
         let mut hist = HistogramSet::new(cache_bits);
         let mut cache = (cache_bits > 0).then(|| ColorCache::new(cache_bits));
-        stream_tokens_with_cache(argb, &tokens, cache_bits, width, cache.as_mut(), |tok| {
+        stream_tokens_with_cache(argb, &tokens, width, cache.as_mut(), |tok| {
             hist.add_emitted(tok, width);
         });
         let (trees, exact_bits) = hist.build_trees_with_exact_cost(cache_bits);
@@ -718,18 +711,11 @@ mod tests {
             let mut first_token = None;
             let mut cache = ColorCache::new(cache_bits);
             let base_tokens = TokenSource::Explicit(base_refs.clone());
-            stream_tokens_with_cache(
-                &argb,
-                &base_tokens,
-                cache_bits,
-                width,
-                Some(&mut cache),
-                |tok| {
-                    if first_token.is_none() {
-                        first_token = Some(tok);
-                    }
-                },
-            );
+            stream_tokens_with_cache(&argb, &base_tokens, width, Some(&mut cache), |tok| {
+                if first_token.is_none() {
+                    first_token = Some(tok);
+                }
+            });
             assert_eq!(first_token, Some(EmittedToken::Literal(0x0000_0000)));
 
             let plan = build_plan_from_refs(&argb, base_refs.clone(), cache_bits, width);

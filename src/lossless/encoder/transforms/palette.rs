@@ -252,38 +252,36 @@ pub(crate) fn order_palette_cooccurrence(
 }
 
 /// Materializes the Color Indexing index buffer and delta-encoded palette from a pre-ordered
-/// `palette` (`1..=256` unique colors).
+/// `palette` (`1..=256` unique colors), returning `None` if allocating the index raster fails.
 pub(crate) fn materialize_color_indexing(
     argb: &[u32],
     width: usize,
     height: usize,
     palette: Vec<u32>,
-) -> ColorIndexingOutput {
+) -> Option<ColorIndexingOutput> {
     debug_assert_eq!(width * height, argb.len());
     let table_size = palette.len();
     let pack_bits = palette_pack_bits(table_size);
     let packed_width = subsample_size(width, pack_bits);
+    let pixel_count = packed_width.checked_mul(height)?;
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(pixel_count).ok()?;
     let lookup = PaletteLookup::from_colors(palette.iter().copied());
 
     // RFC 9649 Section 3.5.4 stores palette indices in Green; A = 255, R = 0, B = 0 is an
     // encoder convention so unused channels collapse to 0 payload bits.
-    let mut pixels = Vec::with_capacity(packed_width * height);
     if pack_bits == 0 {
         for &p in argb {
             pixels.push(pack_argb(255, 0, lookup.index_of(p), 0));
         }
     } else {
         let pixels_per_byte = 1usize << pack_bits;
-        let bits_per_pixel = 8u8 >> pack_bits;
+        let bits_per_pixel = 8usize >> pack_bits;
         for row in argb.chunks_exact(width) {
-            for bx in 0..packed_width {
-                let x_base = bx * pixels_per_byte;
+            for group in row.chunks(pixels_per_byte) {
                 let mut byte = 0u8;
-                for sub in 0..pixels_per_byte {
-                    let x = x_base + sub;
-                    if x < width {
-                        byte |= lookup.index_of(row[x]) << ((sub as u8) * bits_per_pixel);
-                    }
+                for (sub, &p) in group.iter().enumerate() {
+                    byte |= lookup.index_of(p) << (sub * bits_per_pixel);
                 }
                 pixels.push(pack_argb(255, 0, byte, 0));
             }
@@ -297,12 +295,12 @@ pub(crate) fn materialize_color_indexing(
         delta_palette.push(sub_pixels(palette[i], palette[i - 1]));
     }
 
-    ColorIndexingOutput {
+    Some(ColorIndexingOutput {
         pack_bits,
         packed_width,
         delta_palette,
         pixels,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -314,7 +312,7 @@ pub(crate) fn try_apply_color_indexing(
 ) -> Option<ColorIndexingOutput> {
     let entries = extract_unique_colors(argb, max_colors)?;
     let palette = order_palette_color_delta(&entries);
-    Some(materialize_color_indexing(argb, width, height, palette))
+    materialize_color_indexing(argb, width, height, palette)
 }
 
 #[cfg(test)]

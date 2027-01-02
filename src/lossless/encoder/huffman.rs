@@ -125,15 +125,14 @@ impl ProvisionalHuffmanLengths {
         assert!(!frequencies.is_empty());
         assert!(frequencies.len() <= usize::from(u16::MAX));
 
-        let (active_count, first_sym, second_sym) = scan_active_symbols(frequencies);
-        let table = match active_count {
-            0 => ProvisionalTable::Empty,
-            1 => ProvisionalTable::Single(first_sym as u16),
-            2 => ProvisionalTable::Two {
+        let table = match scan_active_symbols(frequencies) {
+            ActiveSymbols::Empty => ProvisionalTable::Empty,
+            ActiveSymbols::One(first_sym) => ProvisionalTable::Single(first_sym as u16),
+            ActiveSymbols::Two(first_sym, second_sym) => ProvisionalTable::Two {
                 zero: first_sym as u16,
                 one: second_sym as u16,
             },
-            _ => {
+            ActiveSymbols::Many => {
                 let mut lengths = vec![0u8; frequencies.len()];
                 build_huffman_lengths(frequencies, MAX_HUFFMAN_BITS, &mut lengths);
                 ProvisionalTable::Full(lengths)
@@ -157,22 +156,25 @@ impl ProvisionalHuffmanLengths {
     }
 }
 
-fn scan_active_symbols(frequencies: &[u32]) -> (usize, usize, usize) {
-    let mut active_count = 0usize;
-    let mut first_sym = 0usize;
-    let mut second_sym = 0usize;
+enum ActiveSymbols {
+    Empty,
+    One(usize),
+    Two(usize, usize),
+    Many,
+}
 
+fn scan_active_symbols(frequencies: &[u32]) -> ActiveSymbols {
+    let mut state = ActiveSymbols::Empty;
     for (sym, &freq) in frequencies.iter().enumerate() {
         if freq > 0 {
-            if active_count == 0 {
-                first_sym = sym;
-            } else if active_count == 1 {
-                second_sym = sym;
-            }
-            active_count += 1;
+            state = match state {
+                ActiveSymbols::Empty => ActiveSymbols::One(sym),
+                ActiveSymbols::One(first) => ActiveSymbols::Two(first, sym),
+                ActiveSymbols::Two(..) | ActiveSymbols::Many => return ActiveSymbols::Many,
+            };
         }
     }
-    (active_count, first_sym, second_sym)
+    state
 }
 
 impl HuffmanCode {
@@ -181,14 +183,12 @@ impl HuffmanCode {
         assert!(frequencies.len() <= usize::from(u16::MAX));
 
         let alphabet_size = frequencies.len();
-        let (active_count, first_sym, second_sym) = scan_active_symbols(frequencies);
-
-        match active_count {
-            0 => Self {
+        match scan_active_symbols(frequencies) {
+            ActiveSymbols::Empty => Self {
                 table: CodeTable::Empty,
                 encoding: TreeEncoding::SimpleOne { symbol: 0 },
             },
-            1 => {
+            ActiveSymbols::One(first_sym) => {
                 let encoding = if first_sym < 256 {
                     TreeEncoding::SimpleOne {
                         symbol: first_sym as u8,
@@ -205,7 +205,7 @@ impl HuffmanCode {
                     encoding,
                 }
             }
-            2 => {
+            ActiveSymbols::Two(first_sym, second_sym) => {
                 let encoding = if second_sym < 256 {
                     TreeEncoding::SimpleTwo {
                         zero: first_sym as u8,
@@ -225,7 +225,7 @@ impl HuffmanCode {
                     encoding,
                 }
             }
-            _ => {
+            ActiveSymbols::Many => {
                 let mut lengths = vec![0u8; alphabet_size];
                 let mut codes = vec![0u16; alphabet_size];
                 build_huffman_lengths(frequencies, MAX_HUFFMAN_BITS, &mut lengths);

@@ -461,7 +461,9 @@ fn select_palette_pipeline(
     // rolling back never recomputes the nearest-neighbor chain or holds 3 full-res rasters.
     let delta_palette_backup = cooc_palette.is_some().then(|| delta_palette.clone());
 
-    let delta_out = materialize_color_indexing(raw_argb, width, height, delta_palette);
+    let Some(delta_out) = materialize_color_indexing(raw_argb, width, height, delta_palette) else {
+        return PaletteSelection::None;
+    };
     let (mut pal_plan, pal_pack_bits) = evaluate_palette_candidate(delta_out, height, cand_cfg);
 
     if let Some(cooc_pal) = cooc_palette {
@@ -471,14 +473,16 @@ fn select_palette_pipeline(
         let delta_main = pal_plan.main_plan;
         drop(pal_plan.pixels);
 
-        let cooc_out = materialize_color_indexing(raw_argb, width, height, cooc_pal);
-        let (cooc_plan, _) = evaluate_palette_candidate(cooc_out, height, cand_cfg);
-        if cooc_plan.total_bits < delta_bits {
+        let cooc_plan = materialize_color_indexing(raw_argb, width, height, cooc_pal)
+            .map(|cooc_out| evaluate_palette_candidate(cooc_out, height, cand_cfg).0);
+        if let Some(cooc_plan) = cooc_plan.filter(|p| p.total_bits < delta_bits) {
             pal_plan = cooc_plan;
         } else {
-            drop(cooc_plan);
-            let mut restored =
-                materialize_color_indexing(raw_argb, width, height, delta_palette_backup.unwrap());
+            let Some(mut restored) =
+                materialize_color_indexing(raw_argb, width, height, delta_palette_backup.unwrap())
+            else {
+                return PaletteSelection::None;
+            };
             if let Some(AppliedTransform::Predictor {
                 size_bits,
                 subimage,

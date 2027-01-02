@@ -180,14 +180,13 @@ impl HistogramSet {
 pub(crate) fn stream_tokens_with_cache(
     argb: &[u32],
     tokens: &TokenSource,
-    cache_bits: u8,
     width: usize,
     cache: Option<&mut ColorCache>,
     mut emit: impl FnMut(EmittedToken),
 ) {
     let mut pos = 0usize;
 
-    if cache_bits == 0 {
+    let Some(cache) = cache else {
         tokens.for_each_token(argb, |tok| match tok {
             RefToken::Literals(count) => {
                 let end = pos + count as usize;
@@ -203,10 +202,7 @@ pub(crate) fn stream_tokens_with_cache(
         });
         debug_assert_eq!(pos, argb.len());
         return;
-    }
-
-    let cache = cache.expect("ColorCache must be provided when cache_bits > 0");
-    cache.reset(cache_bits);
+    };
 
     tokens.for_each_token(argb, |tok| match tok {
         RefToken::Literals(count) => {
@@ -278,10 +274,10 @@ impl<'a> CacheProbeState<'a> {
         let width = self.width;
         let hist = &mut self.hist;
         let mut hits = 0u32;
+        self.cache.reset(bits);
         stream_tokens_with_cache(
             self.argb,
             self.tokens,
-            bits,
             width,
             Some(&mut self.cache),
             |tok| match tok {
@@ -333,7 +329,7 @@ pub(crate) fn choose_best_color_cache(
     let max_bits = max_cache_bits.min(MAX_COLOR_CACHE_BITS);
     if max_bits == 0 {
         let mut base_hist = HistogramSet::new(0);
-        stream_tokens_with_cache(argb, tokens, 0, width, None, |tok| {
+        stream_tokens_with_cache(argb, tokens, width, None, |tok| {
             base_hist.add_emitted(tok, width);
         });
         let (trees, exact_bits) = base_hist.build_trees_with_exact_cost(0);
@@ -607,14 +603,9 @@ fn evaluate_tokens_at_fixed_cache(
 ) -> (u8, EntropyCoding, SerializedBits) {
     let mut hist = HistogramSet::new(cache_bits);
     let mut cache = (cache_bits > 0).then(|| ColorCache::new(cache_bits));
-    stream_tokens_with_cache(
-        view.argb,
-        tokens,
-        cache_bits,
-        view.width,
-        cache.as_mut(),
-        |tok| hist.add_emitted(tok, view.width),
-    );
+    stream_tokens_with_cache(view.argb, tokens, view.width, cache.as_mut(), |tok| {
+        hist.add_emitted(tok, view.width);
+    });
     let (single_trees, base_bits) = hist.build_trees_with_exact_cost(cache_bits);
     let single_exact_bits = SerializedBits(base_bits + 2);
 
@@ -728,6 +719,7 @@ fn select_greedy_leaf_plan(
             best_trees = trees;
             best_tokens = cand_tokens;
             box_preferred = true;
+            chain = None;
         }
     }
 
@@ -928,7 +920,7 @@ mod tests {
     ) -> (Vec<u32>, Vec<EmittedToken>) {
         let mut emitted = Vec::new();
         let mut enc_cache = (cache_bits > 0).then(|| ColorCache::new(cache_bits));
-        stream_tokens_with_cache(argb, tokens, cache_bits, width, enc_cache.as_mut(), |tok| {
+        stream_tokens_with_cache(argb, tokens, width, enc_cache.as_mut(), |tok| {
             emitted.push(tok)
         });
 
@@ -1073,7 +1065,6 @@ mod tests {
                 stream_tokens_with_cache(
                     &argb[..prefix_len],
                     &copy_only_tokens,
-                    cache_bits,
                     16,
                     Some(&mut fast_cache),
                     |_| {},

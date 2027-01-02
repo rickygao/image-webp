@@ -184,17 +184,22 @@ impl BackwardRefs {
         self.tokens.clear();
     }
 
-    pub(crate) fn try_push_literal(&mut self, max_tokens: usize) -> bool {
-        if let Some(RefToken::Literals(count)) = self.tokens.last_mut() {
-            *count += 1;
+    pub(crate) fn try_push_literals(&mut self, count: u32, max_tokens: usize) -> bool {
+        debug_assert!(count > 0);
+        if let Some(RefToken::Literals(prev)) = self.tokens.last_mut() {
+            *prev += count;
             true
         } else if self.tokens.len() < max_tokens {
-            self.tokens.push(RefToken::Literals(1));
+            self.tokens.push(RefToken::Literals(count));
             true
         } else {
             self.tokens.clear();
             false
         }
+    }
+
+    pub(crate) fn try_push_literal(&mut self, max_tokens: usize) -> bool {
+        self.try_push_literals(1, max_tokens)
     }
 
     pub(crate) fn try_push_copy(&mut self, len: u16, dist: u32, max_tokens: usize) -> bool {
