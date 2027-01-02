@@ -12,9 +12,11 @@ use super::stream_plan::{
 };
 use super::{write_leaf_stream_plan, EncoderParams, ImageView};
 
+pub(crate) mod color;
 pub(crate) mod palette;
 pub(crate) mod predictor;
 
+use color::{apply_cross_color_in_place, select_cross_color_multipliers};
 use palette::{
     extract_unique_colors, materialize_color_indexing, order_palette_color_delta, MAX_PALETTE_SIZE,
 };
@@ -24,6 +26,7 @@ use predictor::{
 };
 
 const PREDICTOR_SUBIMAGE_CACHE_BITS: u8 = 0;
+const CROSS_COLOR_SUBIMAGE_CACHE_BITS: u8 = 6;
 const PALETTE_SUBIMAGE_CACHE_BITS: u8 = 4;
 
 /// Maximum unique colors considered for bit-packed Color Indexing on `ColorType::L8` (`pack_bits > 0`).
@@ -125,6 +128,10 @@ impl ChannelHistograms {
                 + HuffmanCode::build(&self.channels[2]).total_bits(&self.channels[2]),
         )
     }
+
+    pub(crate) fn is_all_zero(&self, ch: usize) -> bool {
+        self.channels[ch][1..].iter().all(|&c| c == 0)
+    }
 }
 
 /// Computes `ceil(size / 2^bits)` matching RFC 9649 sub-image dimension rules.
@@ -166,6 +173,11 @@ pub(crate) enum AppliedTransform {
         size_bits: u8,
         subimage: CompiledSubImage,
     },
+    /// Cross-Color transform (type 1; `size_bits in 2..=9`, `(R=r2b, G=g2b, B=g2r)`).
+    CrossColor {
+        size_bits: u8,
+        subimage: CompiledSubImage,
+    },
     /// Color Indexing transform (type 3; `1..=256` delta-encoded palette entries).
     ColorIndexing { subimage: CompiledSubImage },
 }
@@ -175,6 +187,7 @@ impl AppliedTransform {
         SerializedBits(match self {
             Self::SubtractGreen => 3,
             Self::Predictor { subimage, .. } => 6 + subimage.plan.exact_bits.0,
+            Self::CrossColor { subimage, .. } => 6 + subimage.plan.exact_bits.0,
             Self::ColorIndexing { subimage } => 11 + subimage.plan.exact_bits.0,
         })
     }
@@ -188,6 +201,14 @@ impl AppliedTransform {
                 subimage,
             } => {
                 w.write_bits(0b00, 2);
+                w.write_bits(u64::from(*size_bits - 2), 3);
+                write_leaf_stream_plan(w, &subimage.data, &subimage.plan, subimage.width);
+            }
+            Self::CrossColor {
+                size_bits,
+                subimage,
+            } => {
+                w.write_bits(0b01, 2);
                 w.write_bits(u64::from(*size_bits - 2), 3);
                 write_leaf_stream_plan(w, &subimage.data, &subimage.plan, subimage.width);
             }
@@ -346,7 +367,7 @@ pub(crate) fn select_best_transform_plan(
     }
 
     let mut work = raw_argb;
-    let mut transforms = Vec::with_capacity(2);
+    let mut transforms = Vec::with_capacity(3);
     let mut current_hists = ChannelHistograms::default();
     let mut sg_r = [0u32; 256];
     let mut sg_b = [0u32; 256];
@@ -366,7 +387,7 @@ pub(crate) fn select_best_transform_plan(
         }
     }
 
-    let all_green_zero = current_hists.channels[0][1..].iter().all(|&c| c == 0);
+    let all_green_zero = current_hists.is_all_zero(0);
     if !all_green_zero {
         if is_rgb_ingress {
             let sg_rb = HuffmanCode::build(&sg_r).total_bits(&sg_r)
@@ -390,25 +411,29 @@ pub(crate) fn select_best_transform_plan(
     if params.use_predictor_transform && work.len() >= 16 {
         let orig_cost = current_hists.screening_cost(channels.has_chroma, channels.has_alpha);
         let view = ImageView::new(&work, width, height);
-        let eval_size_bits = |bits: u8| -> (u8, CompiledSubImage, ScreeningCost) {
-            let pred = select_predictor_modes_with_size_bits(view, channels, bits, false, false);
-            let pred_sub = CompiledSubImage::compile(
-                pred.modes,
-                pred.block_width,
-                PREDICTOR_SUBIMAGE_CACHE_BITS,
-            );
-            let pred_cost = pred
-                .residual_hists
-                .screening_cost(channels.has_chroma, channels.has_alpha);
-            let total = ScreeningCost(pred_cost.0 + pred_sub.plan.exact_bits.0 + 6);
-            (pred.size_bits, pred_sub, total)
-        };
+        let eval_size_bits =
+            |bits: u8| -> (u8, ChannelHistograms, CompiledSubImage, ScreeningCost) {
+                let pred =
+                    select_predictor_modes_with_size_bits(view, channels, bits, false, false);
+                let pred_sub = CompiledSubImage::compile(
+                    pred.modes,
+                    pred.block_width,
+                    PREDICTOR_SUBIMAGE_CACHE_BITS,
+                );
+                let pred_cost = pred
+                    .residual_hists
+                    .screening_cost(channels.has_chroma, channels.has_alpha);
+                let total = ScreeningCost(pred_cost.0 + pred_sub.plan.exact_bits.0 + 6);
+                (pred.size_bits, pred.residual_hists, pred_sub, total)
+            };
         let base_bits = choose_predictor_size_bits(width, height);
-        let (mut pred_size_bits, mut pred_sub, mut pred_total_est) = eval_size_bits(base_bits);
+        let (mut pred_size_bits, mut pred_hists, mut pred_sub, mut pred_total_est) =
+            eval_size_bits(base_bits);
         if base_bits >= 4 && work.len() <= 524_288 {
-            let (finer_bits, finer_sub, finer_est) = eval_size_bits(base_bits - 1);
+            let (finer_bits, finer_hists, finer_sub, finer_est) = eval_size_bits(base_bits - 1);
             if finer_est < pred_total_est {
                 pred_size_bits = finer_bits;
+                pred_hists = finer_hists;
                 pred_sub = finer_sub;
                 pred_total_est = finer_est;
             }
@@ -418,6 +443,21 @@ pub(crate) fn select_best_transform_plan(
             transforms.push(AppliedTransform::Predictor {
                 size_bits: pred_size_bits,
                 subimage: pred_sub,
+            });
+            current_hists = pred_hists;
+        }
+    }
+
+    if channels.has_chroma {
+        if let Some(cc) =
+            select_cross_color_multipliers(ImageView::new(&work, width, height), &current_hists)
+        {
+            apply_cross_color_in_place(&mut work, width, height, cc.size_bits, &cc.data);
+            let cc_sub =
+                CompiledSubImage::compile(cc.data, cc.block_width, CROSS_COLOR_SUBIMAGE_CACHE_BITS);
+            transforms.push(AppliedTransform::CrossColor {
+                size_bits: cc.size_bits,
+                subimage: cc_sub,
             });
         }
     }
