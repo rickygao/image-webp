@@ -19,6 +19,24 @@ use stream_plan::{
 };
 use transforms::{select_best_transform_plan, write_transforms};
 
+#[derive(Copy, Clone)]
+pub(crate) struct ImageView<'a> {
+    pub(crate) argb: &'a [u32],
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+}
+
+impl<'a> ImageView<'a> {
+    pub(crate) fn new(argb: &'a [u32], width: usize, height: usize) -> Self {
+        debug_assert_eq!(width * height, argb.len());
+        Self {
+            argb,
+            width,
+            height,
+        }
+    }
+}
+
 /// Allows fine-tuning some encoder parameters.
 ///
 /// Pass to [`crate::WebPEncoder::set_params()`].

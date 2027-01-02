@@ -12,7 +12,6 @@ const PALETTE_HASH_SIZE: usize = 512;
 const PALETTE_HASH_MASK: usize = PALETTE_HASH_SIZE - 1;
 
 pub(crate) struct ColorIndexingOutput {
-    #[cfg(test)]
     pub(crate) pack_bits: u8,
     pub(crate) packed_width: usize,
     pub(crate) delta_palette: Vec<u32>,
@@ -196,7 +195,6 @@ pub(crate) fn materialize_color_indexing(
     }
 
     Some(ColorIndexingOutput {
-        #[cfg(test)]
         pack_bits,
         packed_width,
         delta_palette,

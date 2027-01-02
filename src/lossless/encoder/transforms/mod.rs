@@ -1,21 +1,26 @@
-//! VP8L transform pipeline: Color Indexing, Subtract Green, and recursive transform sub-images.
+//! VP8L transform pipeline: Color Indexing, Subtract Green, and tiled 14-mode Predictor.
 
 use crate::ColorType;
 
 use super::bit_writer::BitWriter;
 use super::color_cache::MAX_COLOR_CACHE_BITS;
 use super::huffman::HuffmanCode;
-use super::pixel::{argb_alpha, argb_blue, argb_green, argb_red, pack_argb, sub_pixels};
+use super::pixel::{argb_alpha, argb_blue, argb_green, argb_red, pack_argb};
 use super::stream_plan::{
     select_best_stream_plan, select_subimage_stream_plan, LeafStreamPlan, MainStreamPlan,
     SerializedBits,
 };
-use super::{write_leaf_stream_plan, EncoderParams};
+use super::{write_leaf_stream_plan, EncoderParams, ImageView};
 
 pub(crate) mod palette;
+pub(crate) mod predictor;
 
 use palette::{
     extract_unique_colors, materialize_color_indexing, order_palette_color_delta, MAX_PALETTE_SIZE,
+};
+use predictor::{
+    apply_predictor_in_place, choose_predictor_size_bits, select_predictor_modes,
+    select_predictor_modes_with_size_bits, undo_predictor_in_place,
 };
 
 const PREDICTOR_SUBIMAGE_CACHE_BITS: u8 = 0;
@@ -23,6 +28,46 @@ const PALETTE_SUBIMAGE_CACHE_BITS: u8 = 4;
 
 /// Maximum unique colors considered for bit-packed Color Indexing on `ColorType::L8` (`pack_bits > 0`).
 const L8_BITPACK_MAX_COLORS: usize = 16;
+
+/// Active non-constant channels in the current working raster.
+///
+/// For `L8`/`La8`, `R == G == B` before Subtract Green so `has_chroma` starts `true` and only
+/// becomes `false` after Subtract Green zeroes `R` and `B` (or on palette-indexed rasters).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(super) struct WorkingChannels {
+    pub(super) has_chroma: bool,
+    pub(super) has_alpha: bool,
+}
+
+impl WorkingChannels {
+    pub(super) const fn from_ingress(color: ColorType) -> Self {
+        Self {
+            has_chroma: true,
+            has_alpha: matches!(color, ColorType::La8 | ColorType::Rgba8),
+        }
+    }
+
+    pub(super) const fn after_subtract_green(self, color: ColorType) -> Self {
+        Self {
+            has_chroma: matches!(color, ColorType::Rgb8 | ColorType::Rgba8),
+            has_alpha: self.has_alpha,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(super) struct TileRect {
+    pub(super) x_start: usize,
+    pub(super) x_end: usize,
+    pub(super) y_start: usize,
+    pub(super) y_end: usize,
+}
+
+impl TileRect {
+    pub(super) const fn is_empty(self) -> bool {
+        self.x_start >= self.x_end || self.y_start >= self.y_end
+    }
+}
 
 /// Approximate per-channel literal-only histogram cost used strictly for fast transform screening.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
@@ -44,6 +89,36 @@ impl Default for ChannelHistograms {
 }
 
 impl ChannelHistograms {
+    pub(crate) fn add_pixel(&mut self, pixel: u32, has_chroma: bool, has_alpha: bool) {
+        self.channels[0][usize::from(argb_green(pixel))] += 1;
+        if has_chroma {
+            self.channels[1][usize::from(argb_red(pixel))] += 1;
+            self.channels[2][usize::from(argb_blue(pixel))] += 1;
+        }
+        if has_alpha {
+            self.channels[3][usize::from(argb_alpha(pixel))] += 1;
+        }
+    }
+
+    pub(crate) fn from_argb(argb: &[u32], has_chroma: bool, has_alpha: bool) -> Self {
+        let mut hists = Self::default();
+        for &p in argb {
+            hists.add_pixel(p, has_chroma, has_alpha);
+        }
+        hists
+    }
+
+    pub(crate) fn screening_cost(&self, has_chroma: bool, has_alpha: bool) -> ScreeningCost {
+        let mut total = HuffmanCode::build(&self.channels[0]).total_bits(&self.channels[0]);
+        if has_chroma {
+            total += self.rb_screening_cost().0;
+        }
+        if has_alpha {
+            total += HuffmanCode::build(&self.channels[3]).total_bits(&self.channels[3]);
+        }
+        ScreeningCost(total)
+    }
+
     pub(crate) fn rb_screening_cost(&self) -> ScreeningCost {
         ScreeningCost(
             HuffmanCode::build(&self.channels[1]).total_bits(&self.channels[1])
@@ -163,21 +238,8 @@ impl TransformedFramePlan {
     }
 }
 
-fn apply_top_predictor_in_place(argb: &mut [u32], width: usize, height: usize) {
-    for y in (1..height).rev() {
-        let row = y * width;
-        for x in 0..width {
-            argb[row + x] = sub_pixels(argb[row + x], argb[row - width + x]);
-        }
-    }
-    for x in (1..width).rev() {
-        argb[x] = sub_pixels(argb[x], argb[x - 1]);
-    }
-    argb[0] = sub_pixels(argb[0], 0xff00_0000);
-}
-
-/// Evaluates Color Indexing (when `<= 256` unique colors, or `<= 16` bit-packed for `L8`) against
-/// the spatial Subtract Green + Top Predictor pipeline, choosing the strictly smaller exact stream.
+/// Evaluates Color Indexing (plain, plus in-place unpacked 14-mode Predictor when eligible)
+/// against the spatial Subtract Green + 14-mode tiled Predictor pipeline.
 pub(crate) fn select_best_transform_plan(
     raw_argb: Vec<u32>,
     width: usize,
@@ -185,7 +247,8 @@ pub(crate) fn select_best_transform_plan(
     color: ColorType,
     params: EncoderParams,
 ) -> TransformedFramePlan {
-    let is_color = matches!(color, ColorType::Rgb8 | ColorType::Rgba8);
+    let mut channels = WorkingChannels::from_ingress(color);
+    let is_rgb_ingress = matches!(color, ColorType::Rgb8 | ColorType::Rgba8);
 
     let max_palette_colors = if color == ColorType::L8 {
         L8_BITPACK_MAX_COLORS
@@ -195,58 +258,168 @@ pub(crate) fn select_best_transform_plan(
     let mut palette_plan: Option<TransformedFramePlan> = None;
     if let Some(entries) = extract_unique_colors(&raw_argb, max_palette_colors) {
         let palette = order_palette_color_delta(&entries);
-        if let Some(pal) = materialize_color_indexing(&raw_argb, width, height, palette) {
+        if let Some(mut pal) = materialize_color_indexing(&raw_argb, width, height, palette) {
+            let pal_pack_bits = pal.pack_bits;
             let pal_width = pal.packed_width;
             let pal_len = pal.delta_palette.len();
             let pal_sub =
                 CompiledSubImage::compile(pal.delta_palette, pal_len, PALETTE_SUBIMAGE_CACHE_BITS);
             let main_plan = select_best_stream_plan(&pal.pixels, pal_width, MAX_COLOR_CACHE_BITS);
-            let candidate = TransformedFramePlan::from_parts(
-                vec![AppliedTransform::ColorIndexing { subimage: pal_sub }],
-                pal_width,
-                pal.pixels,
-                main_plan,
-            );
+            let plain_bits =
+                SerializedBits(pal_sub.plan.exact_bits.0 + 11 + 1 + main_plan.exact_bits.0);
+
+            let mut pred_winner: Option<(AppliedTransform, MainStreamPlan)> = None;
+            if pal_pack_bits == 0 && params.use_predictor_transform && pal.pixels.len() >= 256 {
+                let orig_cost = ChannelHistograms::from_argb(&pal.pixels, false, false)
+                    .screening_cost(false, false);
+                let pred = select_predictor_modes(
+                    ImageView::new(&pal.pixels, pal_width, height),
+                    WorkingChannels {
+                        has_chroma: false,
+                        has_alpha: false,
+                    },
+                    false,
+                    false,
+                );
+                let pred_sub = CompiledSubImage::compile(
+                    pred.modes,
+                    pred.block_width,
+                    PREDICTOR_SUBIMAGE_CACHE_BITS,
+                );
+                let pred_cost = pred.residual_hists.screening_cost(false, false);
+                if ScreeningCost(pred_cost.0 + pred_sub.plan.exact_bits.0 + 6) < orig_cost {
+                    apply_predictor_in_place(
+                        &mut pal.pixels,
+                        pal_width,
+                        height,
+                        pred.size_bits,
+                        &pred_sub.data,
+                    );
+                    let pred_main_plan =
+                        select_best_stream_plan(&pal.pixels, pal_width, MAX_COLOR_CACHE_BITS);
+                    let pred_total_bits = SerializedBits(
+                        pal_sub.plan.exact_bits.0
+                            + 11
+                            + pred_sub.plan.exact_bits.0
+                            + 6
+                            + 1
+                            + pred_main_plan.exact_bits.0,
+                    );
+                    if pred_total_bits < plain_bits {
+                        pred_winner = Some((
+                            AppliedTransform::Predictor {
+                                size_bits: pred.size_bits,
+                                subimage: pred_sub,
+                            },
+                            pred_main_plan,
+                        ));
+                    } else {
+                        undo_predictor_in_place(
+                            &mut pal.pixels,
+                            pal_width,
+                            height,
+                            pred.size_bits,
+                            &pred_sub.data,
+                        );
+                    }
+                }
+            }
+            let candidate = match pred_winner {
+                Some((pred_t, pred_main_plan)) => TransformedFramePlan::from_parts(
+                    vec![
+                        AppliedTransform::ColorIndexing { subimage: pal_sub },
+                        pred_t,
+                    ],
+                    pal_width,
+                    pal.pixels,
+                    pred_main_plan,
+                ),
+                None => TransformedFramePlan::from_parts(
+                    vec![AppliedTransform::ColorIndexing { subimage: pal_sub }],
+                    pal_width,
+                    pal.pixels,
+                    main_plan,
+                ),
+            };
             palette_plan = Some(candidate);
         }
     }
 
     let mut work = raw_argb;
     let mut transforms = Vec::with_capacity(2);
-
-    if is_color {
-        let mut orig_hists = ChannelHistograms::default();
-        let mut sg_rb_hists = ChannelHistograms::default();
-        for &p in &work {
-            let g = argb_green(p);
+    let mut current_hists = ChannelHistograms::default();
+    let mut sg_r = [0u32; 256];
+    let mut sg_b = [0u32; 256];
+    for &p in &work {
+        let g = argb_green(p);
+        current_hists.channels[0][usize::from(g)] += 1;
+        if is_rgb_ingress {
             let r = argb_red(p);
             let b = argb_blue(p);
-            orig_hists.channels[1][usize::from(r)] += 1;
-            orig_hists.channels[2][usize::from(b)] += 1;
-            sg_rb_hists.channels[1][usize::from(r.wrapping_sub(g))] += 1;
-            sg_rb_hists.channels[2][usize::from(b.wrapping_sub(g))] += 1;
+            current_hists.channels[1][usize::from(r)] += 1;
+            current_hists.channels[2][usize::from(b)] += 1;
+            sg_r[usize::from(r.wrapping_sub(g))] += 1;
+            sg_b[usize::from(b.wrapping_sub(g))] += 1;
         }
-        if sg_rb_hists.rb_screening_cost().0 + 3 < orig_hists.rb_screening_cost().0 {
-            apply_subtract_green(&mut work);
-            transforms.push(AppliedTransform::SubtractGreen);
+        if channels.has_alpha {
+            current_hists.channels[3][usize::from(argb_alpha(p))] += 1;
         }
-    } else if work.iter().any(|&p| argb_green(p) != 0) {
-        // For L8/La8, `R == G == B`, so Subtract Green collapses both R and B to 0 everywhere.
-        apply_subtract_green(&mut work);
-        transforms.push(AppliedTransform::SubtractGreen);
     }
 
-    if params.use_predictor_transform {
-        apply_top_predictor_in_place(&mut work, width, height);
-        let size_bits = 9u8;
-        let bw = subsample_size(width, size_bits);
-        let bh = subsample_size(height, size_bits);
-        let modes = vec![pack_argb(255, 0, 2, 0); bw * bh];
-        let pred_sub = CompiledSubImage::compile(modes, bw, PREDICTOR_SUBIMAGE_CACHE_BITS);
-        transforms.push(AppliedTransform::Predictor {
-            size_bits,
-            subimage: pred_sub,
-        });
+    let all_green_zero = current_hists.channels[0][1..].iter().all(|&c| c == 0);
+    if !all_green_zero {
+        if is_rgb_ingress {
+            let sg_rb = HuffmanCode::build(&sg_r).total_bits(&sg_r)
+                + HuffmanCode::build(&sg_b).total_bits(&sg_b);
+            if sg_rb + 3 < current_hists.rb_screening_cost().0 {
+                apply_subtract_green(&mut work);
+                transforms.push(AppliedTransform::SubtractGreen);
+                channels = channels.after_subtract_green(color);
+                current_hists.channels[1] = sg_r;
+                current_hists.channels[2] = sg_b;
+            }
+        } else {
+            apply_subtract_green(&mut work);
+            transforms.push(AppliedTransform::SubtractGreen);
+            channels = channels.after_subtract_green(color);
+        }
+    } else if !is_rgb_ingress {
+        channels.has_chroma = false;
+    }
+
+    if params.use_predictor_transform && work.len() >= 16 {
+        let orig_cost = current_hists.screening_cost(channels.has_chroma, channels.has_alpha);
+        let view = ImageView::new(&work, width, height);
+        let eval_size_bits = |bits: u8| -> (u8, CompiledSubImage, ScreeningCost) {
+            let pred = select_predictor_modes_with_size_bits(view, channels, bits, false, false);
+            let pred_sub = CompiledSubImage::compile(
+                pred.modes,
+                pred.block_width,
+                PREDICTOR_SUBIMAGE_CACHE_BITS,
+            );
+            let pred_cost = pred
+                .residual_hists
+                .screening_cost(channels.has_chroma, channels.has_alpha);
+            let total = ScreeningCost(pred_cost.0 + pred_sub.plan.exact_bits.0 + 6);
+            (pred.size_bits, pred_sub, total)
+        };
+        let base_bits = choose_predictor_size_bits(width, height);
+        let (mut pred_size_bits, mut pred_sub, mut pred_total_est) = eval_size_bits(base_bits);
+        if base_bits >= 4 && work.len() <= 524_288 {
+            let (finer_bits, finer_sub, finer_est) = eval_size_bits(base_bits - 1);
+            if finer_est < pred_total_est {
+                pred_size_bits = finer_bits;
+                pred_sub = finer_sub;
+                pred_total_est = finer_est;
+            }
+        }
+        if pred_total_est < orig_cost {
+            apply_predictor_in_place(&mut work, width, height, pred_size_bits, &pred_sub.data);
+            transforms.push(AppliedTransform::Predictor {
+                size_bits: pred_size_bits,
+                subimage: pred_sub,
+            });
+        }
     }
 
     let main_plan = select_best_stream_plan(&work, width, MAX_COLOR_CACHE_BITS);
