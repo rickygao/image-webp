@@ -1,6 +1,7 @@
 use crate::{ColorType, EncodingError};
 
 mod bit_writer;
+mod color_cache;
 mod cost;
 mod huffman;
 mod lz77;
@@ -8,12 +9,14 @@ mod pixel;
 mod stream_plan;
 
 use bit_writer::BitWriter;
+use color_cache::{ColorCache, MAX_COLOR_CACHE_BITS};
 use cost::prefix_encode;
 use huffman::write_single_symbol_tree;
-use lz77::distance_to_plane_code;
+use lz77::{distance_to_plane_code, NUM_GREEN_AND_LENGTH_CODES};
 use pixel::{argb_alpha, argb_blue, argb_green, argb_red, pack_argb, sub_pixels};
 use stream_plan::{
-    select_best_stream_plan, stream_tokens, EmittedToken, HuffmanTreeGroup, MainStreamPlan,
+    select_best_stream_plan, stream_tokens_with_cache, EmittedToken, HuffmanTreeGroup,
+    MainStreamPlan,
 };
 
 /// Allows fine-tuning some encoder parameters.
@@ -59,6 +62,12 @@ fn write_emitted_token(
                 | (u64::from(ca) << (lg + lr + lb));
             w.write_bits(bits, lg + lr + lb + la);
         }
+        EmittedToken::CacheIdx(idx) => {
+            let (c, l) = group
+                .green
+                .encode(NUM_GREEN_AND_LENGTH_CODES + usize::from(idx));
+            w.write_bits(u64::from(c), l);
+        }
         EmittedToken::Copy { len, dist } => {
             let (len_sym, len_eb, len_ev) = prefix_encode(u32::from(len));
             let (cg, lg) = group.green.encode(256 + usize::from(len_sym));
@@ -76,6 +85,48 @@ fn write_emitted_token(
     }
 }
 
+fn write_color_cache_header(w: &mut BitWriter<'_>, cache_bits: u8) {
+    if cache_bits > 0 {
+        w.write_bit(true);
+        w.write_bits(u64::from(cache_bits), 4);
+    } else {
+        w.write_bit(false);
+    }
+}
+
+fn write_single_tree_body(
+    w: &mut BitWriter<'_>,
+    argb: &[u32],
+    tokens: &lz77::TokenSource,
+    cache_bits: u8,
+    trees: &HuffmanTreeGroup,
+    width: usize,
+) {
+    trees.write_headers(w);
+
+    if cache_bits == 0 && trees.is_uniform_literal() {
+        return;
+    }
+
+    let mut cache = (cache_bits > 0).then(|| ColorCache::new(cache_bits));
+    stream_tokens_with_cache(argb, tokens, width, cache.as_mut(), |tok| {
+        write_emitted_token(w, trees, width, tok);
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn write_leaf_stream_plan(
+    w: &mut BitWriter<'_>,
+    argb: &[u32],
+    plan: &stream_plan::LeafStreamPlan,
+    width: usize,
+) {
+    let start_bits = w.bits_written();
+    write_color_cache_header(w, plan.cache_bits);
+    write_single_tree_body(w, argb, &plan.tokens, plan.cache_bits, &plan.trees, width);
+    debug_assert_eq!(w.bits_written() - start_bits, plan.exact_bits.0);
+}
+
 pub(crate) fn write_main_stream_plan(
     w: &mut BitWriter<'_>,
     argb: &[u32],
@@ -83,15 +134,9 @@ pub(crate) fn write_main_stream_plan(
     width: usize,
 ) {
     let start_bits = w.bits_written();
-    w.write_bit(false); // color cache disabled
-    w.write_bit(false); // single Huffman tree group
-    plan.trees.write_headers(w);
-
-    if !plan.trees.is_uniform_literal() {
-        stream_tokens(argb, &plan.tokens, |tok| {
-            write_emitted_token(w, &plan.trees, width, tok);
-        });
-    }
+    write_color_cache_header(w, plan.cache_bits);
+    w.write_bit(false);
+    write_single_tree_body(w, argb, &plan.tokens, plan.cache_bits, &plan.trees, width);
     debug_assert_eq!(w.bits_written() - start_bits, plan.exact_bits.0);
 }
 
@@ -215,7 +260,7 @@ pub(crate) fn encode_frame_lossless(
         argb[0] = sub_pixels(argb[0], 0xff00_0000);
     }
 
-    let plan = select_best_stream_plan(&argb, width_usize);
+    let plan = select_best_stream_plan(&argb, width_usize, MAX_COLOR_CACHE_BITS);
     let transform_bits: u64 =
         3 + if params.use_predictor_transform {
             6 + 1 + 11 + 16
@@ -262,11 +307,14 @@ pub(crate) fn encode_frame_lossless(
 mod tests {
     use std::io::Cursor;
 
+    use super::color_cache::MAX_COLOR_CACHE_BITS;
     use super::lz77::{
-        find_box_lz77_refs_into, find_lz77_refs_into, find_rle_refs_into, BackwardRefs,
+        find_box_lz77_refs_into, find_lz77_refs_into, find_rle_refs_into, BackwardRefs, RefToken,
         SlidingHashChain, TokenSource, MAX_SPECULATIVE_TOKENS, STANDARD_MAX_CHAIN,
     };
-    use super::stream_plan::{select_best_stream_plan, HistogramSet, SerializedBits};
+    use super::stream_plan::{
+        select_best_stream_plan, select_subimage_stream_plan, HistogramSet, SerializedBits,
+    };
     use super::*;
 
     fn wrap_vp8l_in_riff(vp8l: &[u8]) -> Vec<u8> {
@@ -312,13 +360,22 @@ mod tests {
         );
     }
 
-    fn build_plan_from_refs(argb: &[u32], refs: BackwardRefs, width: usize) -> MainStreamPlan {
+    fn build_plan_from_refs(
+        argb: &[u32],
+        refs: BackwardRefs,
+        cache_bits: u8,
+        width: usize,
+    ) -> MainStreamPlan {
         let tokens = TokenSource::Explicit(refs);
-        let mut hist = HistogramSet::new();
-        stream_tokens(argb, &tokens, |tok| hist.add_emitted(tok, width));
-        let (trees, exact_bits) = hist.build_trees_with_exact_cost();
+        let mut hist = HistogramSet::new(cache_bits);
+        let mut cache = (cache_bits > 0).then(|| ColorCache::new(cache_bits));
+        stream_tokens_with_cache(argb, &tokens, width, cache.as_mut(), |tok| {
+            hist.add_emitted(tok, width);
+        });
+        let (trees, exact_bits) = hist.build_trees_with_exact_cost(cache_bits);
         MainStreamPlan {
             tokens,
+            cache_bits,
             trees,
             exact_bits: SerializedBits(exact_bits + 2),
         }
@@ -372,6 +429,39 @@ mod tests {
     }
 
     #[test]
+    fn dual_decoder_all_cache_bits_1_through_11_and_uninitialized_zero_slot() {
+        let width = 32usize;
+        let height = 32usize;
+        let argb = make_zero_leading_test_argb(width, height);
+        let mut chain = SlidingHashChain::new(argb.len());
+        let mut base_refs = BackwardRefs::default();
+        assert!(find_lz77_refs_into(
+            &argb,
+            width,
+            &mut chain,
+            STANDARD_MAX_CHAIN,
+            MAX_SPECULATIVE_TOKENS,
+            &mut base_refs,
+        ));
+
+        for cache_bits in 1..=MAX_COLOR_CACHE_BITS {
+            let mut first_token = None;
+            let mut cache = ColorCache::new(cache_bits);
+            let base_tokens = TokenSource::Explicit(base_refs.clone());
+            stream_tokens_with_cache(&argb, &base_tokens, width, Some(&mut cache), |tok| {
+                if first_token.is_none() {
+                    first_token = Some(tok);
+                }
+            });
+            assert_eq!(first_token, Some(EmittedToken::Literal(0x0000_0000)));
+
+            let plan = build_plan_from_refs(&argb, base_refs.clone(), cache_bits, width);
+            let webp = build_raw_vp8l_from_plan(&argb, width as u32, height as u32, &plan);
+            assert_dual_decode_rgba(&webp, width as u32, height as u32, &argb);
+        }
+    }
+
+    #[test]
     fn dual_decoder_each_lz77_mode_individually() {
         let width = 48usize;
         let height = 32usize;
@@ -398,9 +488,11 @@ mod tests {
         ));
 
         for refs in [&rle, &lz77, &box_refs] {
-            let plan = build_plan_from_refs(&argb, refs.clone(), width);
-            let webp = build_raw_vp8l_from_plan(&argb, width as u32, height as u32, &plan);
-            assert_dual_decode_rgba(&webp, width as u32, height as u32, &argb);
+            for cache_bits in [0u8, 6u8] {
+                let plan = build_plan_from_refs(&argb, refs.clone(), cache_bits, width);
+                let webp = build_raw_vp8l_from_plan(&argb, width as u32, height as u32, &plan);
+                assert_dual_decode_rgba(&webp, width as u32, height as u32, &argb);
+            }
         }
     }
 
@@ -409,9 +501,126 @@ mod tests {
         let width = 64u32;
         let height = 64u32;
         let argb = vec![pack_argb(200, 17, 42, 99); (width * height) as usize];
-        let plan = select_best_stream_plan(&argb, width as usize);
+        let plan = select_best_stream_plan(&argb, width as usize, MAX_COLOR_CACHE_BITS);
+        assert_eq!(plan.cache_bits, 0);
         assert_eq!(plan.tokens, TokenSource::Uniform);
         let webp = build_raw_vp8l_from_plan(&argb, width, height, &plan);
         assert_dual_decode_rgba(&webp, width, height, &argb);
+    }
+
+    #[test]
+    fn dual_decoder_nonzero_pixel_at_cache_slot_zero() {
+        let width = 16u32;
+        let height = 4u32;
+        let nonzero_slot0 = 0x0000_0001u32;
+        assert_eq!(ColorCache::hash(nonzero_slot0, 1), 0);
+        let slot1 = (1u32..100)
+            .find(|&p| ColorCache::hash(p, 1) == 1)
+            .expect("must find pixel hashing to slot 1");
+
+        let argb: Vec<u32> = (0..(width * height) as usize)
+            .map(|i| if i % 2 == 0 { nonzero_slot0 } else { slot1 })
+            .collect();
+        let refs = BackwardRefs {
+            tokens: vec![RefToken::Literals(width * height)],
+        };
+        let plan = build_plan_from_refs(&argb, refs, 1, width as usize);
+        let webp = build_raw_vp8l_from_plan(&argb, width, height, &plan);
+        assert_dual_decode_rgba(&webp, width, height, &argb);
+    }
+
+    #[test]
+    fn dual_decoder_subimage_stream_via_predictor_transform() {
+        let width = 32usize;
+        let height = 32usize;
+        let size_bits = 2u8;
+        let pred_w = 8usize;
+        let pred_h = 8usize;
+
+        let row_pattern = [1u8, 2, 1, 1, 2, 2, 1, 2];
+        let pred_modes: Vec<u8> = (0..pred_h)
+            .flat_map(|_| row_pattern.iter().copied())
+            .collect();
+        let pred_argb: Vec<u32> = pred_modes
+            .iter()
+            .map(|&m| pack_argb(255, 0, m, 0))
+            .collect();
+
+        let pred_plan = select_subimage_stream_plan(&pred_argb, pred_w, 4);
+        let mut pred_has_2d_copy = false;
+        pred_plan.tokens.for_each_token(&pred_argb, |t| {
+            if let RefToken::Copy { dist, .. } = t {
+                if distance_to_plane_code(pred_w, dist as usize) <= 120 {
+                    pred_has_2d_copy = true;
+                }
+            }
+        });
+        assert!(
+            pred_has_2d_copy,
+            "expected repeating predictor sub-image to emit 2D distance-mapped backward copies"
+        );
+
+        let residuals: Vec<u32> = (0..height)
+            .flat_map(|y| {
+                (0..width).map(move |x| {
+                    pack_argb(
+                        ((x * 5 + y * 11) & 0xff) as u8,
+                        ((x * 7 + y * 3) & 0xff) as u8,
+                        ((x * 13 + y * 17) & 0xff) as u8,
+                        ((x * 19 + y * 23) & 0xff) as u8,
+                    )
+                })
+            })
+            .collect();
+
+        let add_pixels = |a: u32, b: u32| -> u32 {
+            pack_argb(
+                argb_alpha(a).wrapping_add(argb_alpha(b)),
+                argb_red(a).wrapping_add(argb_red(b)),
+                argb_green(a).wrapping_add(argb_green(b)),
+                argb_blue(a).wrapping_add(argb_blue(b)),
+            )
+        };
+        let mut expected_argb = vec![0u32; width * height];
+        for y in 0..height {
+            for x in 0..width {
+                let idx = y * width + x;
+                let pred = if y == 0 && x == 0 {
+                    pack_argb(255, 0, 0, 0)
+                } else if y == 0 {
+                    expected_argb[idx - 1]
+                } else if x == 0 {
+                    expected_argb[idx - width]
+                } else {
+                    let mode = pred_modes[(y >> size_bits) * pred_w + (x >> size_bits)];
+                    match mode {
+                        1 => expected_argb[idx - 1],
+                        2 => expected_argb[idx - width],
+                        _ => unreachable!(),
+                    }
+                };
+                expected_argb[idx] = add_pixels(residuals[idx], pred);
+            }
+        }
+
+        let mut vp8l = Vec::new();
+        let mut w = BitWriter::new(&mut vp8l, 0);
+        w.write_bits(0x2f, 8);
+        w.write_bits((width - 1) as u64, 14);
+        w.write_bits((height - 1) as u64, 14);
+        w.write_bit(true);
+        w.write_bits(0, 3);
+
+        w.write_bit(true);
+        w.write_bits(0, 2);
+        w.write_bits(u64::from(size_bits - 2), 3);
+        write_leaf_stream_plan(&mut w, &pred_argb, &pred_plan, pred_w);
+
+        w.write_bit(false);
+        let main_plan = select_best_stream_plan(&residuals, width, 6);
+        write_main_stream_plan(&mut w, &residuals, &main_plan, width);
+        w.finish();
+        let webp = wrap_vp8l_in_riff(&vp8l);
+        assert_dual_decode_rgba(&webp, width as u32, height as u32, &expected_argb);
     }
 }

@@ -283,6 +283,12 @@ impl TokenSource {
     }
 }
 
+/// RFC 9649 1-pixel copies with `plane_code <= 4` carry 0 extra distance bits and stay copies
+/// even when the pixel is in the color cache; wider 1-pixel copies yield to color-cache hits.
+pub(crate) const fn is_cacheable_single_copy(plane_code: u32) -> bool {
+    plane_code > 4
+}
+
 /// Window-bounded 2-pixel multiplicative hash chain (`prev` capped at `1 << 20` entries).
 pub(crate) struct SlidingHashChain {
     head: Vec<u32>,
